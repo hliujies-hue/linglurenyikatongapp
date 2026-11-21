@@ -42,6 +42,7 @@ public class PhotoRejectionTest {
   boolean ready(){return true;}
  }
  static class PlatformClient {
+  static class ApiException extends java.io.IOException {final int status;ApiException(int value){status=value;}}
   static class PhotoException extends java.io.IOException {boolean rejected;PhotoException(boolean r){super("photo source");rejected=r;}}
   JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource;
   JSONObject request(String path,JSONObject body)throws Exception {

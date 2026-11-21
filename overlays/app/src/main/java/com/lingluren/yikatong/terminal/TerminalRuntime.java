@@ -323,7 +323,7 @@ public final class TerminalRuntime {
         if(receipts.length()>0){
             long ackStarted=SystemClock.elapsedRealtime();
             try{
-                JSONArray results=client.request("/api/terminal/recovery/sync/ack-batch",TerminalProtocol.ref(session).put("items",receipts)).getJSONArray("items");
+                JSONArray results=confirmPeople(receipts);
                 if(results.length()!=receipts.length())throw new IllegalStateException("平台批量回执数量不一致，保留本地特征并重试");
                 for(int i=0;i<results.length();i++)if(results.getJSONObject(i).optLong("taskId")!=receipts.getJSONObject(i).getLong("taskId")||!results.getJSONObject(i).optBoolean("acknowledged")){
                     if(failure==null){
@@ -335,6 +335,28 @@ public final class TerminalRuntime {
             }finally{lastPersonnelAckMs=SystemClock.elapsedRealtime()-ackStarted;}
         }
         if(failure!=null)throw failure;
+    }
+    private JSONArray confirmPeople(JSONArray receipts) throws Exception {
+        try {
+            return client.request("/api/terminal/recovery/sync/ack-batch",
+                TerminalProtocol.ref(session).put("items",receipts)).getJSONArray("items");
+        } catch (PlatformClient.ApiException conflict) {
+            if(conflict.status!=409)throw conflict;
+        }
+        // The server commits the batch prefix before reporting an item conflict.
+        // Replaying that prefix is idempotent and still lets later items finish.
+        JSONArray results=new JSONArray();
+        for(int i=0;i<receipts.length();i++){
+            JSONObject receipt=receipts.getJSONObject(i);
+            long taskId=receipt.getLong("taskId");
+            try {
+                results.put(client.request("/api/terminal/recovery/sync/ack",receipt).put("taskId",taskId));
+            } catch (PlatformClient.ApiException conflict) {
+                if(conflict.status!=409)throw conflict;
+                results.put(new JSONObject().put("taskId",taskId).put("acknowledged",false).put("message",conflict.getMessage()));
+            }
+        }
+        return results;
     }
     private void acknowledge(JSONObject e,JSONObject response) throws Exception {
         JSONObject ack=TerminalProtocol.ref(e).put("eventId",e.getString("eventId")).put("sequence",e.getLong("sequence")).put("receipt",response.getString("receipt"));
