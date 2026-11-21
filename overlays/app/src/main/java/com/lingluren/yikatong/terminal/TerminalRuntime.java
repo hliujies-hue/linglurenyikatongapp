@@ -1,6 +1,11 @@
 package com.lingluren.yikatong.terminal;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -20,6 +25,10 @@ public final class TerminalRuntime {
     private static TerminalRuntime instance;
     public static synchronized TerminalRuntime get(Context context){if(instance==null)instance=new TerminalRuntime(context.getApplicationContext());return instance;}
     private final Context context;
+    private final ConnectivityManager connectivity;
+    private volatile boolean networkConnected;
+    private volatile long networkEpoch;
+    private volatile long readyNetworkEpoch;
     private final TerminalStore store;
     private final TerminalPresence presence;
     private final TerminalFaceEngine engine=new TerminalFaceEngine();
@@ -111,8 +120,14 @@ public final class TerminalRuntime {
     public boolean signingIn(){return signingIn;}
     private TerminalRuntime(Context context){
         this.context=context;store=new TerminalStore(context);
+        connectivity=(ConnectivityManager)context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        networkConnected=hasNetwork();
         store.migrationListener((table,count)->emit("正在升级本机数据加密："+("faces".equals(table)?"人脸特征":"events".equals(table)?"核验记录":"sessions".equals(table)?"账号会话":"设备配置")+"，已处理至编号 "+count+"；请保持应用运行，完成后自动恢复"));
         presence=new TerminalPresence(context,store,text->{Listener view=listener;if(view!=null)view.communication(text);});
+        // This application-scoped runtime and receiver both live for the process lifetime.
+        context.registerReceiver(new BroadcastReceiver(){
+            @Override public void onReceive(Context context,Intent intent){refreshNetwork();}
+        },new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
         actor.execute(()->{try{session=store.active();hasSession=session!=null;if(hasSession)connect();String cfg=store.metadata("feedback","{}");feedback=new JSONObject(cfg);emit(hasSession?"已恢复原账号，等待设备授权":"请登录景区子账号，已激活设备将自动恢复算法授权");}catch(Exception e){failure(e);}});
         actor.scheduleWithFixedDelay(this::tick,1+jitter.nextInt(5),1,TimeUnit.SECONDS);
         configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),5,30,TimeUnit.SECONDS);
@@ -142,7 +157,20 @@ public final class TerminalRuntime {
         out.put("sync",counts);main.post(()->done.done(out,null));
     }catch(Exception e){main.post(()->done.done(null,"设备诊断暂不可用，请重试"));}});}
     public boolean hasSession(){return hasSession;}
-    public boolean ready(){return !loginExpired&&!algorithms.stalled()&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
+    private boolean hasNetwork(){
+        NetworkInfo active=connectivity==null?null:connectivity.getActiveNetworkInfo();
+        return active!=null&&active.isConnected();
+    }
+    private void refreshNetwork(){
+        boolean connected=hasNetwork();
+        if(connected==networkConnected)return;
+        networkEpoch++;
+        ready=false;
+        networkConnected=connected;
+        if(!connected){pauseCamera();emit("网络已断开，核验已暂停；待确认记录保留");}
+        else emit("网络已恢复，正在重新确认平台核验条件");
+    }
+    public boolean ready(){return networkConnected&&readyNetworkEpoch==networkEpoch&&!loginExpired&&!algorithms.stalled()&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     private volatile JSONObject uiProfile=new JSONObject();
     private volatile long loadedFaces,loadTotal,loadElapsed;
@@ -371,6 +399,7 @@ public final class TerminalRuntime {
         }
     }
     private void heartbeat(boolean allowReady) throws Exception {
+        long connection=networkEpoch;
         pendingEvents=store.pendingCount(session.getString("sessionId"));
         JSONObject request=TerminalProtocol.ref(session).put("appVersion",TerminalProtocol.VERSION)
             .put("sdkStatus",algorithms.stalled()?"ERROR":engine.ready()?"READY":"MODEL_LOADING").put("localFaces",store.faces()).put("pendingEvents",pendingEvents);
@@ -391,7 +420,8 @@ public final class TerminalRuntime {
         lastHeartbeat=SystemClock.elapsedRealtime();lastHeartbeatWall=System.currentTimeMillis();
         rosterReady=result.optBoolean("rosterReady");
         pendingPeople=result.optLong("pendingSync")>0;
-        ready=allowReady&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
+        readyNetworkEpoch=connection;
+        ready=allowReady&&networkConnected&&connection==networkEpoch&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
         overview="景区："+profile.optString("scenicName")+"\n设备："+profile.optString("deviceName")
@@ -480,12 +510,12 @@ public final class TerminalRuntime {
         store.state(current.getString("sessionId"),"RELEASED");client.logout();session=null;hasSession=false;ready=false;platformSynced=false;rosterReady=false;lastHeartbeat=0;lastHeartbeatWall=0;overview="平台信息：未登录";uiProfile=new JSONObject();scanning=false;emit("同步与回执已完成，可以登录其他账号");
     }
     public void frame(byte[] bytes,int width,int height,int rotation){
-        if(!scanning||!authorized||!libraryReady()||!frameQueued.compareAndSet(false,true))return;
+        if(!scanning||!authorized||!ready()||!libraryReady()||!frameQueued.compareAndSet(false,true))return;
         final long epoch=viewEpoch;byte[] copy=bytes.clone();
         if(!algorithms.offer(()->{
             boolean handedOff=false;
             try{
-                if(!scanning||settingsOpen||epoch!=viewEpoch||!engine.ready())return;
+                if(!scanning||!ready()||epoch!=viewEpoch||!engine.ready())return;
                 TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation);
                 long now=SystemClock.elapsedRealtime();
                 if(!scanning||epoch!=viewEpoch)return;
@@ -509,15 +539,23 @@ public final class TerminalRuntime {
     }
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
         try{
-            if(!scanning||algorithms.stalled()||epoch!=viewEpoch||session==null||!"ACTIVE".equals(session.optString("state")))return;
+            if(!scanning||!ready()||epoch!=viewEpoch||session==null||!"ACTIVE".equals(session.optString("state")))return;
+            if(!hasNetwork()){main.post(this::refreshNetwork);return;}
             if(SystemClock.elapsedRealtime()-matchedAt>1500){algorithms.offer(gate::reset);return;}
-            boolean online=ready()&&match.failure.isEmpty();
-            String failure=!ready()?"NETWORK_UNAVAILABLE":match.failure.isEmpty()?"PLATFORM_TIMEOUT":match.failure;
+            long connection=networkEpoch;
+            boolean online=match.failure.isEmpty();
+            String failure=online?"PLATFORM_TIMEOUT":match.failure;
             JSONObject event=store.event(match.user,failure),result=null;pendingEvents=store.pendingCount(session.getString("sessionId"));boolean saved=false;
             try{
                 result=client.request(online?"/api/terminal/verify":"/api/terminal/recovery/events",event);
                 store.receipt(event,result);todayCache=null;saved=true;latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt")).put("confirmed",false);
-                boolean open=online&&TerminalProtocol.canOpen(result);
+                boolean currentConnection=connection==networkEpoch&&hasNetwork();
+                boolean open=online&&currentConnection&&TerminalProtocol.canOpen(result);
+                if(online&&!currentConnection){
+                    main.post(this::refreshNetwork);
+                    acknowledge(event,result);
+                    return;
+                }
                 String display=result.optString("displayText",open?"核验成功，请通行":"暂不可通行");
                 if(!open)display=TerminalDecisionText.describe(match.user>0,result.optString("reason"),display);
                 showResult(epoch,result.optBoolean("duplicate")?"该记录已处理，请点击下一位或移开后重新核验":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
@@ -543,7 +581,7 @@ public final class TerminalRuntime {
     private void localFeedback(long epoch,String key,String fallback){localFeedback(epoch,key,fallback,new JSONObject());}
     private void localFeedback(long epoch,String key,String fallback,JSONObject outcome){latestOutcome=outcome;JSONObject messages=feedback.optJSONObject("messages"),item=messages==null?null:messages.optJSONObject(key);showResult(epoch,item==null?fallback:item.optString("text",fallback),feedback.optBoolean("voiceEnabled",true)?(item==null?fallback:item.optString("speech")):"",false,key);}
     private void showResult(long epoch,String text,String speech,boolean open){showResult(epoch,text,speech,open,open?"pass":"denied");}
-    private void showResult(long epoch,String text,String speech,boolean open,String type){main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);});}
+    private void showResult(long epoch,String text,String speech,boolean open,String type){main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch&&(!open||hasNetwork()))l.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);});}
     private volatile JSONObject latestOutcome=new JSONObject();
     public JSONObject outcome(){try{return new JSONObject(latestOutcome.toString());}catch(Exception e){return new JSONObject();}}
     public boolean voiceAllowed(){return feedback.optBoolean("voiceEnabled",true);}
