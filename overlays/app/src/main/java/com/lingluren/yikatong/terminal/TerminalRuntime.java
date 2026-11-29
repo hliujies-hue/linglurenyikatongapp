@@ -766,7 +766,7 @@ public final class TerminalRuntime {
         store.state(current.getString("sessionId"),"RELEASED");client.logout();session=null;hasSession=false;ready=false;platformSynced=false;rosterReady=false;reviewOutcome=new JSONObject();lastHeartbeat=0;lastHeartbeatWall=0;pendingEvents=0;loginExpired=false;overview="平台信息：未登录";uiProfile=new JSONObject();scanning=false;emit("同步与回执已完成，可以登录其他账号");
     }
     public void frame(byte[] bytes,int width,int height,int rotation){
-        if(!scanning||!authorized||!ready()||!libraryReady()||!frameQueued.compareAndSet(false,true))return;
+        if(!scanning||!authorized||!ready()||!libraryReady()||hasReview()||!frameQueued.compareAndSet(false,true))return;
         final long epoch=viewEpoch;byte[] copy=bytes.clone();
         if(!algorithms.offer(()->{
             boolean handedOff=false;
@@ -775,7 +775,7 @@ public final class TerminalRuntime {
                 if(!hasCurrentNetwork(readyNetworkEpoch)){main.post(this::refreshNetwork);return;}
                 TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation);
                 long now=SystemClock.elapsedRealtime();
-                if(!scanning||epoch!=viewEpoch)return;
+                if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
                 if(now-lastDiagnostics>=800){
                     lastDiagnostics=now;String info=engine.diagnostics()+(match.failure.startsWith("GUIDE_")?" · "+guidance(match.failure):"");
                     main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics(info);});
@@ -823,7 +823,7 @@ public final class TerminalRuntime {
                 }
                 String display=result.optString("displayText",open?"核验成功，请通行":"暂不可通行");
                 if(!open)display=TerminalDecisionText.describe(match.user>0,result.optString("reason"),display);
-                showDecision(epoch,connection,online?event:null,result.optBoolean("duplicate")?"该记录已处理，请点击下一位或移开后重新核验":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
+                showDecision(epoch,connection,online?event:null,result.optBoolean("duplicate")?"该记录已处理，请下一位正对镜头":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
                 acknowledge(event,result);
             }catch(Exception e){
                 if(!saved){
