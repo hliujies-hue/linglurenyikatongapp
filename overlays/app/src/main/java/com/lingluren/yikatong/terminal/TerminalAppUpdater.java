@@ -33,12 +33,16 @@ final class TerminalAppUpdater {
     private boolean awaitingPermission;
     interface ConfigSource {JSONObject current();}
     private final ConfigSource source;
+    interface RateProof {String forURL(URL url);}
+    private final RateProof rateProof;
     private static final class ReadyAPK {
         final File file;
         final String key;
         ReadyAPK(File file,String key){this.file=file;this.key=key;}
     }
-    TerminalAppUpdater(Activity activity,ConfigSource source) {this.activity=activity;this.source=source;}
+    TerminalAppUpdater(Activity activity,ConfigSource source,RateProof rateProof){
+        this.activity=activity;this.source=source;this.rateProof=rateProof;
+    }
     static String releaseKey(JSONObject config){
         return config.optString("latestVersion").trim()+"\n"+
             config.optString("updateSha256").trim().toLowerCase(Locale.ROOT)+"\n"+config.optString("updateUrl").trim();
@@ -91,19 +95,28 @@ final class TerminalAppUpdater {
             long offset=resume&&file.isFile()?file.length():0;
             URL url=new URL(raw);
             TerminalDownloadRange range;
-            int redirects=0;
+            int redirects=0,rateRetries=0;
             while(true){
                 checkDownload(key);
                 if(!"https".equalsIgnoreCase(url.getProtocol()) || url.getHost().isEmpty() || url.getUserInfo()!=null || url.getRef()!=null)throw new IOException("更新地址必须是有效的 HTTPS 安装包地址");
                 connection=(HttpURLConnection)url.openConnection();connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(15000);connection.setReadTimeout(20000);
                 connection.setRequestProperty("Accept-Encoding","identity");
+                String proof=rateProof.forURL(url);
+                if(!proof.isEmpty())connection.setRequestProperty("X-YKT-Terminal-Rate",proof);
                 if(offset>0)connection.setRequestProperty("Range","bytes="+offset+"-");
                 int status=connection.getResponseCode();
                 if(status==301||status==302||status==303||status==307||status==308) {
                     String location=connection.getHeaderField("Location");connection.disconnect();
                     if(location==null||redirects++>=4)throw new IOException("下载地址重定向异常");
                     url=new URL(url,location);continue;
+                }
+                if(status==429){
+                    long retry=PlatformClient.retryAfterSeconds(connection.getHeaderField("Retry-After"));
+                    connection.disconnect();connection=null;
+                    if(rateRetries++>=2||retry>120)throw new IOException("平台正在限流，请等待 "+retry+" 秒后继续下载");
+                    waitForDownloadQuota(key,retry);
+                    continue;
                 }
                 if(status==416&&offset>0){resetPartial(file);offset=0;continue;}
                 if(status!=200&&status!=206)throw new IOException("安装包下载失败，HTTP "+status);
@@ -147,6 +160,16 @@ final class TerminalAppUpdater {
             ui(()->{progress.dismiss();if(!cancelled)message(replaced?"发布版本已变化":"更新未完成",reason+
                 (retained?"\n已保留下载进度，重新点击更新即可继续。":"\n请重新打开更新页面。"));});
         }finally {if(connection!=null)connection.disconnect();connection=null;RUNNING.set(false);}
+    }
+    private void waitForDownloadQuota(String key,long seconds) throws Exception {
+        long until=android.os.SystemClock.elapsedRealtime()+seconds*1000L;
+        while(android.os.SystemClock.elapsedRealtime()<until){
+            checkDownload(key);
+            long remaining=until-android.os.SystemClock.elapsedRealtime();
+            long displayed=Math.max(1,(remaining+999)/1000);
+            ui(()->progressText.setText("服务器请求较多，"+displayed+" 秒后继续下载"));
+            Thread.sleep(Math.max(1,Math.min(1000,remaining)));
+        }
     }
     private void checkDownload(String key) throws IOException {
         if(cancelled)throw new IOException("下载已取消");

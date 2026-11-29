@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class TerminalRuntime {
     public interface Listener { void status(String text,boolean ready,boolean hasSession); boolean result(String text,String speech,boolean open,String type); void communication(String text); void diagnostics(String text); }
     public interface Done { void done(String error); }
+    public interface RecordBackupDone { void done(String error,int incomplete); }
     public interface Stats { void done(JSONObject data,String error); }
     private static TerminalRuntime instance;
     public static synchronized TerminalRuntime get(Context context){if(instance==null)instance=new TerminalRuntime(context.getApplicationContext());return instance;}
@@ -44,6 +45,7 @@ public final class TerminalRuntime {
     private volatile Listener listener;
     private final ScheduledExecutorService configWorker=Executors.newSingleThreadScheduledExecutor();
     private volatile String configOrigin="";
+    private PlatformClient configClient;
     private volatile JSONObject appConfig=new JSONObject();
     public JSONObject appConfig(){try{return new JSONObject(appConfig.toString());}catch(Exception e){return new JSONObject();}}
     public String appBlockedReason(){
@@ -60,10 +62,25 @@ public final class TerminalRuntime {
     private void fetchAppConfig(Done done){
         String origin=configOrigin;if(origin.isEmpty()){if(done!=null)complete(done,"尚未设置平台地址");return;}
         try{
-            JSONObject next=new PlatformClient(origin).request("/api/terminal/app-config",null);
+            if(configClient==null||!origin.equals(configClient.origin()))configClient=new PlatformClient(origin);
+            configClient.rateProof(terminalRateProof(origin));
+            JSONObject next=configClient.request("/api/terminal/app-config",null);
             acceptAppConfig(origin,next,true);
             if(done!=null)complete(done,origin.equals(configOrigin)?null:"平台地址已变化，请重新检查更新");
         }catch(Exception e){if(done!=null)complete(done,e instanceof PlatformClient.ApiException&&((PlatformClient.ApiException)e).status==404?"当前平台尚未部署APP配置接口，请管理员先更新平台":"APP配置检查失败："+safe(e));}
+    }
+    private String terminalRateProof(String origin){
+        JSONObject current=session;
+        if(current==null||!origin.equals(current.optString("origin")))return "";
+        try{
+            return android.util.Base64.encodeToString(TerminalProtocol.ref(current).toString()
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8),android.util.Base64.URL_SAFE|android.util.Base64.NO_PADDING|android.util.Base64.NO_WRAP);
+        }catch(org.json.JSONException malformed){return "";}
+    }
+    public String apkRateProof(java.net.URL url){
+        String origin=configOrigin;
+        if(!TerminalEndpointPolicy.isPlatformAPK(origin,url))return "";
+        return terminalRateProof(origin);
     }
     private synchronized void acceptAppConfig(String origin,JSONObject next,boolean publicResponse){
         if(next==null||!origin.equals(configOrigin))return;
@@ -173,7 +190,7 @@ public final class TerminalRuntime {
         }
         actor.execute(()->{try{session=store.active();hasSession=session!=null;if(hasSession){connect();pendingEvents=store.pendingCount(currentSessionId());refreshReview();}String cfg=store.metadata("feedback","{}");feedback=new JSONObject(cfg);emit(hasSession?"已恢复原账号，等待设备授权":"请登录景区子账号，已激活设备将自动恢复算法授权");}catch(Exception e){failure(e);}});
         actor.scheduleWithFixedDelay(this::tick,1+jitter.nextInt(5),1,TimeUnit.SECONDS);
-        configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),5,30,TimeUnit.SECONDS);
+        configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),java.util.concurrent.ThreadLocalRandom.current().nextInt(5,35),30,TimeUnit.SECONDS);
     }
     public void attach(Listener value){listener=value;emit(lastStatus);value.communication(presence.status());}
     public void detach(Listener value){if(listener==value)listener=null;pauseCamera();}
@@ -535,9 +552,10 @@ public final class TerminalRuntime {
         }
         JSONObject result=event.optJSONObject("savedResponse");
         event.remove("savedResponse");
-        if(event.optBoolean("localReceiptUnreadable")){
+        if(event.optBoolean("localReceiptUnreadable")||event.optBoolean("localReceiptLookup")){
             String resultCode=event.optString("localReceiptResult"),reason=event.optString("localReceiptReason");
             event.remove("localReceiptUnreadable");
+            event.remove("localReceiptLookup");
             event.remove("localReceiptResult");
             event.remove("localReceiptReason");
             result=readOriginalReceipt(event,resultCode,reason);
@@ -856,24 +874,37 @@ public final class TerminalRuntime {
     private String todayCacheSession="",todayCacheDay="";
     private long todayCachedAt,todayCacheRevision;
     private volatile long eventRevision;
-    public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,Done done){
-        pauseCamera();actor.execute(()->{try{
+    public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,RecordBackupDone done){
+        pauseCamera();actor.execute(()->{int incomplete=0;try{
             if(restore){
                 int count;
                 try(java.io.InputStream in=context.getContentResolver().openInputStream(uri)){
                     if(in==null)throw new IllegalStateException("无法读取备份文件");
                     byte[] plain=TerminalBackupCrypto.decrypt(in,password);
-                    try{count=store.restoreRecords(new JSONObject(new String(plain,"UTF-8")),origin,fingerprint);}
+                    try{
+                        JSONObject archive=new JSONObject(new String(plain,"UTF-8"));
+                        incomplete=archive.optInt("incompleteRecords",0);
+                        count=store.restoreRecords(archive,origin,fingerprint);
+                    }
                     finally{java.util.Arrays.fill(plain,(byte)0);}
                 }
                 ready=false;nextTick=0;uploadCursor=0;eventRevision++;
                 pendingEvents=store.pendingCount(currentSessionId());refreshReview();
                 emit("已合并恢复"+count+"条记录，正在核对平台回执");
             }
-            else {byte[] plain=store.backupRecords(origin,fingerprint).toString().getBytes("UTF-8");try(java.io.OutputStream out=context.getContentResolver().openOutputStream(uri,"wt")){if(out==null)throw new IllegalStateException("无法写入备份文件");TerminalBackupCrypto.encrypt(plain,password,out);}finally{java.util.Arrays.fill(plain,(byte)0);}}
-            complete(done,null);
+            else {
+                JSONObject backup=store.backupRecords(origin,fingerprint);
+                incomplete=backup.optInt("incompleteRecords",0);
+                byte[] plain=backup.toString().getBytes("UTF-8");
+                try(java.io.OutputStream out=context.getContentResolver().openOutputStream(uri,"wt")){
+                    if(out==null)throw new IllegalStateException("无法写入备份文件");
+                    TerminalBackupCrypto.encrypt(plain,password,out);
+                }finally{java.util.Arrays.fill(plain,(byte)0);}
+            }
+            int skipped=incomplete;
+            main.post(()->done.done(null,skipped));
             if(restore)tick();
-        }catch(Exception e){complete(done,safe(e));}finally{java.util.Arrays.fill(password,'\0');}});
+        }catch(Exception e){main.post(()->done.done(safe(e),0));}finally{java.util.Arrays.fill(password,'\0');}});
     }
     public void today(Stats done){
         readPlatform(done,(connection,id)->{

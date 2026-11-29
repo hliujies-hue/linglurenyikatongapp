@@ -22,16 +22,28 @@ public final class TerminalStore extends SQLiteOpenHelper {
     void migrationListener(MigrationListener listener){migration=listener;}
     private final TerminalStorageCrypto crypto;
     public TerminalStore(Context context) { this(context,"terminal-v2.db"); }
-    TerminalStore(Context context,String database) { super(context,database,null,2);crypto=new TerminalStorageCrypto(context.getApplicationContext(),database); }
+    TerminalStore(Context context,String database) { super(context,database,null,3);crypto=new TerminalStorageCrypto(context.getApplicationContext(),database); }
     @Override public void onConfigure(SQLiteDatabase db) { db.setForeignKeyConstraintsEnabled(true);try(Cursor secure=db.rawQuery("PRAGMA secure_delete=ON",null)){secure.moveToFirst();} }
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE sessions(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL, last_sequence INTEGER NOT NULL DEFAULT 0, reset_done INTEGER NOT NULL DEFAULT 0,active_slot INTEGER UNIQUE DEFAULT 1)");
-        db.execSQL("CREATE TABLE events(session_id TEXT NOT NULL REFERENCES sessions(id),sequence INTEGER NOT NULL,event_id TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,response TEXT,response_result TEXT,response_reason TEXT,confirmed_at INTEGER,created_at INTEGER NOT NULL,PRIMARY KEY(session_id,sequence))");
+        db.execSQL("CREATE TABLE events(session_id TEXT NOT NULL REFERENCES sessions(id),sequence INTEGER NOT NULL,event_id TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,response TEXT,response_result TEXT,response_reason TEXT,confirmed_at INTEGER,recovery_lookup INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(session_id,sequence))");
         db.execSQL("CREATE INDEX event_pending ON events(session_id,confirmed_at,sequence)");
         db.execSQL("CREATE TABLE faces(local_id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL UNIQUE,target_hash TEXT NOT NULL,feature BLOB NOT NULL)");
         db.execSQL("CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT NOT NULL)");
+        createRecoveryArchive(db);
     }
-    @Override public void onUpgrade(SQLiteDatabase db,int oldVersion,int newVersion) { if(oldVersion==1&&newVersion==2){db.execSQL("ALTER TABLE events ADD COLUMN response_result TEXT");db.execSQL("ALTER TABLE events ADD COLUMN response_reason TEXT");return;}throw new IllegalStateException("不支持的记录库版本，请联系平台，禁止清除应用数据"); }
+    private static void createRecoveryArchive(SQLiteDatabase db){
+        db.execSQL("CREATE TABLE event_recovery_archive(session_id TEXT NOT NULL,sequence INTEGER NOT NULL,event_id TEXT NOT NULL,original TEXT NOT NULL,repaired_at INTEGER NOT NULL)");
+    }
+    @Override public void onUpgrade(SQLiteDatabase db,int oldVersion,int newVersion) {
+        if(newVersion!=3||oldVersion<1||oldVersion>2)throw new IllegalStateException("不支持的记录库版本，请联系平台，禁止清除应用数据");
+        if(oldVersion==1){
+            db.execSQL("ALTER TABLE events ADD COLUMN response_result TEXT");
+            db.execSQL("ALTER TABLE events ADD COLUMN response_reason TEXT");
+        }
+        db.execSQL("ALTER TABLE events ADD COLUMN recovery_lookup INTEGER NOT NULL DEFAULT 0");
+        createRecoveryArchive(db);
+    }
     @Override public void onOpen(SQLiteDatabase db){
         super.onOpen(db);
         db.execSQL("CREATE TABLE IF NOT EXISTS crypto_state(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
@@ -181,7 +193,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
     JSONObject review(String sessionId) throws Exception {
         String id=metadata("event_review:"+sessionId,"");
         if(id.isEmpty())return new JSONObject();
-        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
+        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at,recovery_lookup FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
             if(!row.moveToFirst())return new JSONObject();
             JSONObject review=new JSONObject().put("eventId",id);
             JSONObject event;
@@ -190,14 +202,15 @@ public final class TerminalStore extends SQLiteOpenHelper {
             }catch(Exception unreadable){
                 return review.put("localPayloadUnreadable",true);
             }
-            return review.put("occurredAt",event.optString("occurredAt"))
-                .put("result",row.getString(1)).put("reason",row.getString(2)).put("confirmed",!row.isNull(3));
+            review.put("occurredAt",event.optString("occurredAt"));
+            if(row.getInt(4)!=0)return review;
+            return review.put("result",row.getString(1)).put("reason",row.getString(2)).put("confirmed",!row.isNull(3));
         }
     }
     public List<JSONObject> pending(String id) throws Exception {return pending(id,0);}
     public List<JSONObject> pending(String id,long afterSequence) throws Exception {
         List<JSONObject> out=new ArrayList<>();
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,response_result,response_reason FROM events WHERE session_id=? AND confirmed_at IS NULL AND sequence>? ORDER BY sequence LIMIT 20",new String[]{id,Long.toString(afterSequence)})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,response_result,response_reason,recovery_lookup FROM events WHERE session_id=? AND confirmed_at IS NULL AND sequence>? ORDER BY sequence LIMIT 20",new String[]{id,Long.toString(afterSequence)})){
             while(c.moveToNext()){
                 JSONObject event;
                 try{
@@ -206,7 +219,9 @@ public final class TerminalStore extends SQLiteOpenHelper {
                     out.add(new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("localPayloadUnreadable",true));
                     continue;
                 }
-                if(!c.isNull(3)){
+                if(c.getInt(6)!=0){
+                    event.put("localReceiptLookup",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
+                }else if(!c.isNull(3)){
                     try{event.put("savedResponse",new JSONObject(crypto.open(c.getString(3),"response")));}
                     catch(Exception unreadable){
                         event.put("localReceiptUnreadable",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
@@ -220,7 +235,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
     public long pendingCount(String id){return DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM events WHERE session_id=? AND confirmed_at IS NULL",new String[]{id});}
     public void receipt(JSONObject event,JSONObject response) throws Exception {
         TerminalProtocol.validateReceipt(event,response);
-        ContentValues v=new ContentValues();v.put("response",seal(response.toString(),"response"));v.put("response_result",response.optString("result"));v.put("response_reason",response.optString("reason"));
+        ContentValues v=new ContentValues();v.put("response",seal(response.toString(),"response"));v.put("recovery_lookup",0);v.put("response_result",response.optString("result"));v.put("response_reason",response.optString("reason"));
         if(getWritableDatabase().update("events",v,"session_id=? AND sequence=? AND event_id=?",new String[]{event.getString("sessionId"),event.getString("sequence"),event.getString("eventId")})!=1)throw new IllegalStateException("核验回执保存失败，禁止通行");
     }
     public void confirmed(JSONObject event) throws Exception {
@@ -273,34 +288,112 @@ public final class TerminalStore extends SQLiteOpenHelper {
         getWritableDatabase().update("faces",v,"local_id=?",new String[]{Integer.toString(id)});return id;
     }
     public JSONObject backupRecords(String origin,String fingerprint)throws Exception {
-        JSONObject active=active();if(active==null)throw new IllegalStateException("请先登录原账号后备份记录");
+        JSONObject active=active();
+        if(active==null)throw new IllegalStateException("请先登录原账号后备份记录");
         if(!origin.equals(active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
-        org.json.JSONArray rows=new org.json.JSONArray();long bytes=0;
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,confirmed_at,created_at FROM events WHERE session_id=? ORDER BY sequence",new String[]{active.getString("sessionId")})){
+        org.json.JSONArray rows=new org.json.JSONArray();
+        int incomplete=0;
+        long bytes=0;
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=? ORDER BY sequence",new String[]{active.getString("sessionId")})){
             while(c.moveToNext()){
-                JSONObject row=new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("payload",crypto.open(c.getString(2),"payload")).put("response",c.isNull(3)?JSONObject.NULL:crypto.open(c.getString(3),"response")).put("confirmedAt",c.isNull(4)?JSONObject.NULL:c.getLong(4)).put("createdAt",c.getLong(5));
-                bytes+=row.toString().getBytes("UTF-8").length;if(bytes>24L*1024*1024)throw new IllegalStateException("记录超过备份容量，请联系管理员归档");rows.put(row);
+                String payload=readEventJSON(c.getString(2),"payload");
+                if(payload==null){incomplete++;continue;}
+                String response=c.isNull(3)?null:readEventJSON(c.getString(3),"response");
+                if(!c.isNull(3)&&response==null)incomplete++;
+                JSONObject row=new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("payload",payload)
+                    .put("response",response==null?JSONObject.NULL:response).put("confirmedAt",c.isNull(4)?JSONObject.NULL:c.getLong(4))
+                    .put("createdAt",c.getLong(5)).put("hadReceipt",!c.isNull(3)||c.getInt(6)!=0)
+                    .put("receiptResult",c.getString(7)).put("receiptReason",c.getString(8));
+                bytes+=row.toString().getBytes("UTF-8").length;
+                if(bytes>24L*1024*1024)throw new IllegalStateException("记录超过备份容量，请联系管理员归档");
+                rows.put(row);
             }
         }
-        return new JSONObject().put("format",1).put("origin",origin).put("fingerprint",fingerprint).put("sessionId",active.getString("sessionId")).put("createdAt",System.currentTimeMillis()).put("events",rows);
+        if(rows.length()==0&&incomplete>0)throw new IllegalStateException("当前会话没有可导出的记录，请保留本机数据并联系管理员");
+        return new JSONObject().put("format",1).put("origin",origin).put("fingerprint",fingerprint).put("sessionId",active.getString("sessionId"))
+            .put("createdAt",System.currentTimeMillis()).put("events",rows).put("incompleteRecords",incomplete);
+    }
+    private String readEventJSON(String sealed,String field){
+        try{
+            String plain=crypto.open(sealed,field);
+            new JSONObject(plain);
+            return plain;
+        }catch(IllegalStateException|org.json.JSONException unreadable){return null;}
     }
     public int restoreRecords(JSONObject archive,String origin,String fingerprint)throws Exception {
-        JSONObject active=active();if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
+        JSONObject active=active();
+        if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
         String id=active.getString("sessionId");
-        if(archive.optInt("format")!=1||!origin.equals(archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||!id.equals(archive.optString("sessionId"))||!origin.equals(active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("备份必须属于本设备、本平台及当前会话");
-        org.json.JSONArray rows=archive.getJSONArray("events");SQLiteDatabase db=getWritableDatabase();db.beginTransaction();int added=0;
-        try{for(int i=0;i<rows.length();i++){
-            JSONObject row=rows.getJSONObject(i),event=new JSONObject(row.getString("payload"));long seq=row.getLong("sequence");
-            if(seq<1||seq>active.getLong("lastSequence")||!id.equals(event.optString("sessionId"))||seq!=event.optLong("sequence")||!row.getString("eventId").equals(event.optString("eventId")))throw new IllegalStateException("备份记录序号或会话不匹配，未恢复任何记录");
-            try(Cursor existing=db.rawQuery("SELECT event_id,payload FROM events WHERE session_id=? AND sequence=?",new String[]{id,Long.toString(seq)})){
-                if(existing.moveToFirst()){if(!row.getString("eventId").equals(existing.getString(0))||!row.getString("payload").equals(crypto.open(existing.getString(1),"payload")))throw new IllegalStateException("备份与现有记录冲突，未覆盖原记录");continue;}
+        if(archive.optInt("format")!=1||!origin.equals(archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||
+            !id.equals(archive.optString("sessionId"))||!origin.equals(active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))
+            throw new IllegalStateException("备份必须属于本设备、本平台及当前会话");
+        org.json.JSONArray rows=archive.getJSONArray("events");
+        SQLiteDatabase db=getWritableDatabase();
+        db.beginTransaction();
+        int restored=0;
+        try{
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                String payload=row.getString("payload"),eventId=row.getString("eventId");
+                JSONObject event=new JSONObject(payload);
+                long seq=row.getLong("sequence");
+                if(seq<1||seq>active.getLong("lastSequence")||!id.equals(event.optString("sessionId"))||
+                    seq!=event.optLong("sequence")||!eventId.equals(event.optString("eventId"))||
+                    !fingerprint.equals(event.optString("fingerprint"))||active.getLong("generation")!=event.optLong("generation")||
+                    !active.getString("sessionToken").equals(event.optString("sessionToken")))
+                    throw new IllegalStateException("备份记录与原设备会话不匹配，未恢复任何记录");
+                JSONObject backupReceipt=row.isNull("response")?null:new JSONObject(row.getString("response"));
+                if(backupReceipt!=null)TerminalProtocol.validateReceipt(event,backupReceipt);
+                boolean knownReceipt=backupReceipt!=null||!row.isNull("confirmedAt")||row.optBoolean("hadReceipt");
+                String backupResult=backupReceipt!=null?backupReceipt.optString("result"):row.optString("receiptResult");
+                String backupReason=backupReceipt!=null?backupReceipt.optString("reason"):row.optString("receiptReason");
+                String[] rowKey={id,Long.toString(seq)};
+                try(Cursor existing=db.rawQuery("SELECT event_id,payload,response,response_result,response_reason,confirmed_at,recovery_lookup FROM events WHERE session_id=? AND sequence=?",rowKey)){
+                    if(existing.moveToFirst()){
+                        String original=readEventJSON(existing.getString(1),"payload");
+                        if(!eventId.equals(existing.getString(0))||(original!=null&&!payload.equals(original)))
+                            throw new IllegalStateException("备份与现有记录冲突，未覆盖原记录");
+                        if(original!=null)continue;
+                        archiveDamagedRecord(db,existing,id,seq,eventId);
+                        ContentValues repair=new ContentValues();
+                        repair.put("payload",seal(payload,"payload"));
+                        repair.putNull("response");repair.putNull("confirmed_at");
+                        String priorResult=existing.isNull(3)?"":existing.getString(3);
+                        String priorReason=existing.isNull(4)?"":existing.getString(4);
+                        if((!priorResult.isEmpty()&&!backupResult.isEmpty()&&!priorResult.equals(backupResult))||
+                            (!priorReason.isEmpty()&&!backupReason.isEmpty()&&!priorReason.equals(backupReason)))
+                            throw new IllegalStateException("原回执与备份结果不一致，未恢复任何记录");
+                        repair.put("response_result",priorResult.isEmpty()?backupResult:priorResult);
+                        repair.put("response_reason",priorReason.isEmpty()?backupReason:priorReason);
+                        repair.put("recovery_lookup",knownReceipt||!existing.isNull(2)||!existing.isNull(5)||existing.getInt(6)!=0||!priorResult.isEmpty()?1:0);
+                        if(db.update("events",repair,"session_id=? AND sequence=?",rowKey)!=1)
+                            throw new IllegalStateException("原记录已变更，未恢复任何记录");
+                        restored++;
+                        continue;
+                    }
+                }
+                ContentValues v=new ContentValues();v.put("session_id",id);v.put("sequence",seq);v.put("event_id",eventId);
+                v.put("payload",seal(payload,"payload"));v.put("created_at",row.getLong("createdAt"));
+                // If a platform receipt ever existed, lookup can only reconcile the original decision.
+                if(knownReceipt){
+                    v.put("recovery_lookup",1);
+                    v.put("response_result",backupResult);v.put("response_reason",backupReason);
+                    if(backupReceipt!=null)v.put("response",seal(backupReceipt.toString(),"response"));
+                }
+                db.insertOrThrow("events",null,v);
+                restored++;
             }
-            if(!row.isNull("response"))TerminalProtocol.validateReceipt(event,new JSONObject(row.getString("response")));
-            ContentValues v=new ContentValues();v.put("session_id",id);v.put("sequence",seq);v.put("event_id",row.getString("eventId"));v.put("payload",seal(row.getString("payload"),"payload"));v.put("created_at",row.getLong("createdAt"));
-            if(!row.isNull("response")){JSONObject reply=new JSONObject(row.getString("response"));v.put("response",seal(reply.toString(),"response"));v.put("response_result",reply.optString("result"));v.put("response_reason",reply.optString("reason"));}
-            // Reconfirm restored receipts with the platform. Never treat restoration as new admission.
-            db.insertOrThrow("events",null,v);added++;
-        }db.setTransactionSuccessful();return added;}finally{db.endTransaction();}
+            db.setTransactionSuccessful();
+            return restored;
+        }finally{db.endTransaction();}
+    }
+    private void archiveDamagedRecord(SQLiteDatabase db,Cursor current,String session,long sequence,String eventId) throws Exception {
+        JSONObject original=new JSONObject().put("payload",current.getString(1)).put("response",current.getString(2))
+            .put("result",current.getString(3)).put("reason",current.getString(4))
+            .put("confirmedAt",current.isNull(5)?JSONObject.NULL:current.getLong(5)).put("recoveryLookup",current.getInt(6));
+        ContentValues row=new ContentValues();row.put("session_id",session);row.put("sequence",sequence);row.put("event_id",eventId);
+        row.put("original",seal(original.toString(),"event-recovery:"+eventId));row.put("repaired_at",System.currentTimeMillis());
+        db.insertOrThrow("event_recovery_archive",null,row);
     }
     public JSONObject dashboard(String sessionID) throws Exception {
         java.util.Calendar day=java.util.Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai"));

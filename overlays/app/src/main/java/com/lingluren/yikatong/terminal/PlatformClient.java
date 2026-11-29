@@ -11,6 +11,7 @@ import javax.net.ssl.HttpsURLConnection;
 public final class PlatformClient {
     private final String origin;
     private String token="";
+    private String rateProof="";
     private volatile long retryUntil;
     public long retryDelayMillis(){return Math.max(0,(retryUntil-System.nanoTime())/1000000L);}
     public static final class ApiException extends TerminalDrainCoordinator.ResponseException {
@@ -29,6 +30,11 @@ public final class PlatformClient {
     public PlatformClient(String origin){this.origin=TerminalEndpointPolicy.normalizeOrigin(origin);}
     public String origin(){return origin;}
     public void token(String token){this.token=token;}
+    void rateProof(String proof){rateProof=proof;}
+    static long retryAfterSeconds(String header){
+        try{return Math.max(1,Math.min(3600,Long.parseLong(header)));}
+        catch(NumberFormatException invalid){return 60;}
+    }
     public JSONObject request(String path,JSONObject body) throws Exception {
         TerminalEndpointPolicy.requirePath(path);return json(path,body);
     }
@@ -44,13 +50,19 @@ public final class PlatformClient {
         long wait=retryDelayMillis();if(wait>0)throw new ApiException(429,"平台限流保护中，请等待"+((wait+999)/1000)+"秒后重试；本机记录保留");
         HttpsURLConnection connection=(HttpsURLConnection)new URL(origin+path).openConnection();configure(connection);
         if(!token.isEmpty()&&!path.startsWith("/api/terminal/recovery/"))connection.setRequestProperty("Authorization","Bearer "+token);
+        if(!rateProof.isEmpty()&&"/api/terminal/app-config".equals(path))connection.setRequestProperty("X-YKT-Terminal-Rate",rateProof);
         try {
             if(body!=null){connection.setRequestMethod("POST");connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/json; charset=utf-8");
                 byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);connection.setFixedLengthStreamingMode(bytes.length);
                 try(OutputStream out=connection.getOutputStream()){out.write(bytes);}
             }
             int http=connection.getResponseCode();
-            if(http==429){long seconds=60;try{seconds=Long.parseLong(connection.getHeaderField("Retry-After"));}catch(Exception ignored){}seconds=Math.max(1,Math.min(3600,seconds));retryUntil=System.nanoTime()+seconds*1000000000L;throw new ApiException(429,"平台请求达到限流额度，等待"+seconds+"秒后自动重试；本机记录保留");}
+            if(http==429){
+                long seconds=retryAfterSeconds(connection.getHeaderField("Retry-After"));
+                retryUntil=System.nanoTime()+seconds*1000000000L;
+                String retry="/api/terminal/login".equals(path)?"秒后重新验证；密码不会保存":"秒后重试；本机记录保留";
+                throw new ApiException(429,"平台请求达到限流额度，请等待"+seconds+retry);
+            }
             InputStream stream=http>=400?connection.getErrorStream():connection.getInputStream();
             if(stream==null)throw new ApiException(http,"平台连接异常（"+http+"）");
             JSONObject reply;

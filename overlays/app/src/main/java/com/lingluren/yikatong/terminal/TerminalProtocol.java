@@ -3,9 +3,9 @@ import org.json.JSONObject;
 
 /** Wire validation shared by the durable journal and retry loop. */
 public final class TerminalProtocol {
-    public static final String VERSION="0.7.37-field-safety";
+    public static final String VERSION="0.7.38-field-recovery";
     private TerminalProtocol(){}
-    public static JSONObject ref(JSONObject session) throws Exception {
+    public static JSONObject ref(JSONObject session) throws org.json.JSONException {
         return new JSONObject().put("sessionId",session.getString("sessionId")).put("sessionToken",session.getString("sessionToken")).put("generation",session.getLong("generation")).put("fingerprint",session.getString("fingerprint"));
     }
     public static void validateSession(JSONObject s) throws Exception {

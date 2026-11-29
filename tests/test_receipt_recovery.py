@@ -19,6 +19,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import com.lingluren.yikatong.terminal.TerminalDrainCoordinator;
 public class ReceiptRecoveryTest {
+    interface RecordBackupDone {void done(String error,int incomplete);}
     interface Done { void done(String error); }
     static class android {static class net {static class Uri {}}}
     static class Resolver {
@@ -56,6 +57,7 @@ public class ReceiptRecoveryTest {
         public JSONObject put(String key,Object value){super.put(key,value);return this;}
         String optString(String key){return (String)getOrDefault(key,"");}
         String getString(String key){return (String)get(key);}
+        int optInt(String k,int fallback){return containsKey(k)?(int)optLong(k):fallback;}
         long getLong(String key){return ((Number)get(key)).longValue();}
         long optLong(String key){return optLong(key,0);}
         long optLong(String key,long fallback){return ((Number)getOrDefault(key,fallback)).longValue();}
@@ -196,6 +198,8 @@ public class ReceiptRecoveryTest {
     final Engine engine=new Engine();
     final Algorithms algorithms=new Algorithms();
     final Presence presence=new Presence();
+    static class MainThread {void post(Runnable action){action.run();}}
+    final MainThread main=new MainThread();
     final ScheduledExecutorService actor=Executors.newSingleThreadScheduledExecutor();
     ReceiptRecoveryTest(PlatformClient client,Store store){this.client=client;this.store=store;session=store.active();}
     void emit(String value){lastStatus=value;}
@@ -275,7 +279,7 @@ public class ReceiptRecoveryTest {
         client=new PlatformClient();store=new Store();store.confirmed=true;
         ReceiptRecoveryTest restored=new ReceiptRecoveryTest(client,store);
         restored.loginExpired=true;
-        restored.recordBackup(new android.net.Uri(),new char[]{'p'},true,"https://fixture.test","fixture",e->check(e==null,"restore failed"));
+        restored.recordBackup(new android.net.Uri(),new char[]{'p'},true,"https://fixture.test","fixture",(e,incomplete)->check(e==null&&incomplete==0,"restore failed"));
         restored.actor.submit(()->{}).get();
         check(store.confirmed&&client.uploads==1&&client.eventAcks==1&&restored.pendingEvents==0,"restore did not wake expired-login recovery");
         restored.actor.shutdownNow();
@@ -338,6 +342,15 @@ public class ReceiptRecoveryTest {
             &&store.journal.containsKey(1L)&&!store.journal.containsKey(2L),
             "damaged payload sent to platform, or later damaged receipt was not recovered with read-only lookup");
         damaged.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest restoredPass=new ReceiptRecoveryTest(client,store);
+        client.missingLookup=true;
+        store.journal.put(1L,store.event.put("localReceiptLookup",true).put("localReceiptResult","PASS"));
+        try{restoredPass.upload();throw new AssertionError("missing original decision was silently recreated");}
+        catch(PlatformClient.ApiException e){check(e.status==409,"unexpected missing receipt result");}
+        check(client.lookups==1&&client.uploads==0&&store.journal.containsKey(1L),"restored record with original receipt must be lookup-only");
+        restoredPass.actor.shutdownNow();
         System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore and review barrier");
     }
 }

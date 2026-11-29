@@ -4,7 +4,7 @@
   "stateDirectory": "C:\\ProgramData\\YikatongBuild\\state",
   "apiBase": "https://ykt.qiliai.com/api",
   "uploadBase": "https://ykt.qiliai.com/app-artifact-upload",
-  "publicBase": "https://ykt.qiliai.com/app-artifacts",
+  "publicBase": "https://ykt.qiliai.com/api/terminal/apks",
   "sourceCommit": "REPLACE_WITH_APPROVED_APP_COMMIT_40_HEX",
   "certificateSHA256": "REPLACE_WITH_ORIGINAL_SIGNING_CERTIFICATE_64_HEX",
   "workerTokenFile": "C:\\ProgramData\\YikatongBuild\\worker.token",

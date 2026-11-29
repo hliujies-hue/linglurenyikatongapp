@@ -272,9 +272,7 @@ class Worker:
                 raise ValueError('Local artifact changed')
             name = job['id'] + '-' + receipt['sha256'] + '.apk'
             self.upload_apk(apk, name)
-            downloaded = task / 'public-verified.apk'
-            self.download(self.public + '/' + name, downloaded, MAX_APK, receipt['sha256'])
-            downloaded.unlink()
+            # The platform's authenticated finish call verifies the stored SHA256 before marking READY.
             payload = dict(receipt, id=job['id'], lease=packet['lease'], failure='')
         except Exception:
             # Never publish raw tool exceptions, paths, logs or credentials to the platform.

@@ -23,4 +23,15 @@ public final class TerminalEndpointPolicy {
     public static void requirePath(String path) {
         if (path==null || !path.matches("/api/[A-Za-z0-9/_-]+")) throw new IllegalArgumentException("接口地址无效");
     }
+
+    public static boolean isPlatformAPK(String origin,java.net.URL url){
+        try{
+            java.net.URI base=new java.net.URI(origin),target=url.toURI();
+            int basePort=base.getPort()==-1?443:base.getPort();
+            int targetPort=target.getPort()==-1?443:target.getPort();
+            return "https".equals(base.getScheme())&&"https".equals(target.getScheme())&&base.getHost()!=null&&base.getHost().equalsIgnoreCase(target.getHost())&&
+                basePort==targetPort&&target.getRawUserInfo()==null&&target.getRawQuery()==null&&target.getRawFragment()==null&&
+                target.getRawPath()!=null&&target.getRawPath().matches("/api/terminal/apks/[a-f0-9]{32}-[a-f0-9]{64}[.]apk");
+        }catch(java.net.URISyntaxException invalid){return false;}
+    }
 }

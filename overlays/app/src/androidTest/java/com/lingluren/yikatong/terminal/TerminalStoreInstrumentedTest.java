@@ -122,6 +122,31 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   store.getWritableDatabase().delete("events","session_id=?",new String[]{id});assertEquals(1,store.restoreRecords(archive,origin,fp));assertEquals(1,store.pendingCount(id));assertEquals(0,store.restoreRecords(archive,origin,fp));
   assertEquals(2,store.event(43,"NO_MATCH").getLong("sequence"));
  }
+ public void testDamagedRecordCanBeRestoredWithoutDiscardingOriginal() throws Exception {
+  String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  JSONObject first=store.event(42,"PLATFORM_TIMEOUT");
+  store.receipt(first,receipt(first));
+  store.event(43,"NO_MATCH");
+  JSONObject original=store.backupRecords(origin,fp);
+  String eventId=first.getString("eventId");
+  android.content.ContentValues corrupted=new android.content.ContentValues();
+  corrupted.put("payload","enc1:corrupt");
+  store.getWritableDatabase().update("events",corrupted,"event_id=?",new String[]{eventId});
+  JSONObject partial=store.backupRecords(origin,fp);
+  assertEquals(1,partial.getInt("incompleteRecords"));
+  assertEquals(1,partial.getJSONArray("events").length());
+  assertEquals(1,store.restoreRecords(original,origin,fp));
+  assertEquals(1L,android.database.DatabaseUtils.longForQuery(store.getReadableDatabase(),
+      "SELECT COUNT(*) FROM event_recovery_archive WHERE event_id=?",new String[]{eventId}));
+  assertEquals(eventId,store.pending(id).get(0).getString("eventId"));
+  assertFalse(store.pending(id).get(0).has("savedResponse"));
+  assertTrue(store.pending(id).get(0).optBoolean("localReceiptLookup"));
+  assertEquals("PASS",store.pending(id).get(0).optString("localReceiptResult"));
+  assertEquals("",store.review(id).optString("result"));
+  assertEquals(0,store.restoreRecords(original,origin,fp));
+  assertEquals(2L,store.active().getLong("lastSequence"));
+ }
  public void testFaceBatchUsesKeysetAndPreservesIdGaps() throws Exception {
   int first=store.saveFace(10,"first",new byte[512]);
   int deleted=store.saveFace(11,"removed",new byte[512]);
