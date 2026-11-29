@@ -277,12 +277,20 @@ public final class TerminalRuntime {
     public void authorize(){authorized=true;actor.execute(()->{if(pendingLogin!=null)finishLogin(pendingLogin);nextTick=0;tick();});}
     public void activationFailed(String error){actor.execute(()->{if(pendingLogin!=null)failLogin(pendingLogin,error);});}
     public void pauseCamera(){scanning=false;viewEpoch++;}
-    public boolean startCamera(){
+    public boolean startCamera(boolean newRound){
         refreshNetwork();
         if(!ready()||hasReview())return false;
         long epoch=++viewEpoch;
         scanning=true;
-        algorithms.offer(()->{if(scanning&&epoch==viewEpoch)gate.interruptFrames();});
+        if(!algorithms.offer(()->{
+            if(scanning&&epoch==viewEpoch){
+                if(newRound)gate.reset();
+                else gate.interruptFrames();
+            }
+        })){
+            pauseCamera();
+            return false;
+        }
         return true;
     }
     public void nextAttempt(){
@@ -823,7 +831,7 @@ public final class TerminalRuntime {
                 }
                 String display=result.optString("displayText",open?"核验成功，请通行":"暂不可通行");
                 if(!open)display=TerminalDecisionText.describe(match.user>0,result.optString("reason"),display);
-                showDecision(epoch,connection,online?event:null,result.optBoolean("duplicate")?"该记录已处理，请下一位正对镜头":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
+                showDecision(epoch,connection,online?event:null,result.optBoolean("duplicate")?"该记录已处理，可点击继续核验开启新一轮":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
                 acknowledge(event,result);
             }catch(Exception e){
                 if(!saved){
