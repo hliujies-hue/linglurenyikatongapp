@@ -10,6 +10,14 @@ public final class TerminalAppPolicyTest {
   for(String value:new String[]{"0.07.10","0.7","0.7.10-","0.7.10000","+0.7.10"}){
    boolean failed=false;try{TerminalAppPolicy.older(value,"1.0.0");}catch(Exception e){failed=true;}if(!failed)throw new AssertionError(value);
   }
+  if(TerminalAppPolicy.requiredVersion("0.7.32","0.7.33").isEmpty()
+     ||!TerminalAppPolicy.requiredVersion("0.7.33","0.7.33").isEmpty()
+     ||TerminalAppPolicy.block(false,"","","0.7.33","0.7.32").isEmpty()
+     ||!TerminalAppPolicy.block(false,"","","","0.7.32").isEmpty())throw new AssertionError("forced update or release");
+  if(!"0.7.34".equals(TerminalAppPolicy.requiredVersion("0.7.32","0.7.34","0.7.33"))
+     ||!"0.7.33".equals(TerminalAppPolicy.requiredVersion("0.7.32","0.7.33",""))
+     ||!"0.7.34".equals(TerminalAppPolicy.requiredVersion("0.7.32","0.7.33","0.7.34"))
+     ||!TerminalAppPolicy.requiredVersion("0.7.34","0.7.33","0.7.34").isEmpty())throw new AssertionError("highest active version requirement");
   System.out.println("TerminalAppPolicyTest passed");
  }
 }

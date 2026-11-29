@@ -79,6 +79,15 @@ try {
  $permissions = & $aapt dump permissions $apk
  if($LASTEXITCODE -ne 0) { throw 'Cannot inspect final APK permissions' }
  if(($permissions | Out-String) -match 'android\.permission\.READ_PHONE_STATE') { throw 'READ_PHONE_STATE still present in final APK; fingerprint compatibility fix was not applied' }
+ $badging = (& $aapt dump badging $apk | Out-String)
+ if($LASTEXITCODE -ne 0 -or $badging -notmatch "(?m)^sdkVersion:'([0-9]+)'"){
+  throw 'Cannot verify the minimum Android API of the final APK'
+ }
+ if([int]$Matches[1] -gt 21){throw 'The final APK must support Android API 21'}
+ $nativeLine = ($badging -split '\r?\n' | Where-Object { $_ -match '^native-code:' }) -join ' '
+ if($nativeLine -notmatch "'arm64-v8a'" -or $nativeLine -notmatch "'armeabi-v7a'"){
+  throw 'The final APK must include arm64-v8a and armeabi-v7a native libraries'
+ }
  $apkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash
  $testStatus = if($DeferTests) { 'DEFERRED' } else { 'COMPLETED' }
  $receipt = @{ sha256=$apkHash; verifiedAt=[DateTimeOffset]::Now.ToString('o'); phonePermissionRemoved=$true; testsStatus=$testStatus; businessAcceptance='NOT_VERIFIED'; deviceAcceptance='NOT_VERIFIED' } | ConvertTo-Json

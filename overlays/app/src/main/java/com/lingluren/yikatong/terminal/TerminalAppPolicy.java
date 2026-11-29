@@ -9,6 +9,22 @@ public final class TerminalAppPolicy {
         for(int i=0;i<3;i++){out[i]=Integer.parseInt(parts[i]);if(out[i]>9999||!String.valueOf(out[i]).equals(parts[i]))throw new IllegalArgumentException("版本号格式错误");}return out;
     }
     public static boolean older(String current,String target){int[] a=version(current),b=version(target);for(int i=0;i<3;i++)if(a[i]!=b[i])return a[i]<b[i];return false;}
+    public static String requiredVersion(String current,String forced){
+        if(forced==null||forced.isEmpty())return "";
+        try{return older(current,forced)?forced:"";}catch(IllegalArgumentException e){return "";}
+    }
+    public static String requiredVersion(String current,String minimum,String forced){
+        String byMinimum=requiredVersion(current,minimum),byForce=requiredVersion(current,forced);
+        if(byMinimum.isEmpty())return byForce;
+        return byForce.isEmpty()||older(byForce,byMinimum)?byMinimum:byForce;
+    }
+    public static String block(boolean disabled,String reason,String minimum,String forced,String current){
+        if(disabled)return block(true,reason,minimum,current);
+        String required=requiredVersion(current,forced);
+        if(!required.isEmpty())return "此设备需要更新至 "+required+" 或更高版本后继续核验";
+        if(forced!=null&&!forced.isEmpty())try{version(forced);}catch(IllegalArgumentException e){return "平台强制更新配置异常，请联系管理员";}
+        return block(false,reason,minimum,current);
+    }
     public static String block(boolean disabled,String reason,String minimum,String current){
         if(disabled)return "APP已被平台暂停核验："+reason;
         if(minimum!=null&&!minimum.isEmpty())try{if(older(current,minimum))return "当前APP版本 "+current+" 低于最低允许版本 "+minimum+"，请更新后核验";}catch(Exception e){return "平台最低版本配置异常，请联系管理员";}return "";

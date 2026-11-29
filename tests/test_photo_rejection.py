@@ -5,10 +5,14 @@ from pathlib import Path
 import shutil, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 source=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java').read_text()
-methods=source[source.index('    private String photoRevision('):source.index('    private void acknowledge(')]
+methods=source[source.index('    private String photoRevision('):source.index('    public boolean hasReview(')]
+methods+=source[source.index('    private boolean syncWorkDue('):source.index('    private void heartbeat(')]
 harness=r"""
+package com.lingluren.yikatong.terminal;
 import java.util.*;
 public class PhotoRejectionTest {
+ String mode="STANDARD";
+ String syncMode(){return mode;}
  static class JSONObject {
   Map<String,Object> data=new HashMap<>();
   JSONObject put(String k,Object v){data.put(k,v);return this;}
@@ -54,12 +58,12 @@ public class PhotoRejectionTest {
   byte[] photo(String u)throws Exception{downloads++;if(networkFailure||permanentSource)throw new PhotoException(permanentSource);return new byte[0];}
  }
  Store store=new Store();PlatformClient client=new PlatformClient();Algorithms algorithms=new Algorithms();TerminalFaceEngine engine=new TerminalFaceEngine();
- JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs;String lastPhotoIssue;
+ JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs,pausedSyncProbeAt;String lastPhotoIssue;
  void emit(String s){}String safe(Throwable e){return e.getMessage();}
  __METHODS__
  static JSONObject task(long id,String revision,String hash,String op){return new JSONObject().put("taskId",id).put("userId",7L).put("receipt","receipt").put("grantGeneration",id).put("targetHash",hash).put("photoRevision",revision).put("operation",op).put("photoUrl","photo");}
  void set(JSONObject...tasks){client.tasks=new JSONArray();for(JSONObject t:tasks)client.tasks.put(t);}
- void attempt()throws Exception{try{syncPeopleBatch();}catch(java.io.IOException expected){}}
+ void attempt()throws Exception{try{syncPeopleBatch(false);}catch(java.io.IOException expected){}}
  static void check(boolean c,String why){if(!c)throw new AssertionError(why);}
  public static void main(String[] args)throws Exception{
   PhotoRejectionTest r=new PhotoRejectionTest();r.engine.faces.add(7L);r.set(task(1,"v1","hash1","UPSERT"));r.client.loseAck=true;r.attempt();
@@ -71,12 +75,20 @@ public class PhotoRejectionTest {
   r.engine.bad=false;r.set(task(4,"v2","hash2","UPSERT"));r.attempt();check(r.client.downloads==2&&r.engine.faces.contains(7L)&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"replacement resumes");
   r.set(task(5,"v1","delete","DELETE"));r.attempt();check(!r.engine.faces.contains(7L)&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"revocation bypasses photo guard");
   r=new PhotoRejectionTest();r.client.networkFailure=true;r.set(task(1,"v1","h","UPSERT"));r.attempt();r.attempt();check(r.client.downloads==2&&r.store.rejected.isEmpty(),"transient failures retry");
-  r=new PhotoRejectionTest();r.engine.failDelete=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch();}catch(IllegalStateException expected){}
+  r=new PhotoRejectionTest();r.engine.failDelete=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch(false);}catch(IllegalStateException expected){}
   check(r.client.ackCalls==1&&!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"cleanup failure not falsely acknowledged");
   r.engine.failDelete=false;r.attempt();check(r.client.downloads==1&&r.engine.extracts==1&&r.client.lastAcks.getJSONObject(0).optBoolean("localFaceRemoved"),"cleanup retries without photo");
   r=new PhotoRejectionTest();r.set(task(1,"v1","h","UPSERT"),task(2,"","delete","DELETE").put("userId",8L));r.attempt();check(r.client.lastAcks.length()==2,"bad photo does not starve following task");
   r=new PhotoRejectionTest();r.client.permanentSource=true;r.set(task(1,"v1","h","UPSERT"));r.attempt();r.attempt();check(r.client.downloads==1,"permanent source rejection cached");
-  r=new PhotoRejectionTest();r.store.failSave=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch();}catch(IllegalStateException expected){}check(!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"failed persistence not acknowledged as final rejection");
+  r=new PhotoRejectionTest();r.store.failSave=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch(false);}catch(IllegalStateException expected){}check(!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"failed persistence not acknowledged as final rejection");
+  r=new PhotoRejectionTest();r.mode="PAUSE_NEW";r.session.put("state","ACTIVE");r.set();r.syncPeopleBatch(false);
+  check(r.pendingPeople&&!r.syncWorkDue(2000)&&r.syncWorkDue(15000),"paused work wakes too quickly or lost backlog");
+  r.mode="STANDARD";check(r.syncWorkDue(3000),"resuming must not wait for paused deadline");
+  r.mode="PAUSE_NEW";r.session.put("state","DRAINING");check(r.syncWorkDue(3000),"drain must bypass paused deadline");
+  r=new PhotoRejectionTest();r.set(task(1,"v1","photo","UPSERT"),task(2,"","delete","DELETE").put("userId",8L));
+  r.syncPeopleBatch(true);
+  check(r.client.downloads==0&&r.client.lastAcks.length()==1&&r.client.lastAcks.getJSONObject(0).getLong("taskId")==2,
+    "cleanup mode must skip new photos and still process revocations on old platforms");
   System.out.println("PASS production sync: lost ACK, new grant/session, replacement, deletion, network retry, cleanup/save failure, batch fairness and permanent source");
  }
 }
@@ -84,5 +96,5 @@ public class PhotoRejectionTest {
 with tempfile.TemporaryDirectory(prefix='ykt-photo-') as directory:
  path=Path(directory)/'PhotoRejectionTest.java';path.write_text(harness)
  compiler=['javac'] if shutil.which('javac') else ['java','com.sun.tools.javac.Main']
- subprocess.run([*compiler,'-encoding','UTF-8','-d',directory,str(path)],check=True)
- subprocess.run(['java','-cp',directory,'PhotoRejectionTest'],check=True,timeout=20)
+ subprocess.run([*compiler,'-encoding','UTF-8','-d',directory,str(path),str(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalSyncSchedule.java')],check=True)
+ subprocess.run(['java','-cp',directory,'com.lingluren.yikatong.terminal.PhotoRejectionTest'],check=True,timeout=20)

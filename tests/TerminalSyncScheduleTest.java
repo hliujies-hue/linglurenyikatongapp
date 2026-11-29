@@ -27,6 +27,8 @@ public final class TerminalSyncScheduleTest {
   check(!TerminalSyncSchedule.heartbeatDue(1000,1250,false,false,false));
   check(TerminalSyncSchedule.heartbeatDue(1000,6000,true,true,false));
   check(TerminalSyncSchedule.heartbeatDue(1000,1250,false,true,false));
+  check(TerminalSyncSchedule.batchLimit("FAST")==24&&TerminalSyncSchedule.batchLimit("PAUSE_NEW")==4&&TerminalSyncSchedule.batchLimit("unknown")==16);
+  check(TerminalSyncSchedule.delay(true,0,0,"LOW_BANDWIDTH")==2000&&TerminalSyncSchedule.delay(true,1,0,"LOW_BANDWIDTH")==10000);
   System.out.println("PASS: idle cadence, backlog cadence, exponential backoff, cap and jitter");
  }
 }

@@ -1,10 +1,30 @@
 package com.lingluren.yikatong.terminal;
 /** Network cadence only; authorization and admission remain server controlled. */
 public final class TerminalSyncSchedule {
+    static final long PAUSED_EMPTY_PROBE_MILLIS=15000L;
+    public static int batchLimit(String mode){
+        switch(mode){
+            case "LOW_BANDWIDTH": case "PAUSE_NEW": return 4;
+            case "FAST": return 24;
+            default: return 16;
+        }
+    }
+    public static int batchBudgetMillis(String mode){
+        switch(mode){
+            case "LOW_BANDWIDTH": case "PAUSE_NEW": return 1000;
+            case "FAST": return 2400;
+            default: return 1500;
+        }
+    }
     public static long delay(boolean work,int failures,int jitter){
+        return delay(work,failures,jitter,"STANDARD");
+    }
+    public static long delay(boolean work,int failures,int jitter,String mode){
         long spread=Math.max(0,Math.min(4999,jitter));
-        if(failures>0)return Math.min(60000L,5000L*(1L<<Math.min(4,failures-1)))+spread;
-        return work?250L+spread/20:15000L+spread;
+        boolean slow="LOW_BANDWIDTH".equals(mode)||"PAUSE_NEW".equals(mode);
+        if(failures>0)return Math.min(60000L,(slow?10000L:5000L)*(1L<<Math.min(4,failures-1)))+spread;
+        if(!work)return 15000L+spread;
+        return (slow?2000L:250L)+spread/20;
     }
     public static boolean heartbeatDue(long previous,long now,boolean people,boolean roster,boolean ready){
         return previous<=0||now-previous>=5000||(roster&&!people&&!ready);

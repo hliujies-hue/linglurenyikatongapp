@@ -14,7 +14,10 @@ public final class PlatformClient {
     private volatile long retryUntil;
     public long retryDelayMillis(){return Math.max(0,(retryUntil-System.nanoTime())/1000000L);}
     public static final class ApiException extends TerminalDrainCoordinator.ResponseException {
-        ApiException(int status,String message){super(status,message);}
+        static final int RECEIPT_MISMATCH=40982;
+        final int code;
+        ApiException(int status,String message){this(status,0,message);}
+        ApiException(int status,int code,String message){super(status,message);this.code=code;}
     }
     public static final class PhotoException extends IOException {
         public final boolean rejected;
@@ -53,7 +56,7 @@ public final class PlatformClient {
             JSONObject reply;
             try { reply=new JSONObject(new String(read(stream,1024*1024),StandardCharsets.UTF_8)); }
             catch(Exception bad){throw new ApiException(http,"平台返回格式异常（"+http+"）");}
-            if(http!=200||reply.optInt("code",-1)!=0){String message=reply.optString("message","平台请求失败");throw new ApiException(http,message.length()>180?"平台请求失败（"+http+"）":message);}
+            if(http!=200||reply.optInt("code",-1)!=0){String message=reply.optString("message","平台请求失败");throw new ApiException(http,reply.optInt("code"),message.length()>180?"平台请求失败（"+http+"）":message);}
             Object data=reply.get("data");return data instanceof JSONObject?(JSONObject)data:new JSONObject().put("value",data);
         }finally{connection.disconnect();}
     }
@@ -64,7 +67,7 @@ public final class PlatformClient {
         HttpsURLConnection connection=(HttpsURLConnection)uri.toURL().openConnection();configure(connection);
         try {
             int status=connection.getResponseCode();
-            if(status==404||status==410)throw new PhotoException("平台人员照片文件不存在（HTTP "+status+"），请重新上传该人员照片",true);
+            if(status==410)throw new PhotoException("平台确认当前人员照片不可用，请重新上传该人员照片",true);
             if(status!=200)throw new PhotoException("人员照片下载失败（HTTP "+status+"），保留失败任务后重试",false);
             try{return read(connection.getInputStream(),2*1024*1024);}
             catch(ResponseTooLargeException e){throw new PhotoException("人员照片超过终端2MiB下载上限，请后台压缩或重新上传",true);}

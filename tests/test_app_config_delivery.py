@@ -1,0 +1,116 @@
+"""Exercise the production heartbeat and policy merge with simulated platform responses."""
+from pathlib import Path
+import subprocess, tempfile
+base=Path(__file__).resolve().parents[1]/Path("overlays/app/src/main/java/com/lingluren/yikatong/terminal")
+runtime=(base/"TerminalRuntime.java").read_text(encoding="utf8")
+def section(source,start,end):
+    return source[source.index(start):source.index(end)]
+heartbeat = section(runtime,"    public String appBlockedReason(", "    private String syncMode(") + section(runtime,"    private synchronized void acceptAppConfig(", "    private volatile boolean ready,") + section(runtime,"    private void heartbeat(", "    public boolean exitingSession(")
+harness = r"""
+import java.util.*;
+import java.io.*;
+import com.lingluren.yikatong.terminal.TerminalAppPolicy;
+import com.lingluren.yikatong.terminal.TerminalSyncSchedule;
+class PolicyDeliveryTest {
+    static class JSONObject extends HashMap<String,Object> {
+        JSONObject(){}
+        JSONObject(String data){}
+        public JSONObject put(String k,Object v){super.put(k,v);return this;}
+        boolean has(String k){return containsKey(k);}
+        String optString(String k){return optString(k,"");}
+        String optString(String k,String fallback){return (String)getOrDefault(k,fallback);}
+        boolean optBoolean(String k){return Boolean.TRUE.equals(get(k));}
+        long optLong(String k){return optLong(k,0);}
+        long optLong(String k,long fallback){return ((Number)getOrDefault(k,fallback)).longValue();}
+        long getLong(String k){return optLong(k);}
+        JSONObject getJSONObject(String k){return optJSONObject(k);}
+        JSONObject optJSONObject(String k){return (JSONObject)get(k);}
+        String getString(String k){return optString(k);}
+    }
+    static class TerminalProtocol {
+        static final String VERSION="0.7.34-field-recovery";
+        static JSONObject ref(JSONObject s){return new JSONObject();}
+    }
+    static class Store {
+        int faces(){return 2;}
+        long pendingCount(String s){return 0;}
+        void metadata(String a,String b,boolean c){}
+    }
+    static class Engine {boolean ready(){return true;}}
+    static class Algorithms {boolean stalled(){return false;}}
+    static class SystemClock {static long elapsedRealtime(){return 1000;}}
+    static class TerminalPlatformClock {
+        static TerminalPlatformClock fromHeartbeat(String value,long elapsed){return new TerminalPlatformClock();}
+    }
+    static class Context {
+        static final int MODE_PRIVATE=0;
+        Context getSharedPreferences(String name,int mode){return this;}
+        Context edit(){return this;}
+        Context putString(String key,String value){return this;}
+        void apply(){}
+    }
+    static class Handler {void post(Runnable action){action.run();}}
+    static class Platform {
+        long deletes,receipts;
+        String origin(){return "https://fixture.test";}
+        JSONObject request(String endpoint,JSONObject body){
+            if(!endpoint.equals("/api/terminal/heartbeat"))throw new AssertionError("fixture only offers heartbeat");
+            return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
+                .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",false)
+                .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
+                .put("appBlockedReason","此设备需要更新至 0.7.35").put("appConfig",new JSONObject().put("revision",2).put("forcedUpdateVersion","0.7.35"));
+        }
+    }
+    final Store store=new Store();
+    final Platform client=new Platform();
+    final JSONObject session=new JSONObject().put("sessionId","s").put("deviceId",4).put("username","staff").put("state","ACTIVE");
+    final Engine engine=new Engine();final Algorithms algorithms=new Algorithms();final Handler main=new Handler();
+    JSONObject uiProfile=new JSONObject(),feedback=new JSONObject(),appConfig=new JSONObject().put("revision",1);
+    final Context context=new Context();
+    final String configOrigin="https://fixture.test";
+    boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true;
+    int pauses,retries;
+    void pauseCamera(){pauses++;}
+    void retry(){retries++;}
+    long pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt;
+    TerminalPlatformClock platformClock;
+    String overview="",lastStatus="";
+    boolean hasCurrentNetwork(long epoch){return true;}
+    boolean libraryReady(){return true;}
+    void refreshNetwork(){}
+    void syncStep(String step){}
+    boolean ready(){return ready;}
+    String syncMode(){return "STANDARD";}
+    void emit(String stage){lastStatus=stage;}
+    __HEARTBEAT__
+    public static void main(String[] args)throws Exception{
+        PolicyDeliveryTest r=new PolicyDeliveryTest();r.heartbeat(true);
+        if(r.ready||!r.requiredUpdateVersion().equals("0.7.35")||r.appConfig.optLong("revision")!=2||r.pauses!=1)
+            throw new AssertionError("heartbeat did not gate admission and enable the required update action");
+        r.acceptAppConfig(r.configOrigin,new JSONObject().put("revision",1),true);
+        r.acceptAppConfig("https://other.test",new JSONObject().put("revision",4),true);
+        if(!r.requiredUpdateVersion().equals("0.7.35"))throw new AssertionError("stale response or different platform cleared the gate");
+        r.acceptAppConfig(r.configOrigin,new JSONObject().put("revision",3),true);
+        r.heartbeat(true);
+        if(!r.requiredUpdateVersion().isEmpty()||r.appConfig.optLong("revision")!=3||r.retries!=1)
+            throw new AssertionError("stale heartbeat policy replaced the current public revision");
+        r.pausedSyncProbeAt=15000;r.client.deletes=1;r.heartbeat(true);
+        if(r.pausedSyncProbeAt!=0)throw new AssertionError("new revocation did not wake paused sync");
+        r.pausedSyncProbeAt=15000;r.heartbeat(true);
+        if(r.pausedSyncProbeAt!=15000)throw new AssertionError("unchanged backlog woke paused sync again");
+        r.client.receipts=1;r.heartbeat(true);
+        if(r.pausedSyncProbeAt!=0)throw new AssertionError("new receipt did not wake paused sync");
+        r.acceptAppConfig(r.configOrigin,new JSONObject().put("configGeneration",9).put("revision",1),true);
+        r.acceptAppConfig(r.configOrigin,new JSONObject().put("configGeneration",8).put("revision",20).put("forcedUpdateVersion","0.7.35"),true);
+        if(r.appConfig.optLong("configGeneration")!=9||r.appConfig.optLong("revision")!=1||!r.requiredUpdateVersion().isEmpty())
+            throw new AssertionError("server recovery did not replace the prior generation or accepted an old response");
+        System.out.println("PASS: heartbeat update and revision fencing, new revocations and receipts wake paused sync");
+    }
+}
+"""
+with tempfile.TemporaryDirectory(prefix="ykt-config-") as t:
+    java=Path(t)/"PolicyDeliveryTest.java"
+    java.write_text(harness.replace("__HEARTBEAT__",heartbeat),encoding="utf8")
+    versions=[str(base/p) for p in ("TerminalAppPolicy.java","TerminalSyncSchedule.java")]
+    subprocess.run(["javac","-encoding","UTF-8","-d",t,str(java),*versions],check=True)
+    subprocess.run(["java","-cp",t,"PolicyDeliveryTest"],check=True,timeout=15)

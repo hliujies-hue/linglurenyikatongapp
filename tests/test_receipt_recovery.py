@@ -6,17 +6,59 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 runtime = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java"
 source = runtime.read_text(encoding="utf-8")
-methods = source[source.index("    private JSONArray confirmPeople("):source.index("    private void heartbeat(")]
+methods = (
+    source[source.index("    private JSONArray confirmPeople("):source.index("    public void finishReview(")]
+    + source[source.index("    public void finishReview("):source.index("    private void acknowledge(")]
+    + source[source.index("    public boolean exitingSession("):source.index("    public void frame(")]
+    + source[source.index("    private void acknowledge("):source.index("    private void heartbeat(")]
+    + source[source.index("    public void recordBackup("):source.index("    public void today(")]
+)
 harness = r'''
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import com.lingluren.yikatong.terminal.TerminalDrainCoordinator;
 public class ReceiptRecoveryTest {
+    interface Done { void done(String error); }
+    static class android {static class net {static class Uri {}}}
+    static class Resolver {
+        java.io.InputStream openInputStream(android.net.Uri uri){return new java.io.ByteArrayInputStream(new byte[0]);}
+        java.io.OutputStream openOutputStream(android.net.Uri uri,String mode){return new java.io.ByteArrayOutputStream();}
+    }
+    static class Context {Resolver getContentResolver(){return new Resolver();}}
+    static class TerminalBackupCrypto {
+        static byte[] decrypt(java.io.InputStream in,char[] pw){return "fixture".getBytes(java.nio.charset.StandardCharsets.UTF_8);}
+        static void encrypt(byte[] b,char[] pw,java.io.OutputStream out){}
+    }
+    final Context context=new Context();
+    static class SystemClock {static long elapsedRealtime(){return 5000;}}
+    static class Algorithms {boolean stalled(){return false;}}
+    static class Engine {
+        boolean loading(){return false;}
+        boolean ready(){return true;}
+    }
+    static class Presence {void sdk(String a,String b,String c){}}
+    static class TerminalSyncSchedule {
+        static long delay(boolean work,int failure,int jitter,String mode){return 1000;}
+        static boolean heartbeatDue(long last,long now,boolean pending,boolean roster,boolean ready){return true;}
+    }
     static class JSONObject extends HashMap<String,Object> {
         JSONObject(){}
-        JSONObject(String unused){throw new AssertionError("unexpected JSON copy in this fixture");}
+        private static final Map<String,JSONObject> copies=new HashMap<>();
+        JSONObject(String encoded){
+            if(!encoded.equals("fixture"))putAll(Objects.requireNonNull(copies.get(encoded)));
+        }
+        @Override public String toString(){
+            String key="fixture-copy-"+copies.size();
+            JSONObject copy=new JSONObject();copy.putAll(this);copies.put(key,copy);
+            return key;
+        }
         public JSONObject put(String key,Object value){super.put(key,value);return this;}
         String optString(String key){return (String)getOrDefault(key,"");}
         String getString(String key){return (String)get(key);}
         long getLong(String key){return ((Number)get(key)).longValue();}
+        long optLong(String key){return optLong(key,0);}
+        long optLong(String key,long fallback){return ((Number)getOrDefault(key,fallback)).longValue();}
         JSONObject optJSONObject(String key){return (JSONObject)get(key);}
         JSONArray getJSONArray(String key){return (JSONArray)get(key);}
         boolean optBoolean(String key){return Boolean.TRUE.equals(get(key));}
@@ -29,18 +71,37 @@ public class ReceiptRecoveryTest {
     }
     static class TerminalProtocol {
         static JSONObject ref(JSONObject input){return new JSONObject().put("sessionId",input.getString("sessionId"));}
+        static void validateReceipt(JSONObject event,JSONObject receipt){
+            check(receipt.optString("eventId").equals(event.getString("eventId"))&&receipt.getLong("sequence")==event.getLong("sequence"),"receipt identity");
+        }
     }
     static class PlatformClient {
         static class ApiException extends Exception {
-            final int status;
-            ApiException(int status){super("HTTP "+status);this.status=status;}
+            static final int RECEIPT_MISMATCH=40982;
+            final int status,code;
+            ApiException(int status){this(status,0,"HTTP "+status);}
+            ApiException(int status,int code,String message){super(message);this.status=status;this.code=code;}
         }
         final List<Long> singles=new ArrayList<>();
         final Set<Long> committed=new HashSet<>();
         int batchStatus, singleStatus, uploads, eventAcks;
-        boolean loseAck;
+        boolean loseAck, rejectRelease, failFirstAck, missingLookup, disagree;
+        int releaseCalls, drainCalls, lookups;
+        final List<Long> askedForAck=new ArrayList<>();
+        long retryDelayMillis(){return 0;}
+        void logout(){}
         JSONObject request(String path,JSONObject body)throws Exception {
             check("original".equals(body.getString("sessionId")),"request switched session");
+            if(path.endsWith("/release")){
+                releaseCalls++;
+                check(body.getLong("lastSequence")==1,"release did not preserve sequence");
+                if(rejectRelease)throw new TerminalDrainCoordinator.ResponseException(409,"unfinished work");
+                return new JSONObject().put("released",true);
+            }
+            if(path.endsWith("/drain")){
+                drainCalls++;
+                return new JSONObject().put("pendingPeople",0);
+            }
             if(path.endsWith("/ack-batch")){
                 if(batchStatus==409)committed.add(1L);
                 if(batchStatus!=0)throw new ApiException(batchStatus);
@@ -54,35 +115,106 @@ public class ReceiptRecoveryTest {
             }
             if(path.endsWith("/events/ack")){
                 eventAcks++;
+                askedForAck.add(body.getLong("sequence"));
+                if(failFirstAck&&body.getLong("sequence")==1&&!"canonical".equals(body.optString("receipt")))
+                    throw new ApiException(409,ApiException.RECEIPT_MISMATCH,"stale receipt");
                 if(loseAck)throw new java.io.IOException("ACK response lost");
                 return new JSONObject().put("acknowledged",true);
             }
             check(path.endsWith("/recovery/events"),"unexpected upload endpoint");
+            if(body.optBoolean("lookupOnly")){
+                lookups++;
+                if(missingLookup)throw new ApiException(409,40981,"platform event is absent");
+                return response(body,"canonical",disagree?"DENY":"PASS");
+            }
             uploads++;
-            return new JSONObject().put("receipt","original-receipt");
+            return response(body,"original-receipt","PASS");
+        }
+        static JSONObject response(JSONObject event,String receipt,String result){
+            return new JSONObject().put("eventId",event.getString("eventId")).put("sequence",event.getLong("sequence"))
+                .put("receipt",receipt).put("result",result).put("duplicate",true);
         }
     }
     static class Store {
         final JSONObject event=new JSONObject().put("sessionId","original").put("eventId","original-event").put("sequence",1L);
         JSONObject saved;boolean confirmed;
-        List<JSONObject> pending(String id){
-            if(confirmed)return Collections.emptyList();
+        String reviewId="";
+        final JSONObject session=new JSONObject().put("sessionId","original").put("state","ACTIVE").put("lastSequence",1L);
+        JSONObject active(){return session;}
+        void state(String id,String value){check("original".equals(id),"original state");session.put("state",value);}
+        void clearReview(String id,String eventId){check(id.equals("original")&&eventId.equals(reviewId),"review changed");reviewId="";}
+        void cleanup(long now){}
+        void requireReview(String id,String eventId){check("original".equals(id),"wrong review session");reviewId=eventId;}
+        JSONObject review(String id){
+            JSONObject data=new JSONObject().put("eventId",reviewId).put("confirmed",confirmed);
+            if(saved!=null)data.put("result",saved.optString("result"));
+            return data;
+        }
+        final TreeMap<Long,JSONObject> journal=new TreeMap<>();
+        int restoreRecords(JSONObject archive,String origin,String fingerprint){
+            confirmed=false;
+            return 1;
+        }
+        JSONObject backupRecords(String origin,String fingerprint){return new JSONObject();}
+        List<JSONObject> pending(String id,long afterSequence){
+            if(!journal.isEmpty()){
+                List<JSONObject> page=new ArrayList<>();
+                for(JSONObject row:journal.tailMap(afterSequence,false).values()){
+                    if(page.size()==20)break;
+                    JSONObject copy=new JSONObject();copy.putAll(row);page.add(copy);
+                }
+                return page;
+            }
+            if(confirmed||afterSequence>=event.getLong("sequence"))return Collections.emptyList();
             JSONObject copy=new JSONObject();copy.putAll(event);
             if(saved!=null)copy.put("savedResponse",saved);
             return Collections.singletonList(copy);
         }
-        void receipt(JSONObject e,JSONObject response){saved=response;}
-        void confirmed(JSONObject e){check(saved!=null,"confirmed without durable response");confirmed=true;}
-        long pendingCount(String id){return confirmed?0:1;}
+        void receipt(JSONObject e,JSONObject response){
+            saved=response;
+            JSONObject row=journal.get(e.getLong("sequence"));
+            if(row!=null)row.put("savedResponse",response);
+        }
+        void confirmed(JSONObject e){
+            if(journal.remove(e.getLong("sequence"))!=null)return;
+            check(saved!=null,"confirmed without durable response");confirmed=true;
+        }
+        long pendingCount(String id){return !journal.isEmpty()?journal.size():confirmed?0:1;}
     }
     final PlatformClient client;
     final Store store;
-    final JSONObject session=new JSONObject().put("sessionId","original");
-    JSONObject latestOutcome=new JSONObject(),todayCache;
-    String lastStatus="";
-    long pendingEvents;
-    ReceiptRecoveryTest(PlatformClient client,Store store){this.client=client;this.store=store;}
-    void emit(String ignored){}
+    JSONObject session;
+    JSONObject latestOutcome=new JSONObject(),reviewOutcome=new JSONObject(),uiProfile=new JSONObject();
+    String currentSessionId(){return session==null?"":session.optString("sessionId");}
+    String lastStatus="",lastSyncError="",syncStep="",overview="";
+    boolean hasSession=true,scanning,ready,signingIn,authorized,settingsOpen,loginExpired,platformSynced,rosterReady,pendingPeople,modelFailed,restoreContinuationQueued;
+    long pendingEvents,eventRevision,lastHeartbeat,lastHeartbeatWall,nextTick,nextDrainReleaseProbe,pausedSyncProbeAt,uploadCursor;
+    String uploadSessionId="";
+    int syncFailures,prepareCalls;
+    final Random jitter=new Random(1);
+    final AtomicBoolean retryQueued=new AtomicBoolean();
+    final Engine engine=new Engine();
+    final Algorithms algorithms=new Algorithms();
+    final Presence presence=new Presence();
+    final ScheduledExecutorService actor=Executors.newSingleThreadScheduledExecutor();
+    ReceiptRecoveryTest(PlatformClient client,Store store){this.client=client;this.store=store;session=store.active();}
+    void emit(String value){lastStatus=value;}
+    void syncStep(String value){syncStep=value;}
+    void pauseCamera(){scanning=false;}
+    void complete(Done done,String error){done.done(error);}
+    boolean markLoginExpired(Throwable error){return false;}
+    String safe(Throwable error){return error.getMessage();}
+    String syncMode(){return "STANDARD";}
+    void ensureSharedLibrary(){}
+    void heartbeat(boolean allow){throw new AssertionError("staff heartbeat should be deferred");}
+    int prepareYields,cleanupPages;
+    boolean prepare(){
+        prepareCalls++;
+        if(prepareCalls<=prepareYields)return false;
+        session.put("resetDone",true);
+        return true;
+    }
+    void syncPeople(boolean cleanupOnly){if(cleanupOnly)cleanupPages++;}
     __METHODS__
     static void check(boolean good,String message){if(!good)throw new AssertionError(message);}
     public static void main(String[] args)throws Exception {
@@ -109,14 +241,109 @@ public class ReceiptRecoveryTest {
         try{runtime.upload();throw new AssertionError("lost ACK swallowed");}
         catch(java.io.IOException expected){check(store.saved!=null&&!store.confirmed&&client.uploads==1,"lost pending record");}
         client.loseAck=false;
-        new ReceiptRecoveryTest(client,store).upload();
+        ReceiptRecoveryTest restarted=new ReceiptRecoveryTest(client,store);restarted.upload();
         check(store.confirmed&&client.uploads==1&&client.eventAcks==2,"restart did not resume from saved receipt");
-        System.out.println("PASS: partial batch recovery, overload stops fallback, saved event resumes after runtime restart");
+        check(restarted.hasReview()&&"PASS".equals(restarted.reviewOutcome().optString("result"))
+            &&restarted.reviewOutcome().optBoolean("confirmed"),"recovered PASS was hidden from review");
+        restarted.loginExpired=true;restarted.settingsOpen=true;
+        store.state("original","DRAINING");
+        restarted.tick();
+        check(restarted.hasSession&&restarted.hasReview()&&client.releaseCalls==0&&restarted.lastStatus.contains("核对"),
+            "draining exit released a recovered PASS without review");
+        restarted.authorized=true;restarted.settingsOpen=false;
+        restarted.nextTick=0;restarted.tick();
+        check(restarted.cleanupPages==1&&client.releaseCalls==0,"review blocked cleanups or enabled release");
+        restarted.finishReview("original-event",error->check(error==null,"review failed"));
+        restarted.actor.submit(()->{}).get();
+        check(!restarted.hasSession&&client.releaseCalls==1&&restarted.prepareCalls==1,"reviewed original session failed to exit without staff login/SDK");
+        restarted.actor.shutdownNow();runtime.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
+        store.confirmed=true;store.state("original","PAUSING");store.session.put("resetDone",true);
+        ReceiptRecoveryTest pausing=new ReceiptRecoveryTest(client,store);
+        pausing.loginExpired=true;
+        pausing.tick();
+        check(!pausing.hasSession&&client.releaseCalls==1&&client.drainCalls==1&&pausing.prepareCalls==0,"expired reset-completed session did not exit");
+        pausing.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest unavailable=new ReceiptRecoveryTest(client,store);
+        unavailable.pendingEvents=1;
+        unavailable.tick();
+        check(store.confirmed&&client.uploads==1&&unavailable.hasReview()&&unavailable.prepareCalls==0,"SDK unavailable blocked original event recovery");
+        unavailable.actor.shutdownNow();
+        client=new PlatformClient();store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest restored=new ReceiptRecoveryTest(client,store);
+        restored.loginExpired=true;
+        restored.recordBackup(new android.net.Uri(),new char[]{'p'},true,"https://fixture.test","fixture",e->check(e==null,"restore failed"));
+        restored.actor.submit(()->{}).get();
+        check(store.confirmed&&client.uploads==1&&client.eventAcks==1&&restored.pendingEvents==0,"restore did not wake expired-login recovery");
+        restored.actor.shutdownNow();
+
+        for(int scenario=0;scenario<3;scenario++){
+            client=new PlatformClient();store=new Store();
+            ReceiptRecoveryTest queued=new ReceiptRecoveryTest(client,store);
+            client.failFirstAck=true;
+            client.missingLookup=scenario==1;
+            client.disagree=scenario==2;
+            for(long seq=1;seq<=21;seq++){
+                JSONObject row=new JSONObject().put("sessionId","original").put("eventId","journal-"+seq).put("sequence",seq);
+                store.journal.put(seq,row.put("savedResponse",PlatformClient.response(row,"cached","PASS")));
+            }
+            try{queued.upload();check(scenario==0,"conflict disappeared");}
+            catch(PlatformClient.ApiException e){check(scenario!=0&&e.status==409,"refresh failed");}
+            check(client.lookups==1&&client.uploads==0&&client.askedForAck.contains(20L),"single stale receipt blocked later records");
+            if(scenario!=0){
+                check(store.journal.get(1L).optJSONObject("savedResponse").optString("result").equals("PASS"),
+                    "missing or contradictory platform history overwrote preserved PASS");
+            }
+            queued.upload();
+            check(client.askedForAck.contains(21L),"bounded journal pages did not advance beyond the conflict");
+            queued.actor.shutdownNow();
+        }
+        client=new PlatformClient();store=new Store();store.confirmed=true;store.session.put("resetDone",true);
+        ReceiptRecoveryTest expired=new ReceiptRecoveryTest(client,store);
+        expired.authorized=true;expired.loginExpired=true;
+        expired.tick();
+        check(expired.cleanupPages==1&&client.releaseCalls==0,"expired staff login blocked revoke-only work");
+        expired.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest partial=new ReceiptRecoveryTest(client,store);
+        partial.authorized=true;partial.loginExpired=true;partial.prepareYields=1;
+        partial.exit(error->{});
+        partial.actor.submit(()->{}).get();
+        check(partial.hasSession&&partial.exitingSession()&&partial.prepareCalls==1,"first exit step was not captured");
+        partial.nextTick=0;partial.tick();
+        check(!partial.hasSession&&client.releaseCalls==1&&partial.prepareCalls==2,"initial reset did not resume after staff expiration");
+        partial.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest blocked=new ReceiptRecoveryTest(client,store);
+        blocked.authorized=true;blocked.pendingEvents=1;store.session.put("resetDone",true);
+        client.failFirstAck=true;client.missingLookup=true;
+        store.journal.put(1L,store.event.put("savedResponse",PlatformClient.response(store.event,"cached","PASS")));
+        blocked.tick();
+        check(blocked.cleanupPages==1&&client.releaseCalls==0&&store.pendingCount("original")==1,
+            "receipt conflict blocked revoke-only work or cleared the original record");
+        blocked.actor.shutdownNow();
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest damaged=new ReceiptRecoveryTest(client,store);
+        store.journal.put(1L,new JSONObject().put("eventId","journal-1").put("sequence",1L).put("localPayloadUnreadable",true));
+        store.journal.put(2L,new JSONObject().put("sessionId","original").put("eventId","journal-2").put("sequence",2L)
+            .put("localReceiptUnreadable",true).put("localReceiptResult","PASS"));
+        try{damaged.upload();throw new AssertionError("unreadable payload was discarded");}
+        catch(PlatformClient.ApiException e){check(e.status==409,"wrong damaged payload outcome");}
+        check(client.lookups==1&&client.uploads==0&&client.askedForAck.equals(Collections.singletonList(2L))
+            &&store.journal.containsKey(1L)&&!store.journal.containsKey(2L),
+            "damaged payload sent to platform, or later damaged receipt was not recovered with read-only lookup");
+        damaged.actor.shutdownNow();
+        System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore and review barrier");
     }
 }
 '''
 with tempfile.TemporaryDirectory() as work:
     java = Path(work) / "ReceiptRecoveryTest.java"
     java.write_text(harness.replace("__METHODS__", methods), encoding="utf-8")
-    subprocess.run(["javac", "-encoding", "UTF-8", str(java)], check=True)
-    subprocess.run(["java", "-cp", work, "ReceiptRecoveryTest"], check=True)
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, str(java), str(runtime.with_name("TerminalDrainCoordinator.java"))], check=True)
+    subprocess.run(["java", "-cp", work, "ReceiptRecoveryTest"], check=True, timeout=20)

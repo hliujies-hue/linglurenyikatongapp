@@ -35,6 +35,27 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   try{store.updateAccessToken(id,"");fail("saved empty token");}catch(IllegalArgumentException expected){}
   assertEquals("renewed-DRAINING",store.active().getString("accessToken"));assertEquals(pending,store.pending(id).get(0).toString());
  }
+ public void testUnpresentedDecisionSurvivesRestartAndKeepsOriginalReceipt() throws Exception {
+  String id=repeat("a",48);store.bind(session(id));
+  JSONObject event=store.event(42,"PLATFORM_TIMEOUT",0);
+  String eventId=event.getString("eventId");
+  assertEquals("1970-01-01T00:00:00.000Z",event.getString("occurredAt"));
+  assertEquals(eventId,store.review(id).getString("eventId"));
+  assertEquals("",store.review(id).optString("result"));
+  JSONObject recovered=receipt(event).put("duplicate",true).put("open",false);
+  store.receipt(event,recovered);store.confirmed(event);
+  store.close();store=new TerminalStore(context,name);
+  assertEquals("PASS",store.review(id).getString("result"));
+  assertTrue(store.review(id).getBoolean("confirmed"));
+  assertFalse(TerminalProtocol.canOpen(recovered));
+  store.cleanup(System.currentTimeMillis()+8L*86400000);
+  assertEquals(eventId,store.review(id).getString("eventId"));
+  store.clearReview(id,"unrelated-event");
+  assertEquals(eventId,store.review(id).getString("eventId"));
+  store.clearReview(id,eventId);
+  assertFalse(store.review(id).has("eventId"));
+  assertEquals(1L,store.active().getLong("lastSequence"));
+ }
  public void testJournalSurvivesRestartAndNeverReplaysAdmission() throws Exception {
   String id=repeat("a",48);store.bind(session(id));JSONObject event=store.event(42,"PLATFORM_TIMEOUT");assertEquals(1,event.getLong("sequence"));
   store.close();store=new TerminalStore(context,name);assertEquals(1,store.pendingCount(id));JSONObject saved=store.pending(id).get(0);assertEquals(event.toString(),saved.toString());

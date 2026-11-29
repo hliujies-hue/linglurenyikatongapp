@@ -124,7 +124,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
         try {
             JSONObject old=active();
             if(old!=null&&!old.getString("sessionId").equals(session.getString("sessionId")))throw new IllegalStateException("原账号未完成同步退出，不能覆盖");
-            if(old==null && (session.optBoolean("resumed") || !session.getBoolean("resetRequired") || session.optLong("lastSequence",0)!=0 || !"ACTIVE".equals(session.getString("state"))))
+            if(old==null && ((session.optBoolean("resumed") && !session.optBoolean("initialBindReplay")) || !session.getBoolean("resetRequired") || session.optLong("lastSequence",0)!=0 || !"ACTIVE".equals(session.getString("state"))))
                 throw new IllegalStateException("平台仍有原会话，但本机记录缺失；请联系平台核对，禁止清除应用数据");
             ContentValues v=new ContentValues();v.put("snapshot",seal(session.toString(),"snapshot"));v.put("state",old!=null&&!"ACTIVE".equals(old.getString("state"))?old.getString("state"):session.getString("state"));
             if(old==null){v.put("id",session.getString("sessionId"));db.insertOrThrow("sessions",null,v);}
@@ -151,6 +151,9 @@ public final class TerminalStore extends SQLiteOpenHelper {
     public void state(String id,String state) { ContentValues v=new ContentValues();v.put("state",state);if("RELEASED".equals(state))v.putNull("active_slot");getWritableDatabase().update("sessions",v,"id=?",new String[]{id}); }
     public void resetDone(String id) { ContentValues v=new ContentValues();v.put("reset_done",1);getWritableDatabase().update("sessions",v,"id=?",new String[]{id}); }
     public JSONObject event(long userId,String failure) throws Exception {
+        return event(userId,failure,System.currentTimeMillis());
+    }
+    public JSONObject event(long userId,String failure,long occurredAt) throws Exception {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
         try {
             JSONObject session=active();
@@ -158,17 +161,61 @@ public final class TerminalStore extends SQLiteOpenHelper {
             long sequence=session.getLong("lastSequence")+1;
             if(sequence>1000000000L)throw new IllegalStateException("记录序号已达上限，请完成同步后重新登录");
             long now=System.currentTimeMillis();SimpleDateFormat fmt=new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",Locale.US);fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
-            JSONObject out=TerminalProtocol.ref(session).put("sequence",sequence).put("eventId",UUID.randomUUID().toString()).put("userId",userId).put("occurredAt",fmt.format(new Date(now))).put("failure",failure);
+            JSONObject out=TerminalProtocol.ref(session).put("sequence",sequence).put("eventId",UUID.randomUUID().toString()).put("userId",userId).put("occurredAt",fmt.format(new Date(occurredAt))).put("failure",failure);
             ContentValues v=new ContentValues();v.put("session_id",session.getString("sessionId"));v.put("sequence",sequence);v.put("event_id",out.getString("eventId"));v.put("payload",seal(out.toString(),"payload"));v.put("created_at",now);db.insertOrThrow("events",null,v);
+            if("PLATFORM_TIMEOUT".equals(failure))requireReview(session.getString("sessionId"),out.getString("eventId"));
             v=new ContentValues();v.put("last_sequence",sequence);db.update("sessions",v,"id=?",new String[]{session.getString("sessionId")});
             db.setTransactionSuccessful();return out;
         }finally{db.endTransaction();}
     }
-    public List<JSONObject> pending(String id) throws Exception {
+    void requireReview(String sessionId,String eventId){
+        String key="event_review:"+sessionId;
+        ContentValues row=new ContentValues();row.put("name",key);row.put("value",seal(eventId,"metadata:"+key));
+        if(getWritableDatabase().insertWithOnConflict("metadata",null,row,SQLiteDatabase.CONFLICT_REPLACE)==-1)
+            throw new IllegalStateException("本机核验状态保存失败");
+    }
+    void clearReview(String sessionId,String eventId){
+        String key="event_review:"+sessionId;
+        if(eventId.equals(metadata(key,"")))getWritableDatabase().delete("metadata","name=?",new String[]{key});
+    }
+    JSONObject review(String sessionId) throws Exception {
+        String id=metadata("event_review:"+sessionId,"");
+        if(id.isEmpty())return new JSONObject();
+        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
+            if(!row.moveToFirst())return new JSONObject();
+            JSONObject review=new JSONObject().put("eventId",id);
+            JSONObject event;
+            try{
+                event=new JSONObject(crypto.open(row.getString(0),"payload"));
+            }catch(Exception unreadable){
+                return review.put("localPayloadUnreadable",true);
+            }
+            return review.put("occurredAt",event.optString("occurredAt"))
+                .put("result",row.getString(1)).put("reason",row.getString(2)).put("confirmed",!row.isNull(3));
+        }
+    }
+    public List<JSONObject> pending(String id) throws Exception {return pending(id,0);}
+    public List<JSONObject> pending(String id,long afterSequence) throws Exception {
         List<JSONObject> out=new ArrayList<>();
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response FROM events WHERE session_id=? AND confirmed_at IS NULL ORDER BY sequence LIMIT 20",new String[]{id})){
-            while(c.moveToNext()){JSONObject e=new JSONObject(crypto.open(c.getString(0),"payload"));if(!c.isNull(1))e.put("savedResponse",new JSONObject(crypto.open(c.getString(1),"response")));out.add(e);}
-        }return out;
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,response_result,response_reason FROM events WHERE session_id=? AND confirmed_at IS NULL AND sequence>? ORDER BY sequence LIMIT 20",new String[]{id,Long.toString(afterSequence)})){
+            while(c.moveToNext()){
+                JSONObject event;
+                try{
+                    event=new JSONObject(crypto.open(c.getString(2),"payload"));
+                }catch(Exception unreadable){
+                    out.add(new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("localPayloadUnreadable",true));
+                    continue;
+                }
+                if(!c.isNull(3)){
+                    try{event.put("savedResponse",new JSONObject(crypto.open(c.getString(3),"response")));}
+                    catch(Exception unreadable){
+                        event.put("localReceiptUnreadable",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
+                    }
+                }
+                out.add(event);
+            }
+        }
+        return out;
     }
     public long pendingCount(String id){return DatabaseUtils.longForQuery(getReadableDatabase(),"SELECT COUNT(*) FROM events WHERE session_id=? AND confirmed_at IS NULL",new String[]{id});}
     public void receipt(JSONObject event,JSONObject response) throws Exception {
@@ -184,7 +231,10 @@ public final class TerminalStore extends SQLiteOpenHelper {
         long last=Long.parseLong(metadata("last_cleanup","0"));
         if(now-last<7L*86400000)return;
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try {
-            db.delete("events","confirmed_at IS NOT NULL AND created_at<=?",new String[]{Long.toString(now-7L*86400000)});
+            JSONObject current;
+            try{current=active();}catch(Exception e){throw new IllegalStateException("读取本机会话失败，已保留历史记录",e);}
+            String review=current==null?"":metadata("event_review:"+current.optString("sessionId"),"");
+            db.delete("events","confirmed_at IS NOT NULL AND created_at<=? AND event_id<>?",new String[]{Long.toString(now-7L*86400000),review});
             metadata("last_cleanup",Long.toString(now),true);db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }

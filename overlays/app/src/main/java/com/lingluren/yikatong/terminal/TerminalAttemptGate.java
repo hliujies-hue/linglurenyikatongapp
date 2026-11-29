@@ -23,5 +23,6 @@ public final class TerminalAttemptGate {
         consumed=true;consumedUser=user;consumedAt=now;clearCandidate();return true;
     }
     public void absent(long now){clearCandidate();if(absentSince<0)absentSince=now;if(now-absentSince>=1500)consumed=false;}
-    public void reset(){consumed=false;consumedUser=0;consumedAt=0;absentSince=-1;clearCandidate();}
+    public void interruptFrames(){absentSince=-1;clearCandidate();}
+    public void reset(){consumed=false;consumedUser=0;consumedAt=0;interruptFrames();}
 }
