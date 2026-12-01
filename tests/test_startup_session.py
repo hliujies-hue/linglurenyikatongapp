@@ -1,0 +1,160 @@
+"""Exercise the startup and address decisions using production methods and local doubles."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+terminal = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
+runtime = (terminal / "TerminalRuntime.java").read_text(encoding="utf-8")
+activity = (terminal / "TerminalEntryActivity.java").read_text(encoding="utf-8")
+restore = runtime[runtime.index("    private void restoreSession("):runtime.index("    String fingerprint(")]
+settings = runtime[runtime.index("    String platformOrigin("):runtime.index("    public void attach(")]
+connection = runtime[runtime.index("    private void configureConnection("):runtime.index("    public void sdkAuthorization(")]
+view = activity[activity.index("    private boolean loginAllowed("):activity.index("    private void showLogin(")]
+
+harness = """
+import java.util.*;
+
+public class StartupSessionTest {
+    static final String ORIGINAL="https://original.example";
+    static final String OTHER="https://other.example";
+
+    static final class JSONObject {
+        final String value;
+        JSONObject(){this("");}
+        JSONObject(String value){this.value=value;}
+        String optString(String key){return value;}
+    }
+    static final class Preferences {
+        String value=OTHER, pending;
+        int saves;
+        boolean fail;
+        String getString(String key,String fallback){return value;}
+        Preferences edit(){return this;}
+        Preferences putString(String key,String next){pending=next;return this;}
+        boolean commit(){if(fail)return false;value=pending;saves++;return true;}
+    }
+    static final class Context {
+        static final int MODE_PRIVATE=0;
+        final Preferences prefs=new Preferences();
+        Preferences getSharedPreferences(String name,int mode){return prefs;}
+    }
+    static final class Store {
+        JSONObject current=new JSONObject(ORIGINAL);
+        boolean fail;
+        JSONObject active() {
+            if(fail)throw new IllegalStateException("disk unavailable");
+            return current;
+        }
+        long pendingCount(String id){return 4;}
+        String metadata(String key,String fallback){return fallback;}
+    }
+    static final class Presence {
+        String origin="";
+        void configure(String next,String fingerprint){origin=next;}
+    }
+    static final class TerminalEndpointPolicy {
+        static String normalizeOrigin(String origin) {
+            if(!origin.startsWith("https://"))throw new IllegalArgumentException("HTTPS required");
+            return origin;
+        }
+    }
+    static final class Runtime {
+        final Context context=new Context();
+        final Store store=new Store();
+        final Presence presence=new Presence();
+        JSONObject session,feedback,appConfig;
+        boolean hasSession,signingIn;
+        String configOrigin="",businessOrigin="",lastStatus="";
+        volatile String sessionRestoreBlock="loading";
+        long pendingEvents;
+        boolean reviewed;
+        String fingerprint(){return "fixture";}
+        String currentSessionId(){return "original-session";}
+        void connect(){businessOrigin=session.optString("origin");}
+        void refreshReview(){reviewed=true;}
+        void emit(String s){lastStatus=s;}
+        String safe(Throwable e){return e.getMessage();}
+        void checkAppConfig(Object done){}
+        boolean signingIn(){return signingIn;}
+        boolean hasSession(){return hasSession;}
+        __RUNTIME__
+    }
+    static final class License {
+        boolean checking;
+        License state(){return this;}
+        boolean busy(){return checking;}
+    }
+    final Runtime runtime=new Runtime();
+    final License license=new License();
+    boolean loginPage=true,foreground=true,authorized,loginSubmitted;
+    int homes;
+    void showAccount(){homes++;loginPage=false;}
+    __VIEW__
+
+    static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
+    static void blocked(Runtime runtime){
+        int saves=runtime.context.prefs.saves;
+        String saved=runtime.context.prefs.value;
+        try{runtime.savePlatformOrigin("https://third.example");throw new AssertionError("address was editable");}
+        catch(IllegalStateException expected){}
+        check(runtime.context.prefs.saves==saves&&saved.equals(runtime.context.prefs.value),"blocked change was written to preferences");
+    }
+    public static void main(String[] args){
+        StartupSessionTest authFirst=new StartupSessionTest();
+        authFirst.authorized=true;
+        check(!authFirst.loginAllowed()&&!authFirst.resumeRestoredAccount(),"authorization bypassed pending restore");
+        blocked(authFirst.runtime);
+        authFirst.runtime.restoreSession();
+        check(authFirst.resumeRestoredAccount()&&authFirst.homes==1&&!authFirst.resumeRestoredAccount(),"SDK-before-storage did not navigate exactly once");
+        check(authFirst.runtime.pendingEvents==4&&authFirst.runtime.reviewed,"original receipts or review not restored");
+        check(ORIGINAL.equals(authFirst.runtime.businessOrigin)&&ORIGINAL.equals(authFirst.runtime.presence.origin)
+            &&ORIGINAL.equals(authFirst.runtime.configOrigin)&&ORIGINAL.equals(authFirst.runtime.platformOrigin()),"stale preference split the active session routes");
+        check(authFirst.runtime.context.prefs.saves==1&&ORIGINAL.equals(authFirst.runtime.context.prefs.value),"restored origin was not retained after restart");
+        blocked(authFirst.runtime);
+
+        StartupSessionTest afterLogout=new StartupSessionTest();
+        afterLogout.runtime.store.current=null;
+        afterLogout.runtime.context.prefs.value=authFirst.runtime.context.prefs.value;
+        afterLogout.runtime.restoreSession();
+        check(ORIGINAL.equals(afterLogout.runtime.platformOrigin())&&afterLogout.runtime.context.prefs.saves==0,"a cold start after logout switched away from the restored origin");
+
+        StartupSessionTest storageFirst=new StartupSessionTest();
+        storageFirst.runtime.context.prefs.value=ORIGINAL;
+        storageFirst.runtime.restoreSession();
+        check(storageFirst.runtime.context.prefs.saves==0,"matching origin should not rewrite preferences");
+        check(!storageFirst.resumeRestoredAccount(),"bypassed SDK authorization");
+        storageFirst.authorized=true;storageFirst.foreground=false;
+        check(!storageFirst.resumeRestoredAccount(),"background event changed the visible destination");
+        storageFirst.foreground=true;storageFirst.license.checking=true;
+        check(!storageFirst.resumeRestoredAccount(),"pending SDK check was bypassed");
+        storageFirst.license.checking=false;storageFirst.loginSubmitted=true;
+        check(!storageFirst.resumeRestoredAccount(),"the explicit login callback lost its destination");
+        storageFirst.loginSubmitted=false;
+        check(storageFirst.resumeRestoredAccount(),"resume after background missed the successful restore");
+
+        StartupSessionTest failedWrite=new StartupSessionTest();
+        failedWrite.runtime.context.prefs.fail=true;
+        failedWrite.runtime.restoreSession();failedWrite.authorized=true;
+        check(failedWrite.resumeRestoredAccount()&&ORIGINAL.equals(failedWrite.runtime.configOrigin)
+            &&failedWrite.runtime.lastStatus.contains("未能保存原平台地址"),"preference save failure must keep original routing and report the problem");
+
+        StartupSessionTest retry=new StartupSessionTest();
+        retry.runtime.store.fail=true;retry.runtime.restoreSession();
+        blocked(retry.runtime);
+        check(!retry.loginAllowed()&&retry.runtime.configOrigin.isEmpty(),"a failed storage read authorized an account or platform change");
+        retry.runtime.store.fail=false;retry.runtime.store.current=null;retry.runtime.restoreSession();
+        check(retry.loginAllowed()&&!retry.resumeRestoredAccount()&&OTHER.equals(retry.runtime.configOrigin),"fresh device did not honor its configured address");
+        retry.runtime.signingIn=true;blocked(retry.runtime);retry.runtime.signingIn=false;
+        retry.runtime.savePlatformOrigin(ORIGINAL);
+        check(retry.runtime.context.prefs.saves==1&&ORIGINAL.equals(retry.runtime.platformOrigin())&&ORIGINAL.equals(retry.runtime.presence.origin),"normal explicit address change failed");
+        System.out.println("PASS startup session, SDK ordering, resume, address lock, and preserved receipts");
+    }
+}
+""".replace("__RUNTIME__", restore + settings + connection).replace("__VIEW__", view)
+
+with tempfile.TemporaryDirectory(prefix="ykt-startup-session-") as work:
+    test_file = Path(work) / "StartupSessionTest.java"
+    test_file.write_text(harness, encoding="utf-8")
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, test_file], check=True)
+    subprocess.run(["java", "-cp", work, "StartupSessionTest"], check=True, timeout=20)

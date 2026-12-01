@@ -210,9 +210,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private JSONObject displayedOutcome;
     private String lastState="正在恢复设备状态";
     private String fingerprint() {
-        String id=Settings.Secure.getString(getContentResolver(),Settings.Secure.ANDROID_ID);
-        if(id==null || id.length()<8) throw new IllegalStateException("设备指纹读取失败，请联系平台人员");
-        return getPackageName()+":"+id;
+        return runtime.fingerprint();
     }
     // Same UTF-8 SHA256 as the platform fingerprintHash; never read or activate the SDK.
     private String deviceIdentitySummary() {
@@ -237,7 +235,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             final boolean useGlobal=globalPassword.isChecked();final String secret=password.getText().toString();if(secret.isEmpty()){password.setError(useGlobal?"请输入全平台维护密码":"请输入本机一次性维护码");return;}
             dialog.getButton(-1).setEnabled(false);dialog.getButton(-1).setText("正在验证…");
             adminWorker.execute(()->{String error=null;try{
-                JSONObject reply=new PlatformClient(savedOrigin()).request("/api/terminal/admin-settings/unlock",new JSONObject().put(useGlobal?"password":"code",secret).put("fingerprint",fingerprint()));
+                JSONObject reply=new PlatformClient(runtime.platformOrigin()).request("/api/terminal/admin-settings/unlock",new JSONObject().put(useGlobal?"password":"code",secret).put("fingerprint",fingerprint()));
                 if(!reply.optBoolean("verified"))throw new IllegalStateException("管理员设置验证未通过");
             }catch(Exception e){error=e.getMessage()==null?"管理员设置验证失败":e.getMessage();}
             final String problem=error;main.post(()->{if(destroyed||!dialog.isShowing())return;if(!foreground){dialog.dismiss();return;}dialog.getButton(-1).setEnabled(true);dialog.getButton(-1).setText("验证并进入");password.setText("");if(problem!=null){password.setError(problem);return;}dialog.dismiss();enterBaiduSettings();});
@@ -283,7 +281,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private TextView status,communication,maintenanceConnection;
     private Button activate,loginButton;
     private TerminalLicenseManager license;
-    private boolean activationPage,loginPage,loginCompleted;
+    private boolean activationPage,loginPage,loginSubmitted;
     private String activationInput="";
     private volatile boolean authorized;
     @Override public void onCreate(Bundle savedInstanceState) {
@@ -294,9 +292,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);initSpeech();
         PreferencesUtil.initPrefs(getApplicationContext());
         license=TerminalLicenseManager.get(this);authorized=license.state().authorized();license.attach(this);
-        try { runtime.configureConnection(savedOrigin(),fingerprint()); }
-        catch(IllegalArgumentException|IllegalStateException error) { showPlatformSettings();status.setText(error.getMessage());return; }
-        if(authorized&&runtime.hasSession())showAccount();else showLogin();
+        if(authorized&&runtime.hasSession()&&runtime.sessionRestoreBlock().isEmpty())showAccount();else showLogin();
         // Keep Demo cache keys so its model/recognition modules can reuse the same authorization.
         String saved = license.savedCode();
         if (!saved.isEmpty()&&!runtime.signingIn()&&license.state().phase.equals("IDLE")) verify(saved);
@@ -391,7 +387,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics=null;}
         if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics=null;}
         resetBrandImages();if(scanStartupTimeout!=null){main.removeCallbacks(scanStartupTimeout);scanStartupTimeout=null;}scanState=ScanState.PAUSED;startButton=null;
-        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;loginPage=false;loginCompleted=false;loginButton=null;activationPage=false;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
+        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.WHITE);if(android.os.Build.VERSION.SDK_INT>=28){WindowManager.LayoutParams windowParams=getWindow().getAttributes();windowParams.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;getWindow().setAttributes(windowParams);}
         getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(!home?android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR:0)|(android.os.Build.VERSION.SDK_INT>=26?android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
         LinearLayout shell=new LinearLayout(this);shell.setOrientation(LinearLayout.VERTICAL);shell.setBackgroundColor(Color.TRANSPARENT);
@@ -510,27 +506,24 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         button.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x22000000),states,null));button.setStateListAnimator(null);button.setMinHeight(dp(52));
         LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);params.topMargin=dp(8);params.bottomMargin=dp(12);button.setLayoutParams(params);
     }
-    private String savedOrigin() {
-        return getSharedPreferences("terminal_connection",MODE_PRIVATE).getString("platformOrigin","https://yktapi.qiliai.com");
-    }
     private void connectionButton(LinearLayout root) {
         Button settings=new Button(this);settings.setText("平台连接设置");styleButton(settings);root.addView(settings);
         settings.setOnClickListener(v->{if(busy.get()||(license!=null&&license.state().busy())){status.setText("设备授权处理中，请完成后再修改平台地址");return;}showPlatformSettings();});
     }
     private void showPlatformSettings() {
         if(runtime.signingIn()||(license!=null&&license.state().busy())){Toast.makeText(this,"正在登录或校验算法授权，请完成后再修改平台地址",Toast.LENGTH_LONG).show();return;}
+        String restoring=runtime.sessionRestoreBlock();
+        if(!restoring.isEmpty()){status.setText(restoring);return;}
         LinearLayout root=page("平台连接设置");
         EditText address=new EditText(this);styleInput(address,"例如：https://您的接口域名");
-        address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);address.setText(savedOrigin());root.addView(address);
+        address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);address.setText(runtime.platformOrigin());root.addView(address);
         Button save=new Button(this);save.setText("保存平台地址");styleButton(save);root.addView(save);
-        status.setText(runtime.hasSession()?"当前账号尚未退出。请返回设备状态，完成同步与回执后再修改平台地址。":"填写平台 API 的 HTTPS 地址，设备授权保持不变。");
-        save.setEnabled(!runtime.hasSession());address.setEnabled(!runtime.hasSession());
+        String blocked=runtime.platformChangeBlock();
+        status.setText(blocked.isEmpty()?"填写平台 API 的 HTTPS 地址，设备授权保持不变。":blocked);
+        save.setEnabled(blocked.isEmpty());address.setEnabled(blocked.isEmpty());
         save.setOnClickListener(v->{
-            if(runtime.hasSession()){status.setText("请先完成原账号同步退出");return;}
             try {
-                String origin=TerminalEndpointPolicy.normalizeOrigin(address.getText().toString());
-                if(!getSharedPreferences("terminal_connection",MODE_PRIVATE).edit().putString("platformOrigin",origin).commit())throw new IllegalStateException("平台地址保存失败，请重试");
-                runtime.configureConnection(origin,fingerprint());
+                runtime.savePlatformOrigin(address.getText().toString());
                 showLogin();
             }catch(IllegalArgumentException|IllegalStateException error){status.setText(error.getMessage());}
         });
@@ -570,25 +563,49 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     @Override public void changed(TerminalActivationGate.State state){
         if(destroyed)return;authorized=state.authorized();renderActivation(state);
         if(loginPage){
-            if(loginButton!=null)loginButton.setEnabled(!state.busy()&&!runtime.signingIn());
-            if(state.phase.equals("FAILED"))status.setText(TerminalActivationGate.describe(state.error));
+            if(loginButton!=null)loginButton.setEnabled(loginAllowed());
+            String restoring=runtime.sessionRestoreBlock();
+            if(!restoring.isEmpty())status.setText(restoring);
+            else if(state.phase.equals("FAILED"))status.setText(TerminalActivationGate.describe(state.error));
             else if(state.busy())status.setText(state.phase.equals("SLOW")?"算法授权服务超过60秒尚未回调，仍在等待；不要重复提交，可在设备诊断中查看进度":runtime.signingIn()?"已取回本机算法授权码，正在自动校验…":"正在自动校验已保存的本机算法授权…");
             else if(authorized)status.setText(runtime.signingIn()?"算法授权已恢复，正在完成账号登录…":"");
-            if(authorized&&runtime.hasSession()&&!runtime.signingIn()){loginCompleted=true;if(foreground){showAccount();return;}}
+            if(resumeRestoredAccount())return;
         }
-        if(authorized&&activationPage&&foreground){if(runtime.hasSession())showAccount();else showLogin();}
+        if(authorized&&activationPage&&foreground){showLogin();resumeRestoredAccount();}
+    }
+    private boolean loginAllowed(){
+        return runtime.sessionRestoreBlock().isEmpty()&&!loginSubmitted&&!license.state().busy()&&!runtime.signingIn();
+    }
+    private boolean resumeRestoredAccount(){
+        if(!loginPage||!foreground||!authorized||!loginAllowed()||!runtime.hasSession())return false;
+        showAccount();
+        return true;
     }
     private void showLogin(){
         LinearLayout root=page("景区工作人员登录");loginPage=true;deviceSummary(root,false);int version=pageVersion;
-        status.setText(runtime.signingIn()?"正在恢复算法授权并登录，请稍候":"");status.setGravity(android.view.Gravity.CENTER);LinearLayout form=card(root);
+        String restoring=runtime.sessionRestoreBlock();
+        status.setText(!restoring.isEmpty()?restoring:runtime.signingIn()?"正在恢复算法授权并登录，请稍候":"");status.setGravity(android.view.Gravity.CENTER);LinearLayout form=card(root);
         form.addView(iconLabel("person","工作人员账号",BLUE,22));EditText user=new EditText(this);styleInput(user,"请输入工作人员账号");form.addView(user);
         form.addView(iconLabel("lock","登录密码",BLUE,22));EditText password=new EditText(this);styleInput(password,"请输入密码");password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setPadding(dp(14),dp(12),dp(56),dp(12));FrameLayout passwordBox=new FrameLayout(this);LinearLayout.LayoutParams passwordLp=new LinearLayout.LayoutParams(-1,-2);passwordBox.setMinimumHeight(dp(52));passwordLp.bottomMargin=dp(14);form.addView(passwordBox,passwordLp);passwordBox.addView(password,new FrameLayout.LayoutParams(-1,-2));TextView visible=text("显示",12,MUTED);visible.setGravity(android.view.Gravity.CENTER);visible.setContentDescription("显示或隐藏密码");passwordBox.addView(visible,new FrameLayout.LayoutParams(dp(52),-1,android.view.Gravity.RIGHT));visible.setOnClickListener(v->{boolean hidden=password.getTransformationMethod()!=null;password.setTransformationMethod(hidden?null:PasswordTransformationMethod.getInstance());visible.setText(hidden?"隐藏":"显示");password.setSelection(password.length());});
-        Button login=new Button(this);loginButton=login;login.setText("登录");styleButton(login);form.addView(login);login.setEnabled(!runtime.signingIn()&&!license.state().busy());TextView hint=text("登录后自动恢复本机已备份的算法授权，并获取所属景区与核验规则",13,MUTED);hint.setPadding(dp(12),dp(12),dp(12),dp(12));hint.setBackground(background(0xffeaf4ff,0));form.addView(hint);
-        login.setOnClickListener(v->{String name=user.getText().toString().trim(),secret=password.getText().toString();if(name.isEmpty()||secret.isEmpty()){status.setText("请输入账号和密码");return;}login.setEnabled(false);status.setText("正在验证账号…");runtime.login(savedOrigin(),fingerprint(),name,secret,error->{if(destroyed||version!=pageVersion)return;if(error!=null){login.setEnabled(true);status.setText(error);return;}password.setText("");showSyncPage();});});
+        Button login=new Button(this);loginButton=login;login.setText("登录");styleButton(login);form.addView(login);login.setEnabled(loginAllowed());TextView hint=text("登录后自动恢复本机已备份的算法授权，并获取所属景区与核验规则",13,MUTED);hint.setPadding(dp(12),dp(12),dp(12),dp(12));hint.setBackground(background(0xffeaf4ff,0));form.addView(hint);
+        login.setOnClickListener(v->{
+            if(!loginAllowed())return;
+            String name=user.getText().toString().trim(),secret=password.getText().toString();
+            if(name.isEmpty()||secret.isEmpty()){status.setText("请输入账号和密码");return;}
+            String device;
+            try{device=fingerprint();}catch(IllegalStateException error){status.setText(error.getMessage());return;}
+            loginSubmitted=true;login.setEnabled(false);status.setText("正在验证账号…");
+            runtime.login(runtime.platformOrigin(),device,name,secret,error->{
+                if(destroyed||version!=pageVersion)return;
+                loginSubmitted=false;
+                if(error!=null){login.setEnabled(loginAllowed());status.setText(error);return;}
+                password.setText("");showSyncPage();
+            });
+        });
         if(!authorized)action(form,"首次激活 / 授权重试",this::showActivation,false);
         TextView more=text("更多操作",12,MUTED);more.setGravity(android.view.Gravity.CENTER);more.setPadding(0,dp(16),0,dp(14));form.addView(more);quickActions(form,new String[]{"检查设备连接","修改连接地址"},new String[]{"link","settings"},new Runnable[]{this::showDiagnostics,this::showPlatformSettings});
         
-        if(runtime.hasSession()){status.setText("原会话尚未退出，只能重新验证原账号");action(root,"返回原账号同步",this::showAccount,false);}
+        if(restoring.isEmpty()&&runtime.hasSession()){status.setText("原会话尚未退出，只能重新验证原账号");action(root,"返回原账号同步",this::showAccount,false);}
     }
     private void showAccount(){
         LinearLayout root=page("一卡通核验端");accountPage=true;homeStatus(lastState);JSONObject profile=runtime.uiProfile();
@@ -936,7 +953,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             if(destroyed||version!=pageVersion||!foreground)return;
             if(error!=null){report.setText(error);copy[0]="";copyButton.setEnabled(false);exportButton.setEnabled(false);}else{
                 JSONObject q=data.optJSONObject("sync");long age=data.optLong("heartbeatAgeSeconds",-1);
-                String info="APP："+data.optString("appVersion")+"\nAndroid："+Build.VERSION.RELEASE+"\n平台："+savedOrigin()
+                String info="APP："+data.optString("appVersion")+"\nAndroid："+Build.VERSION.RELEASE+"\n平台："+runtime.platformOrigin()
                     +"\n本机标识摘要："+deviceIdentitySummary()+"\n标识用途：核对平台档案，不代表算法授权状态"+"\n算法设备指纹："+(license.fingerprintReady()?"已取得（不导出指纹值）":"未取得")+"\n激活阶段："+TerminalActivationGate.phaseText(license.state().phase)+"\n最近激活尝试："+deviceTime(license.lastAttempt())+"\n激活错误："+(license.state().error==0?"无":TerminalActivationGate.describe(license.state().error))
                     +"\n设备名称："+data.optString("deviceName")+"\nAPP配置版本："+data.optLong("appConfigRevision")+"\nAPP限制原因："+data.optString("appBlockedReason","无")+"\n设备授权："+(data.optBoolean("authorized")?"已完成":"未完成")+"\n账号会话："+(data.optBoolean("loginExpired")?"登录已失效，需重新验证":data.optBoolean("hasSession")?"已保存登录会话":"未登录")+"\n最近同步错误："+data.optString("lastSyncError","")
                     +"\n领路人脸算法："+(data.optBoolean("modelFailed")?"加载失败":data.optBoolean("sdkReady")?"就绪":data.optBoolean("loading")?"加载中":"等待初始化")
@@ -1025,7 +1042,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         EditText confirm=new EditText(this);confirm.setHint("再次输入备份密码");confirm.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);if(!restore)form.addView(confirm);
         android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(restore?"恢复核验记录":"加密备份记录").setView(form).setPositiveButton(restore?"校验并恢复":"开始备份",null).setNegativeButton("取消",null).create();
         dialog.setOnShowListener(d->dialog.getButton(-1).setOnClickListener(v->{String value=secret.getText().toString();if(value.length()<12){secret.setError("密码至少12位");return;}if(!restore&&!value.equals(confirm.getText().toString())){confirm.setError("两次密码不一致");return;}if(!busy.compareAndSet(false,true))return;
-            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,savedOrigin(),fingerprint(),(error,incomplete)->{busy.set(false);if(destroyed)return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).show();status.setText(result);});
+            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,runtime.platformOrigin(),fingerprint(),(error,incomplete)->{busy.set(false);if(destroyed)return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).show();status.setText(result);});
         }));dialog.show();
     }
     private int dialogTheme(){int theme=getResources().getIdentifier("YktDialogTheme","style",getPackageName());return theme==0?android.R.style.Theme_Material_Light_Dialog_Alert:theme;}
@@ -1084,8 +1101,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(destroyed)return;
         if(!runtime.hasSession()&&reauthDialog!=null)reauthDialog.dismiss();
         applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(!runtime.voiceAllowed()&&!speechUtterance.isEmpty())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){status.setText(ready?"":TerminalMessages.friendly(value));if(maintenanceMetrics!=null){JSONObject p=runtime.uiProfile();maintenanceMetrics[0].setText(count(p,"localFaces"));maintenanceMetrics[1].setText(count(p,"pendingPeople"));maintenanceMetrics[2].setText(p.has("pendingEvents")&&p.has("pendingReceipts")?String.valueOf(p.optLong("pendingEvents")+p.optLong("pendingReceipts")):"—");maintenanceMetrics[3].setText(runtime.ready()?"正常":"准备中");}}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
-        if(loginPage){if(loginButton!=null)loginButton.setEnabled(!runtime.signingIn()&&!license.state().busy());status.setText(TerminalMessages.friendly(value));if(hasSession&&value.startsWith("账号已登录")){loginCompleted=true;if(authorized&&!runtime.signingIn()&&foreground){showSyncPage();return;}}}
-        if(!hasSession&&authorized&&!baiduSettingsOpen&&(accountPage||scanPage||resultPage||syncPage||maintenancePage)){showLogin();return;}
+        if(loginPage){
+            if(loginButton!=null)loginButton.setEnabled(loginAllowed());
+            String restoring=runtime.sessionRestoreBlock();
+            status.setText(restoring.isEmpty()?TerminalMessages.friendly(value):restoring);
+            if(resumeRestoredAccount())return;
+        }
+        if(!runtime.hasSession()&&authorized&&!baiduSettingsOpen&&(accountPage||scanPage||resultPage||syncPage||maintenancePage)){showLogin();return;}
         if(accountPage){homeStatus(value);JSONObject p=runtime.uiProfile();if(homeChips!=null){homeChips[1].setText(connectionLabel());homeChips[2].setText(p.optBoolean("sdkReady")?"已就绪":"准备中");}if(homeAccount!=null)homeAccount.setText(p.optString("scenicName","等待景区同步")+" · "+p.optString("accountName","等待账号同步"));if(startButton!=null){startButton.setText(homeAction());startButton.setEnabled(true);}}
         if(resultPage){
             updateResultReceipt();
@@ -1296,7 +1318,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         continueVerification.setEnabled(enabled);
     }
     @Override public void onBackPressed(){if(diagnosticsPage){if(!runtime.hasSession())showLogin();else if(diagnosticsReturn!=null)diagnosticsReturn.run();else showAccount();return;}if(scanPage||resultPage||syncPage||maintenancePage){showAccount();return;}if(runtime.hasSession()){showMaintenance();return;}super.onBackPressed();}
-    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(license!=null&&license.state().authorized()&&(activationPage||(loginPage&&loginCompleted&&runtime.hasSession()&&!runtime.signingIn()))){authorized=true;if(runtime.hasSession())showAccount();else showLogin();}updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());if(camera!=null&&cameraAllowed())camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
+    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(license!=null&&license.state().authorized()){authorized=true;if(activationPage)showLogin();resumeRestoredAccount();}updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());if(camera!=null&&cameraAllowed())camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
         foreground=false;stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();

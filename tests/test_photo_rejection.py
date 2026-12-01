@@ -59,16 +59,23 @@ public class PhotoRejectionTest {
   static void configure(HttpsURLConnection c){throw new AssertionError("must reject the wrong origin before any network request");}
   static byte[] read(java.io.InputStream in,int limit)throws java.io.IOException{throw new ResponseTooLargeException();}
   __CLIENT_PHOTO__
-  JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource,checkPhotoOrigin;
+  JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource,checkPhotoOrigin,transferFailure;
+  Set<Long> superseded=new HashSet<>();boolean wrongTaskId,unconfirmed;
   JSONObject request(String path,JSONObject body)throws Exception {
    if(!path.endsWith("ack-batch"))return new JSONObject().put("items",tasks);
    ackCalls++;lastAcks=body.getJSONArray("items");if(loseAck)throw new java.io.IOException("lost ack");
-   JSONArray results=new JSONArray();for(JSONObject ack:lastAcks.rows)results.put(new JSONObject().put("taskId",ack.getLong("taskId")).put("acknowledged",true));
+   JSONArray results=new JSONArray();
+   for(JSONObject ack:lastAcks.rows){
+    long taskId=ack.getLong("taskId");
+    results.put(new JSONObject().put("taskId",wrongTaskId?taskId+99:taskId)
+        .put("acknowledged",!unconfirmed).put("superseded",superseded.contains(taskId)));
+   }
    return new JSONObject().put("items",results);
   }
   byte[] photo(String u)throws Exception{
    downloads++;
    if(checkPhotoOrigin)return checkedPhoto(u);
+   if(transferFailure)throw new java.io.IOException("connection reset");
    if(networkFailure||permanentSource)throw new PhotoException("photo source",permanentSource);
    return new byte[0];
   }
@@ -91,6 +98,16 @@ public class PhotoRejectionTest {
   r.engine.bad=false;r.set(task(4,"v2","hash2","UPSERT"));r.attempt();check(r.client.downloads==2&&r.engine.faces.contains(7L)&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"replacement resumes");
   r.set(task(5,"v1","delete","DELETE"));r.attempt();check(!r.engine.faces.contains(7L)&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"revocation bypasses photo guard");
   r=new PhotoRejectionTest();r.client.networkFailure=true;r.set(task(1,"v1","h","UPSERT"));r.attempt();r.attempt();check(r.client.downloads==2&&r.store.rejected.isEmpty(),"transient failures retry");
+  r=new PhotoRejectionTest();r.client.transferFailure=true;r.client.superseded.add(1L);r.engine.faces.add(8L);
+  r.set(task(1,"v1","old","UPSERT"),task(2,"","revoked","DELETE").put("userId",8L));
+  r.syncPeopleBatch(false);
+  check(!r.engine.faces.contains(8L)&&r.client.lastAcks.length()==2,"confirmed superseded transfer should not back off or starve a deletion");
+  r.set(task(1,"v1","old","UPSERT"),task(3,"v2","current","UPSERT"));
+  try{r.syncPeopleBatch(false);throw new AssertionError("current transfer failure must still retry");}catch(java.io.IOException expected){}
+  r.set(task(1,"v1","old","UPSERT"));r.client.wrongTaskId=true;
+  try{r.syncPeopleBatch(false);throw new AssertionError("unmatched superseded receipt cannot clear failure");}catch(IllegalStateException expected){}
+  r.client.wrongTaskId=false;r.client.unconfirmed=true;
+  try{r.syncPeopleBatch(false);throw new AssertionError("unconfirmed superseded receipt cannot clear failure");}catch(IllegalStateException expected){}
   r=new PhotoRejectionTest();r.engine.failDelete=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch(false);}catch(IllegalStateException expected){}
   check(r.client.ackCalls==1&&!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"cleanup failure not falsely acknowledged");
   r.engine.failDelete=false;r.attempt();check(r.client.downloads==1&&r.engine.extracts==1&&r.client.lastAcks.getJSONObject(0).optBoolean("localFaceRemoved"),"cleanup retries without photo");

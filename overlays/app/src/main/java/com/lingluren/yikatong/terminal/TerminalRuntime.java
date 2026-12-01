@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import com.example.settinglibrary.utils.ConfigUtils;
 import org.json.JSONObject;
 import org.json.JSONArray;
@@ -102,6 +103,7 @@ public final class TerminalRuntime {
         }
     }
     private volatile boolean ready,hasSession,scanning,authorized;
+    private volatile String sessionRestoreBlock="正在恢复本机账号，请稍候";
     private volatile boolean loginExpired;
     private volatile String lastSyncError="";
     public boolean loginExpired(){return loginExpired;}
@@ -189,18 +191,88 @@ public final class TerminalRuntime {
                 @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities capabilities){main.post(TerminalRuntime.this::refreshNetwork);}
             });}catch(RuntimeException ignored){/* The broadcast and on-demand route check remain active. */}
         }
-        actor.execute(()->{try{session=store.active();hasSession=session!=null;if(hasSession){connect();pendingEvents=store.pendingCount(currentSessionId());refreshReview();}String cfg=store.metadata("feedback","{}");feedback=new JSONObject(cfg);emit(hasSession?"已恢复原账号，等待设备授权":"请登录景区子账号，已激活设备将自动恢复算法授权");}catch(Exception e){failure(e);}});
+        actor.execute(this::restoreSession);
         actor.scheduleWithFixedDelay(this::tick,1+jitter.nextInt(5),1,TimeUnit.SECONDS);
         configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),java.util.concurrent.ThreadLocalRandom.current().nextInt(5,35),30,TimeUnit.SECONDS);
     }
+    private void restoreSession(){
+        if(sessionRestoreBlock.isEmpty())return;
+        try {
+            session=store.active();
+            if(session!=null){
+                connect();
+                pendingEvents=store.pendingCount(currentSessionId());
+                refreshReview();
+            }
+            feedback=new JSONObject(store.metadata("feedback","{}"));
+        } catch(Exception e) {
+            sessionRestoreBlock="本机账号恢复失败，待确认记录已保留。请检查设备后重试连接："+safe(e);
+            emit(sessionRestoreBlock);
+            return;
+        }
+        hasSession=session!=null;
+        String message=hasSession?"已恢复原账号，正在确认核验条件":"请登录景区子账号，已激活设备将自动恢复算法授权";
+        if(hasSession){
+            // An older build could save a different address before discovering this session.
+            try{
+                String restoredOrigin=TerminalEndpointPolicy.normalizeOrigin(platformOrigin());
+                if(!restoredOrigin.equals(savedPlatformOrigin()))persistPlatformOrigin(restoredOrigin);
+            }catch(IllegalStateException e){
+                message="已恢复原账号，但未能保存原平台地址。请在退出账号前完全关闭应用并重新打开重试";
+            }
+        }
+        try { configureConnection(platformOrigin()); }
+        catch(IllegalArgumentException|IllegalStateException e){message=safe(e);}
+        sessionRestoreBlock="";
+        emit(message);
+    }
+    public String sessionRestoreBlock(){return sessionRestoreBlock;}
+    String fingerprint(){
+        String id=Settings.Secure.getString(context.getContentResolver(),Settings.Secure.ANDROID_ID);
+        if(id==null||id.length()<8)throw new IllegalStateException("设备指纹读取失败，请联系平台人员");
+        return context.getPackageName()+":"+id;
+    }
+    String platformOrigin(){
+        JSONObject current=session;
+        if(current!=null)return current.optString("origin");
+        String configured=configOrigin;
+        return configured.isEmpty()?savedPlatformOrigin():configured;
+    }
+    private String savedPlatformOrigin(){
+        return context.getSharedPreferences("terminal_connection",Context.MODE_PRIVATE)
+            .getString("platformOrigin","https://yktapi.qiliai.com");
+    }
+    private void persistPlatformOrigin(String origin){
+        if(!context.getSharedPreferences("terminal_connection",Context.MODE_PRIVATE).edit().putString("platformOrigin",origin).commit())
+            throw new IllegalStateException("平台地址保存失败，请重试");
+    }
+    String platformChangeBlock(){
+        String restoring=sessionRestoreBlock;
+        if(!restoring.isEmpty())return restoring;
+        if(hasSession)return "请先完成原账号同步与回执后退出，再修改平台地址";
+        return signingIn?"正在登录，请完成后再修改平台地址":"";
+    }
+    synchronized void savePlatformOrigin(String origin){
+        String blocked=platformChangeBlock();
+        if(!blocked.isEmpty())throw new IllegalStateException(blocked);
+        String normalized=TerminalEndpointPolicy.normalizeOrigin(origin);
+        String device=fingerprint();
+        persistPlatformOrigin(normalized);
+        configureConnection(normalized,device);
+    }
     public void attach(Listener value){listener=value;emit(lastStatus);value.communication(presence.status());}
     public void detach(Listener value){if(listener==value)listener=null;pauseCamera();}
-    public synchronized void configureConnection(String origin,String fingerprint){presence.configure(origin,fingerprint);
-        String normalized=TerminalEndpointPolicy.normalizeOrigin(origin);if(!normalized.equals(configOrigin)){configOrigin=normalized;try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}catch(Exception ignored){appConfig=new JSONObject();}checkAppConfig(null);}
+    private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.normalizeOrigin(origin),fingerprint());}
+    private synchronized void configureConnection(String normalized,String fingerprint){
+        presence.configure(normalized,fingerprint);
+        if(!normalized.equals(configOrigin)){configOrigin=normalized;try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}catch(Exception ignored){appConfig=new JSONObject();}checkAppConfig(null);}
     }
     public void sdkAuthorization(String state,String code){presence.sdk(state,"AUTHORIZED".equals(state)?"AUTHORIZED":"UNAUTHORIZED",code);}
     public String communicationStatus(){return presence.status();}
-    public void retryConnection(){presence.retry();if(hasSession)retry();}
+    public void retryConnection(){
+        if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}
+        presence.retry();if(hasSession)retry();
+    }
     public void diagnostics(Stats done){actor.execute(()->{try{
         JSONObject out=presence.diagnostics();
         out.put("deviceName",deviceName()).put("appConfigRevision",appConfig.optLong("revision")).put("syncMode",syncMode()).put("appBlockedReason",appBlockedReason()).put("appVersion",TerminalProtocol.VERSION).put("authorized",authorized).put("hasSession",hasSession)
@@ -303,6 +375,8 @@ public final class TerminalRuntime {
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
     public synchronized void login(String origin,String fingerprint,String username,String password,Done done){
+        String restoring=sessionRestoreBlock;
+        if(!restoring.isEmpty()){complete(done,restoring);return;}
         if(signingIn){complete(done,"上一笔登录和授权恢复仍在处理中，请等待当前结果");return;}
         signingIn=true;
         pauseCamera();actor.execute(()->{
@@ -430,6 +504,7 @@ public final class TerminalRuntime {
         }
         long batchStarted=SystemClock.elapsedRealtime();
         JSONArray receipts=new JSONArray();Exception failure=null;
+        java.util.Map<Long,java.io.IOException> photoFailures=new java.util.LinkedHashMap<>();
         for(int i=0;i<tasks.length()&&i<requestedLimit;i++){
             if(i>0&&SystemClock.elapsedRealtime()-batchStarted>TerminalSyncSchedule.batchBudgetMillis(mode))break;
             emit("正在同步人员，本批第"+(i+1)+"项；本地已保存特征："+store.faces());
@@ -438,7 +513,8 @@ public final class TerminalRuntime {
             // An older platform may ignore cleanupOnly on the request.
             if(cleanupOnly&&!"DELETE".equals(op)&&!"DISCARD".equals(op))continue;
             JSONObject ack=TerminalProtocol.ref(session);
-            ack.put("taskId",task.getLong("taskId")).put("receipt",task.getString("receipt")).put("targetHash",task.getString("targetHash")).put("grantGeneration",task.getLong("grantGeneration"));
+            long taskId=task.getLong("taskId");
+            ack.put("taskId",taskId).put("receipt",task.getString("receipt")).put("targetHash",task.getString("targetHash")).put("grantGeneration",task.getLong("grantGeneration"));
             try {
                 long user=task.getLong("userId");
                 if("UPSERT".equals(op)){
@@ -448,25 +524,25 @@ public final class TerminalRuntime {
                     }
                     String hash=task.getString("targetHash");
                     if(!algorithms.call(()->engine.reuse(store,user,hash))){
-                        byte[] photo=client.photo(task.getString("photoUrl"));
+                        byte[] photo;
+                        try {photo=client.photo(task.getString("photoUrl"));}
+                        catch(java.io.IOException e){
+                            if(e instanceof PlatformClient.PhotoException&&((PlatformClient.PhotoException)e).rejected)throw e;
+                            ack.put("applied",false).put("error",safe(e));
+                            receipts.put(ack);photoFailures.put(taskId,e);
+                            emit("人员照片暂未下载："+task.optString("personName","待核对人员")+"；"+safe(e)+"\n本项保留失败回执，继续本批其他任务，未达到就绪条件前不放行");
+                            continue;
+                        }
                         algorithms.call(()->{engine.upsert(store,user,hash,photo);return null;});
                     }
                 }
                 else if("DELETE".equals(op))algorithms.call(()->{engine.delete(store,user);return null;});
                 else if(!"DISCARD".equals(op))throw new IllegalStateException("未知人员同步任务");
                 ack.put("applied",true);
-            }catch(TerminalFaceEngine.PhotoRejectedException e){
+            }catch(TerminalFaceEngine.PhotoRejectedException|PlatformClient.PhotoException e){
                 try{rejectPhoto(task,ack,safe(e));}
                 catch(Exception removal){ack.put("applied",false).put("error","照片拒绝结果或旧特征清理尚未完成："+safe(removal));receipts.put(ack);failure=removal;break;}
                 receipts.put(ack);continue;
-            }catch(PlatformClient.PhotoException e){
-                if(e.rejected){
-                    try{rejectPhoto(task,ack,safe(e));}
-                    catch(Exception removal){ack.put("applied",false).put("error","照片拒绝结果或旧特征清理尚未完成："+safe(removal));receipts.put(ack);failure=removal;break;}
-                    receipts.put(ack);continue;
-                }
-                ack.put("applied",false).put("error",safe(e));receipts.put(ack);if(failure==null)failure=e;
-                emit("人员照片暂未下载："+task.optString("personName","待核对人员")+"；"+safe(e)+"\n本项保留失败回执，继续本批其他任务，未达到就绪条件前不放行");continue;
             }catch(Exception e){
                 ack.put("applied",false).put("error",safe(e));receipts.put(ack);if(failure==null)failure=e;
                 // An individual transfer failure is not success and must not starve unrelated tasks.
@@ -481,16 +557,21 @@ public final class TerminalRuntime {
             try{
                 JSONArray results=confirmPeople(receipts);
                 if(results.length()!=receipts.length())throw new IllegalStateException("平台批量回执数量不一致，保留本地特征并重试");
-                for(int i=0;i<results.length();i++)if(results.getJSONObject(i).optLong("taskId")!=receipts.getJSONObject(i).getLong("taskId")||!results.getJSONObject(i).optBoolean("acknowledged")){
-                    if(failure==null){
-                        JSONObject result=results.getJSONObject(i);
-                        String message=result.optLong("taskId")==receipts.getJSONObject(i).getLong("taskId")?result.optString("message").trim():"";
+                for(int i=0;i<results.length();i++){
+                    JSONObject result=results.getJSONObject(i);
+                    long taskId=receipts.getJSONObject(i).getLong("taskId");
+                    boolean matched=result.optLong("taskId")==taskId;
+                    if(matched&&result.optBoolean("acknowledged")){
+                        if(result.optBoolean("superseded"))photoFailures.remove(taskId);
+                    }else if(failure==null){
+                        String message=matched?result.optString("message").trim():"";
                         throw new IllegalStateException(message.isEmpty()?"人员任务回执尚未确认，将自动重试":message);
                     }
                 }
             }finally{lastPersonnelAckMs=SystemClock.elapsedRealtime()-ackStarted;}
         }
         if(failure!=null)throw failure;
+        if(!photoFailures.isEmpty())throw photoFailures.values().iterator().next();
     }
     private JSONArray confirmPeople(JSONArray receipts) throws Exception {
         try {
@@ -686,7 +767,7 @@ public final class TerminalRuntime {
         return "DRAINING".equals(state)||"PAUSING".equals(state);
     }
     private void tick(){
-        if(session==null||signingIn||SystemClock.elapsedRealtime()<nextTick)return;
+        if(!sessionRestoreBlock.isEmpty()||session==null||signingIn||SystemClock.elapsedRealtime()<nextTick)return;
         boolean sdkWork=authorized&&!settingsOpen;
         if(!sdkWork&&!exitingSession()&&pendingEvents==0)return;
         boolean failed=false;

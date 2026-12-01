@@ -194,6 +194,7 @@ public class ReceiptRecoveryTest {
     String currentSessionId(){return session==null?"":session.optString("sessionId");}
     String lastStatus="",lastSyncError="",syncStep="",overview="";
     boolean hasSession=true,scanning,ready,signingIn,authorized,settingsOpen,loginExpired,platformSynced,rosterReady,pendingPeople,modelFailed,restoreContinuationQueued;
+    String sessionRestoreBlock="";
     long pendingEvents,eventRevision,lastHeartbeat,lastHeartbeatWall,nextTick,nextDrainReleaseProbe,pausedSyncProbeAt,uploadCursor;
     String uploadSessionId="";
     int syncFailures,prepareCalls;
