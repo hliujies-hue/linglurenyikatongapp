@@ -164,7 +164,7 @@ public final class TerminalRuntime {
     private volatile long lastGuidance,lastDiagnostics;
     private volatile String lastStatus="正在恢复设备状态";
     private volatile JSONObject session;
-    private JSONObject feedback=new JSONObject();
+    private volatile JSONObject feedback=new JSONObject();
     private PlatformClient client;
     // Credentials are kept only for this in-flight login; passwords are never stored.
     private PendingLogin pendingLogin;
@@ -204,12 +204,13 @@ public final class TerminalRuntime {
                 pendingEvents=store.pendingCount(currentSessionId());
                 refreshReview();
             }
-            feedback=new JSONObject(store.metadata("feedback","{}"));
         } catch(Exception e) {
             sessionRestoreBlock="本机账号恢复失败，待确认记录已保留。请检查设备后重试连接："+safe(e);
             emit(sessionRestoreBlock);
             return;
         }
+        try{feedback=new JSONObject(store.metadata("feedback","{}"));}
+        catch(Exception unreadable){feedback=new JSONObject();}
         hasSession=session!=null;
         String message=hasSession?"已恢复原账号，正在确认核验条件":"请登录景区子账号，已激活设备将自动恢复算法授权";
         if(hasSession){
@@ -302,8 +303,13 @@ public final class TerminalRuntime {
         return active!=null&&active.isConnected()?Integer.valueOf(active.getType()):null;
     }
     private boolean hasCurrentNetwork(long connection){
+        if(!canValidateRecognitionNetwork())return false;
         Object active=activeNetwork();
         return active!=null&&active.equals(networkIdentity)&&connection==networkEpoch;
+    }
+    private boolean canValidateRecognitionNetwork(){return Build.VERSION.SDK_INT>=23;}
+    String recognitionNetworkBlock(){
+        return canValidateRecognitionNetwork()?"":"人脸核验需要 Android 6.0 或更高版本来验证当前互联网连接。原账号同步、记录补传和 APP 更新仍可使用。";
     }
     private void refreshNetwork(){
         Object active=activeNetwork();
@@ -316,7 +322,7 @@ public final class TerminalRuntime {
         if(active==null)emit("网络已断开，核验已暂停；待确认记录保留");
         else {emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");if(hasSession)retry();}
     }
-    public boolean ready(){return networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&!algorithms.stalled()&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
+    public boolean ready(){return canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&!algorithms.stalled()&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     public boolean waitingForDecision(){
         return scanning&&frameQueued.get()&&pendingEvents>0&&ready&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
@@ -731,7 +737,9 @@ public final class TerminalRuntime {
             .put("accountRequiresExit",result.optBoolean("accountRequiresExit"))
             .put("accountBlockedReason",result.optString("accountBlockedReason"));
         uiProfile=nextProfile;
-        feedback=messages;store.metadata("feedback",feedback.toString(),true);
+        feedback=messages;
+        try{store.metadata("feedback",feedback.toString(),true);}
+        catch(RuntimeException unavailable){/* The live platform response remains authoritative. */}
         long received=SystemClock.elapsedRealtime();
         platformClock=TerminalPlatformClock.fromHeartbeat(result.optString("serverTime"),received);
         lastHeartbeat=received;lastHeartbeatWall=System.currentTimeMillis();
@@ -740,7 +748,7 @@ public final class TerminalRuntime {
         boolean currentConnection=hasCurrentNetwork(connection);
         readyNetworkEpoch=connection;
         ready=allowReady&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
-        if(!currentConnection)main.post(this::refreshNetwork);
+        if(!currentConnection&&canValidateRecognitionNetwork())main.post(this::refreshNetwork);
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
         overview="景区："+profile.optString("scenicName")+"\n设备："+profile.optString("deviceName")
@@ -757,6 +765,7 @@ public final class TerminalRuntime {
         else if(!result.optString("accountBlockedReason").isEmpty())stage=result.optString("accountBlockedReason");
         else if(!rosterReady&&result.optJSONObject("roster")!=null)stage=result.getJSONObject("roster").optString("message",stage);
         else if(pendingPeople&&"PAUSE_NEW".equals(syncMode()))stage="平台已暂停下发新照片，撤权与回执继续处理；等待管理员恢复人员同步";
+        else if(!canValidateRecognitionNetwork())stage=recognitionNetworkBlock();
         syncStep(ready()?"同步完成":!rosterReady?"等待平台生成人员清单":!engine.ready()?"加载本地特征":pendingPeople?"同步人员及回执":pendingEvents>0?"确认入园记录":"等待平台核验条件确认");
         emit(stage);
     }

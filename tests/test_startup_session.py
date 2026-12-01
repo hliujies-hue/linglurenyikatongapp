@@ -22,7 +22,10 @@ public class StartupSessionTest {
     static final class JSONObject {
         final String value;
         JSONObject(){this("");}
-        JSONObject(String value){this.value=value;}
+        JSONObject(String value){
+            if(value.equals("invalid-json"))throw new IllegalArgumentException("invalid JSON");
+            this.value=value;
+        }
         String optString(String key){return value;}
     }
     static final class Preferences {
@@ -41,13 +44,17 @@ public class StartupSessionTest {
     }
     static final class Store {
         JSONObject current=new JSONObject(ORIGINAL);
-        boolean fail;
+        boolean fail,unreadableFeedback;
+        String cachedFeedback="{}";
         JSONObject active() {
             if(fail)throw new IllegalStateException("disk unavailable");
             return current;
         }
         long pendingCount(String id){return 4;}
-        String metadata(String key,String fallback){return fallback;}
+        String metadata(String key,String fallback){
+            if(unreadableFeedback)throw new IllegalStateException("feedback decryption failed");
+            return cachedFeedback;
+        }
     }
     static final class Presence {
         String origin="";
@@ -138,6 +145,17 @@ public class StartupSessionTest {
         failedWrite.runtime.restoreSession();failedWrite.authorized=true;
         check(failedWrite.resumeRestoredAccount()&&ORIGINAL.equals(failedWrite.runtime.configOrigin)
             &&failedWrite.runtime.lastStatus.contains("未能保存原平台地址"),"preference save failure must keep original routing and report the problem");
+
+        for(boolean corruptEnvelope:new boolean[]{false,true}){
+            StartupSessionTest optionalCache=new StartupSessionTest();
+            optionalCache.authorized=true;
+            optionalCache.runtime.store.cachedFeedback="invalid-json";
+            optionalCache.runtime.store.unreadableFeedback=corruptEnvelope;
+            optionalCache.runtime.restoreSession();
+            check(optionalCache.resumeRestoredAccount()&&optionalCache.runtime.pendingEvents==4&&optionalCache.runtime.reviewed
+                &&ORIGINAL.equals(optionalCache.runtime.configOrigin),"unreadable feedback cache must not fence the original session");
+            check(optionalCache.runtime.feedback.value.isEmpty(),"unknown feedback must use defaults until a live heartbeat");
+        }
 
         StartupSessionTest retry=new StartupSessionTest();
         retry.runtime.store.fail=true;retry.runtime.restoreSession();

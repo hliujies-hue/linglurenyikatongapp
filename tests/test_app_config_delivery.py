@@ -32,9 +32,10 @@ class PolicyDeliveryTest {
         static JSONObject ref(JSONObject s){return new JSONObject();}
     }
     static class Store {
+        boolean failFeedbackCache;
         int faces(){return 2;}
         long pendingCount(String s){return 0;}
-        void metadata(String a,String b,boolean c){}
+        void metadata(String a,String b,boolean c){if(failFeedbackCache&&a.equals("feedback"))throw new IllegalStateException("cache unavailable");}
     }
     static class Engine {boolean ready(){return true;}}
     static class Algorithms {boolean stalled(){return false;}}
@@ -76,6 +77,8 @@ class PolicyDeliveryTest {
     TerminalPlatformClock platformClock;
     String overview="",lastStatus="";
     boolean hasCurrentNetwork(long epoch){return true;}
+    boolean canValidateRecognitionNetwork(){return true;}
+    String recognitionNetworkBlock(){return "";}
     boolean libraryReady(){return true;}
     void refreshNetwork(){}
     void syncStep(String step){}
@@ -104,6 +107,8 @@ class PolicyDeliveryTest {
         r.acceptAppConfig(r.configOrigin,new JSONObject().put("configGeneration",8).put("revision",20).put("forcedUpdateVersion","0.7.35"),true);
         if(r.appConfig.optLong("configGeneration")!=9||r.appConfig.optLong("revision")!=1||!r.requiredUpdateVersion().isEmpty())
             throw new AssertionError("server recovery did not replace the prior generation or accepted an old response");
+        r.store.failFeedbackCache=true;r.lastHeartbeat=0;r.heartbeat(true);
+        if(r.lastHeartbeat!=1000||!r.platformSynced)throw new AssertionError("cache write failure must not invalidate a successful platform heartbeat");
         System.out.println("PASS: heartbeat update and revision fencing, new revocations and receipts wake paused sync");
     }
 }

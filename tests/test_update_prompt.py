@@ -88,6 +88,13 @@ public class TerminalUpdatePromptTest {
         t.showAppUpdate();
         t.appUpdater.pending.done(true);
         check(t.dialogs==2,"manual update still available");
+        t.showAppUpdate();
+        int previousReads=t.appUpdater.reads;
+        t.runtime.version="0.7.48-published-while-checking";
+        t.appUpdater.pending.done(false);
+        check(t.dialogs==2&&t.appUpdater.reads==previousReads+1&&t.checkingUpdate,"manual request must inspect the current release after the publication changes");
+        t.appUpdater.pending.done(false);
+        check(t.dialogs==3&&!t.checkingUpdate,"refreshed result did not return to the manual update dialog");
         System.out.println("PASS: forced update survives a page switch, shows once, and honors background and cleared policy");
     }
 }

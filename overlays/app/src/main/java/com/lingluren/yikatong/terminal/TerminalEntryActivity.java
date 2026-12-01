@@ -158,12 +158,16 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         appUpdater.inspectDownloaded(config,available->{
             checkingUpdate=false;
             if(destroyed||!foreground||isFinishing())return;
-            if(generation!=pageVersion||!TerminalAppUpdater.releaseKey(config).equals(TerminalAppUpdater.releaseKey(runtime.appConfig()))){
+            if(generation!=pageVersion){
                 if(requiredOnly)promptRequiredUpdate();
                 return;
             }
             String required=runtime.requiredUpdateVersion();
             if(requiredOnly&&required.isEmpty())return;
+            if(!TerminalAppUpdater.releaseKey(config).equals(TerminalAppUpdater.releaseKey(runtime.appConfig()))){
+                showAppUpdate(requiredOnly);
+                return;
+            }
             String latest=config.optString("latestVersion");boolean newer=false;try{newer=TerminalAppPolicy.older(TerminalProtocol.VERSION,latest);}catch(Exception ignored){}
             android.app.AlertDialog.Builder dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme())).setTitle(required.isEmpty()?"APP版本与更新":"需要更新后继续核验")
                 .setMessage((required.isEmpty()?"":"本设备需要更新至 "+required+" 或更高版本。已有待确认记录会继续补传。\n\n")+"当前版本  "+TerminalProtocol.VERSION.split("-",2)[0]+"\n平台版本  "+(latest.isEmpty()?"未发布":latest.split("-",2)[0])+"\n\n"+(available?"安装包已下载，可直接安装。":newer?"发现新版本，可下载更新。":latest.isEmpty()?"平台尚未发布更新。":"暂无可安装的新版本。")+(newer&&!config.optString("updateNotes").trim().isEmpty()?"\n\n更新内容\n"+config.optString("updateNotes").trim():""))
@@ -646,7 +650,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         TextureView preview=new TextureView(this);
         hero.addView(preview,new FrameLayout.LayoutParams(-1,-1));
         hero.addView(new TerminalFaceGuide(this,false),new FrameLayout.LayoutParams(-1,-1));
-        TextView guide=text(cameraAllowed()?"相机预览":"开始核验后可授权相机",13,Color.WHITE);
+        boolean supportsRecognition=runtime.recognitionNetworkBlock().isEmpty();
+        TextView guide=text(!supportsRecognition?"此设备暂不支持联网核验":cameraAllowed()?"相机预览":"开始核验后可授权相机",13,Color.WHITE);
         guide.setGravity(android.view.Gravity.CENTER);
         guide.setPadding(dp(8),dp(7),dp(8),dp(7));
         guide.setBackground(background(0xd1253345,0));
@@ -654,7 +659,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         previewLabel.setMargins(dp(12),0,dp(12),dp(10));
         hero.addView(guide,previewLabel);
         camera=new TerminalCamera(this,runtime,preview,error->{lastCameraError=error;guide.setText(error);});
-        if(cameraAllowed())camera.preview();
+        if(supportsRecognition&&cameraAllowed())camera.preview();
         startButton=action(workspace,homeAction(),()->{
             if(!runtime.requiredUpdateVersion().isEmpty()){showAppUpdate();return;}
             if(runtime.loginExpired()&&!runtime.exitingSession()){showReauthentication();return;}
@@ -785,6 +790,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(runtime.loginExpired()&&!runtime.exitingSession())return "重新验证后继续核验";
         if(runtime.hasReview())return "查看上一笔核验结果";
         if(runtime.accountRequiresExit())return "账号规则已变更，前往同步退出";
+        if(!runtime.recognitionNetworkBlock().isEmpty())return "查看核验要求";
         return runtime.ready()?"开始核验":"查看同步进度";
     }
     private void addStaffNotice(LinearLayout parent){
@@ -809,9 +815,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void updateStaffNotice(){
         if(staffNotice==null)return;
         String required=runtime.requiredUpdateVersion();
+        String networkBlock=runtime.recognitionNetworkBlock();
         boolean expired=runtime.loginExpired()&&runtime.hasSession()&&!runtime.exitingSession();
         boolean review=runtime.hasReview()&&!resultPage&&(!scanPage||scanState!=ScanState.RUNNING);
-        staffNotice.setVisibility(!required.isEmpty()||expired?android.view.View.VISIBLE:android.view.View.GONE);
+        staffNotice.setVisibility(!required.isEmpty()||expired||!networkBlock.isEmpty()?android.view.View.VISIBLE:android.view.View.GONE);
         recoveryNotice.setVisibility(review?android.view.View.VISIBLE:android.view.View.GONE);
         if(review){
             JSONObject pending=runtime.reviewOutcome();
@@ -824,6 +831,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }else if(expired){
             staffNotice.setText("登录已过期，核验暂停\n点击重新验证账号");
             staffNotice.setOnClickListener(v->showReauthentication());
+        }else if(!networkBlock.isEmpty()){
+            staffNotice.setText(networkBlock);
+            staffNotice.setOnClickListener(null);
         }
     }
     private void promptExpiredAccount(){
@@ -1318,7 +1328,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         continueVerification.setEnabled(enabled);
     }
     @Override public void onBackPressed(){if(diagnosticsPage){if(!runtime.hasSession())showLogin();else if(diagnosticsReturn!=null)diagnosticsReturn.run();else showAccount();return;}if(scanPage||resultPage||syncPage||maintenancePage){showAccount();return;}if(runtime.hasSession()){showMaintenance();return;}super.onBackPressed();}
-    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(license!=null&&license.state().authorized()){authorized=true;if(activationPage)showLogin();resumeRestoredAccount();}updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());if(camera!=null&&cameraAllowed())camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
+    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(license!=null&&license.state().authorized()){authorized=true;if(activationPage)showLogin();resumeRestoredAccount();}updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());if(camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty())camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
         foreground=false;stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();

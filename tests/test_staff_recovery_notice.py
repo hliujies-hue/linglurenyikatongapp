@@ -23,8 +23,9 @@ public class StaffRecoveryNoticeTest {
     }
     static class Runtime {
         boolean expired,review,exiting;
-        String required="";
+        String required="",networkBlock="";
         String requiredUpdateVersion(){return required;}
+        String recognitionNetworkBlock(){return networkBlock;}
         boolean exitingSession(){return exiting;}
         String id="original";
         boolean loginExpired(){return expired;}
@@ -78,6 +79,9 @@ public class StaffRecoveryNoticeTest {
         check(ui.staffNotice.visibility==8&&ui.recoveryNotice.visibility==8&&ui.prompts==3);
         ui.resultPage=false;ui.scanPage=true;ui.updateStaffNotice();
         check(ui.staffNotice.visibility==8&&ui.recoveryNotice.visibility==0&&ui.prompts==3);
+        ui.runtime.networkBlock="请使用 Android 6.0 或更高版本核验";
+        ui.updateStaffNotice();
+        check(ui.staffNotice.visibility==0&&ui.staffNotice.text.contains("Android 6.0")&&ui.staffNotice.click==null);
         System.out.println("PASS: persistent login prompt and independent review entry during login expiry and forced update");
     }
 }

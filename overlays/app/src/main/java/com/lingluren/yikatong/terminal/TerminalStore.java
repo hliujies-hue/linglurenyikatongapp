@@ -439,13 +439,18 @@ public final class TerminalStore extends SQLiteOpenHelper {
         day.set(java.util.Calendar.HOUR_OF_DAY,0);day.set(java.util.Calendar.MINUTE,0);day.set(java.util.Calendar.SECOND,0);day.set(java.util.Calendar.MILLISECOND,0);
         JSONObject data=new JSONObject().put("localFaces",faces()).put("pending",pendingCount(sessionID));
         // Non-identifying result codes are indexed separately from encrypted receipts.
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT COUNT(*),COALESCE(SUM(CASE WHEN response_result='PASS' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN response IS NULL THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE') THEN 1 ELSE 0 END),0) FROM events WHERE session_id=? AND created_at>=?",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT COUNT(*),"
+            +"COALESCE(SUM(response IS NOT NULL AND response_result='PASS'),0),"
+            +"COALESCE(SUM(response IS NULL),0),"
+            +"COALESCE(SUM(response IS NOT NULL AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')),0)"
+            +" FROM events WHERE session_id=? AND created_at>=?",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
             c.moveToFirst();data.put("today",c.getLong(0)).put("passed",c.getLong(1)).put("awaiting",c.getLong(2)).put("notEffective",c.getLong(3)).put("denied",c.getLong(0)-c.getLong(1)-c.getLong(2)-c.getLong(3));
         }
         java.util.HashSet<Long> pendingPeople=new java.util.HashSet<>();
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response FROM events WHERE session_id=? AND created_at>=? AND response IS NOT NULL",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
-            while(c.moveToNext()) { JSONObject reply=new JSONObject(crypto.open(c.getString(1),"response"));String reason=reply.optString("reason");long user=new JSONObject(crypto.open(c.getString(0),"payload")).optLong("userId");
-                if(user>0 && ("NOT_EFFECTIVE".equals(reason)||"NOT_YET_EFFECTIVE".equals(reason)))pendingPeople.add(user);
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM events WHERE session_id=? AND created_at>=? AND response IS NOT NULL AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
+            while(c.moveToNext()){
+                JSONObject event=dashboardEvent(c.getString(0),"payload");
+                if(event!=null&&event.optLong("userId")>0)pendingPeople.add(event.optLong("userId"));
             }
         }
         data.put("notEffectivePeople",pendingPeople.size());
@@ -456,7 +461,12 @@ public final class TerminalStore extends SQLiteOpenHelper {
             while(items.length()<20 && c.moveToNext()){
                 JSONObject row=new JSONObject().put("time",format.format(new Date(c.getLong(3)))).put("confirmed",!c.isNull(2));
                 if(c.isNull(1))row.put("text","等待平台处理 / 补传");
-                else {JSONObject reply=new JSONObject(crypto.open(c.getString(1),"response")),event=new JSONObject(crypto.open(c.getString(0),"payload"));
+                else {
+                    JSONObject reply=dashboardEvent(c.getString(1),"response"),event=dashboardEvent(c.getString(0),"payload");
+                    if(reply==null||event==null){
+                        items.put(row.put("text","本机记录暂不可读，请联系管理员核对"));
+                        continue;
+                    }
                     String reason=reply.optString("reason");long user=event.optLong("userId");
                     String dayKey=Long.toString((c.getLong(3)+8L*60*60*1000)/(24L*60*60*1000));
                     if(user>0 && !c.isNull(2) && ("NOT_EFFECTIVE".equals(reason)||"NOT_YET_EFFECTIVE".equals(reason)) && !shownPending.add(dayKey+":"+user))continue;
@@ -467,6 +477,10 @@ public final class TerminalStore extends SQLiteOpenHelper {
             }
         }
         return data.put("items",items);
+    }
+    private JSONObject dashboardEvent(String sealed,String field){
+        try{return new JSONObject(crypto.open(sealed,field));}
+        catch(IllegalStateException|org.json.JSONException unreadable){return null;}
     }
     public byte[] faceFeature(long user,String hash){
         try(Cursor c=getReadableDatabase().rawQuery("SELECT feature FROM faces WHERE user_id=? AND target_hash=?",new String[]{Long.toString(user),hash})){

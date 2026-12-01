@@ -176,6 +176,23 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   assertEquals(0,store.dashboard(repeat("d",48)).getInt("today"));
   assertEquals(3,data.getJSONArray("items").length());
  }
+ public void testDashboardHandlesDamagedReceiptAndSingleCountsPendingLookup() throws Exception {
+  String id=repeat("a",48);store.bind(session(id));
+  JSONObject damaged=store.event(42,""),lookup=store.event(43,""),ordinary=store.event(44,"");
+  store.receipt(damaged,receipt(damaged));store.confirmed(damaged);
+  store.receipt(lookup,receipt(lookup));
+  store.getWritableDatabase().execSQL("UPDATE events SET response=? WHERE event_id=?",new Object[]{"enc1:corrupt",damaged.getString("eventId")});
+  store.getWritableDatabase().execSQL("UPDATE events SET response=NULL,recovery_lookup=1 WHERE event_id=?",new Object[]{lookup.getString("eventId")});
+
+  JSONObject data=store.dashboard(id);
+  assertEquals(3,data.getInt("today"));assertEquals(1,data.getInt("passed"));assertEquals(2,data.getInt("awaiting"));
+  assertEquals(0,data.getInt("denied"));assertEquals(2,data.getInt("pending"));
+  assertEquals(3,data.getJSONArray("items").length());
+  assertTrue(data.getJSONArray("items").getJSONObject(2).getString("text").contains("记录暂不可读"));
+  assertEquals(2,store.pending(id).size());
+  assertTrue(store.pending(id).get(0).getBoolean("localReceiptLookup"));
+  assertEquals(ordinary.getString("eventId"),store.pending(id).get(1).getString("eventId"));
+ }
  public void testRecordArchiveMergeAndScope()throws Exception {
   String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
   store.bind(session(id).put("origin",origin));JSONObject e=store.event(42,"NO_MATCH");store.receipt(e,receipt(e));store.confirmed(e);

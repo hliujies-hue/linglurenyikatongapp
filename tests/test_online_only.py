@@ -76,6 +76,15 @@ public class OnlineOnlyTest {
         r.readyNetworkEpoch=r.networkEpoch;r.ready=true;
         r.pendingEvents=1;
         check(!r.ready(),"pending event must drain before next admission");
+        for(int legacyApi:new int[]{21,22}){
+            Build.VERSION.SDK_INT=legacyApi;
+            OnlineOnlyTest legacy=new OnlineOnlyTest();
+            legacy.connectivity.info.connected=true;legacy.refreshNetwork();
+            legacy.readyNetworkEpoch=legacy.networkEpoch;legacy.ready=true;
+            check(legacy.networkIdentity!=null,"older Android must still detect a connection for synchronization");
+            check(!legacy.ready()&&!legacy.hasCurrentNetwork(legacy.readyNetworkEpoch)
+                &&legacy.recognitionNetworkBlock().contains("Android 6.0"),"legacy Wi-Fi attachment cannot authorize recognition");
+        }
         System.out.println("PASS: disconnect pauses recognition, handover rejects stale heartbeat and PASS, pending events remain fenced");
     }
 }
