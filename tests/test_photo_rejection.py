@@ -7,9 +7,14 @@ root=Path(__file__).resolve().parents[1]
 source=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java').read_text()
 methods=source[source.index('    private String photoRevision('):source.index('    public boolean hasReview(')]
 methods+=source[source.index('    private boolean syncWorkDue('):source.index('    private void heartbeat(')]
+client_source=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/PlatformClient.java').read_text()
+client_photo=client_source[client_source.index('    static boolean legacyPhotoSourceFailure('):client_source.index('    public static byte[] brandingImage(')]
+client_photo=client_photo.replace('public byte[] photo(', 'public byte[] checkedPhoto(')
 harness=r"""
 package com.lingluren.yikatong.terminal;
 import java.util.*;
+import java.net.URI;
+import javax.net.ssl.HttpsURLConnection;
 public class PhotoRejectionTest {
  String mode="STANDARD";
  String syncMode(){return mode;}
@@ -47,15 +52,26 @@ public class PhotoRejectionTest {
  }
  static class PlatformClient {
   static class ApiException extends java.io.IOException {final int status;ApiException(int value){status=value;}}
-  static class PhotoException extends java.io.IOException {boolean rejected;PhotoException(boolean r){super("photo source");rejected=r;}}
-  JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource;
+  static class PhotoException extends java.io.IOException {final boolean rejected;PhotoException(String message,boolean r){super(message);rejected=r;}}
+  static class ResponseTooLargeException extends java.io.IOException {}
+  final String origin="https://one.test";
+  static int port(URI uri){return uri.getPort()==-1?443:uri.getPort();}
+  static void configure(HttpsURLConnection c){throw new AssertionError("must reject the wrong origin before any network request");}
+  static byte[] read(java.io.InputStream in,int limit)throws java.io.IOException{throw new ResponseTooLargeException();}
+  __CLIENT_PHOTO__
+  JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource,checkPhotoOrigin;
   JSONObject request(String path,JSONObject body)throws Exception {
    if(!path.endsWith("ack-batch"))return new JSONObject().put("items",tasks);
    ackCalls++;lastAcks=body.getJSONArray("items");if(loseAck)throw new java.io.IOException("lost ack");
    JSONArray results=new JSONArray();for(JSONObject ack:lastAcks.rows)results.put(new JSONObject().put("taskId",ack.getLong("taskId")).put("acknowledged",true));
    return new JSONObject().put("items",results);
   }
-  byte[] photo(String u)throws Exception{downloads++;if(networkFailure||permanentSource)throw new PhotoException(permanentSource);return new byte[0];}
+  byte[] photo(String u)throws Exception{
+   downloads++;
+   if(checkPhotoOrigin)return checkedPhoto(u);
+   if(networkFailure||permanentSource)throw new PhotoException("photo source",permanentSource);
+   return new byte[0];
+  }
  }
  Store store=new Store();PlatformClient client=new PlatformClient();Algorithms algorithms=new Algorithms();TerminalFaceEngine engine=new TerminalFaceEngine();
  JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs,pausedSyncProbeAt;String lastPhotoIssue;
@@ -80,6 +96,18 @@ public class PhotoRejectionTest {
   r.engine.failDelete=false;r.attempt();check(r.client.downloads==1&&r.engine.extracts==1&&r.client.lastAcks.getJSONObject(0).optBoolean("localFaceRemoved"),"cleanup retries without photo");
   r=new PhotoRejectionTest();r.set(task(1,"v1","h","UPSERT"),task(2,"","delete","DELETE").put("userId",8L));r.attempt();check(r.client.lastAcks.length()==2,"bad photo does not starve following task");
   r=new PhotoRejectionTest();r.client.permanentSource=true;r.set(task(1,"v1","h","UPSERT"));r.attempt();r.attempt();check(r.client.downloads==1,"permanent source rejection cached");
+  for(String invalid:new String[]{"https://other.test/api/device/photos/fixture","https://invalid host/api/device/photos/fixture"}){
+   r=new PhotoRejectionTest();r.engine.bad=false;r.engine.faces.add(7L);r.client.checkPhotoOrigin=true;
+   r.set(task(1,"v1","h","UPSERT").put("photoUrl",invalid));r.attempt();
+   check(r.store.rejected.isEmpty()&&r.engine.faces.contains(7L)&&!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"source configuration was treated as corrupt photo data");
+   r.client.checkPhotoOrigin=false;r.attempt();
+   check(r.client.downloads==2&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"corrected address did not recover the same photograph");
+  }
+  for(String oldReason:new String[]{"人员照片地址格式无效，请管理员检查照片记录","人员照片地址不属于当前平台，请管理员检查照片记录","人员照片超过终端2MiB下载上限，请后台压缩或重新上传"}){
+   r=new PhotoRejectionTest();r.engine.bad=false;r.set(task(2,"v1","h","UPSERT"));
+   r.store.rejectPhoto("https://one.test",7L,"photo:v1",oldReason);r.attempt();
+   check(r.client.downloads==1&&r.client.lastAcks.getJSONObject(0).optBoolean("applied"),"legacy source rejection still blocks the original photo");
+  }
   r=new PhotoRejectionTest();r.store.failSave=true;r.set(task(1,"v1","h","UPSERT"));try{r.syncPeopleBatch(false);}catch(IllegalStateException expected){}check(!r.client.lastAcks.getJSONObject(0).optBoolean("photoRejected"),"failed persistence not acknowledged as final rejection");
   r=new PhotoRejectionTest();r.mode="PAUSE_NEW";r.session.put("state","ACTIVE");r.set();r.syncPeopleBatch(false);
   check(r.pendingPeople&&!r.syncWorkDue(2000)&&r.syncWorkDue(15000),"paused work wakes too quickly or lost backlog");
@@ -92,7 +120,7 @@ public class PhotoRejectionTest {
   System.out.println("PASS production sync: lost ACK, new grant/session, replacement, deletion, network retry, cleanup/save failure, batch fairness and permanent source");
  }
 }
-""".replace('__METHODS__',methods)
+""".replace('__METHODS__',methods).replace('__CLIENT_PHOTO__',client_photo)
 with tempfile.TemporaryDirectory(prefix='ykt-photo-') as directory:
  path=Path(directory)/'PhotoRejectionTest.java';path.write_text(harness)
  compiler=['javac'] if shutil.which('javac') else ['java','com.sun.tools.javac.Main']

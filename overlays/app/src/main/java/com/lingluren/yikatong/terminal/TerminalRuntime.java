@@ -341,12 +341,15 @@ public final class TerminalRuntime {
         PlatformClient next=job.client;JSONObject info=job.info;String origin=job.origin,fingerprint=job.fingerprint,username=job.username;
         try{
             if(!authorized)throw new IllegalStateException("算法授权尚未通过校验，无法开始核验会话");
-            if(!store.libraryBelongsTo(origin)){algorithms.call(()->{if(engine.ready())engine.reset(store);engine.invalidateLibrary();return null;});store.switchLibrary(origin);}
-            String libraryId=store.libraryId(origin);
+            boolean changingPlatform=!store.libraryBelongsTo(origin);
+            String libraryId=store.libraryIdForBind(origin);
             JSONObject binding=next.request("/api/terminal/bind",new JSONObject().put("protocolVersion",2).put("fingerprint",fingerprint).put("appVersion",TerminalProtocol.VERSION).put("libraryId",libraryId));
             if(!"SHARED".equals(binding.optString("libraryMode"))||!libraryId.equals(binding.optString("libraryId"))){throw new IllegalStateException("平台未确认共享人员库，请先更新平台");}
             binding.put("origin",origin).put("fingerprint",fingerprint).put("username",username).put("accessToken",info.getString("accessToken"));
-            store.bind(binding);session=store.active();algorithms.offer(gate::reset);hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;refreshReview();lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+username+"\n平台信息：等待同步";pendingLogin=null;signingIn=false;presence.retry();emit("账号已登录，正在同步人员与记录");complete(job.done,null);tick();
+            if(changingPlatform)algorithms.call(()->{engine.invalidateLibrary();return null;});
+            session=store.bind(binding);algorithms.offer(gate::reset);hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
+            if(changingPlatform)reviewOutcome=new JSONObject();else refreshReview();
+            lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+username+"\n平台信息：等待同步";pendingLogin=null;signingIn=false;presence.retry();emit("账号已登录，正在同步人员与记录");complete(job.done,null);tick();
         }catch(Exception e){failLogin(job,safe(e));}
     }
     private void ensureSharedLibrary() throws Exception {
@@ -360,7 +363,7 @@ public final class TerminalRuntime {
         if(!"SHARED".equals(binding.optString("libraryMode"))||!store.metadata("library_id", "").equals(binding.optString("libraryId")))throw new IllegalStateException("请先更新配套平台以启用共享人员库");
         binding.put("origin",session.getString("origin")).put("fingerprint",session.getString("fingerprint"))
             .put("username",session.getString("username")).put("accessToken",session.getString("accessToken"));
-        store.bind(binding);session=store.active();platformSynced=false;pendingPeople=true;ready=false;
+        session=store.bind(binding);platformSynced=false;pendingPeople=true;ready=false;
     }
     private boolean prepare() throws Exception {
         if(!authorized)throw new IllegalStateException("等待设备激活");
@@ -440,7 +443,7 @@ public final class TerminalRuntime {
                 long user=task.getLong("userId");
                 if("UPSERT".equals(op)){
                     String rejected=store.rejectedPhoto(session.getString("origin"),user,photoRevision(task));
-                    if(!rejected.isEmpty()){
+                    if(!rejected.isEmpty()&&!PlatformClient.legacyPhotoSourceFailure(rejected)){
                         rejectPhoto(task,ack,rejected);receipts.put(ack);continue;
                     }
                     String hash=task.getString("targetHash");
@@ -687,13 +690,19 @@ public final class TerminalRuntime {
         boolean sdkWork=authorized&&!settingsOpen;
         if(!sdkWork&&!exitingSession()&&pendingEvents==0)return;
         boolean failed=false;
-        String receiptConflict="";
+        String receiptProblem="";
         try {
             syncStep("上传并确认本机入园记录");
             try{upload();}
-            catch(PlatformClient.ApiException error){
-                if(error.status!=409)throw error;
-                failed=true;ready=false;receiptConflict=safe(error);
+            catch(Exception error){
+                failed=true;ready=false;receiptProblem=safe(error);
+                markLoginExpired(error);
+                if(sdkWork&&session.optBoolean("resetDone")&&prepare()){
+                    syncStep("处理原会话撤权及人员回执");
+                    syncPeople(true);
+                }
+                emit("入园记录仍待确认："+receiptProblem+"。原会话和记录保留，等待重试");
+                return;
             }
             String state=session.getString("state");
             if("DRAINING".equals(state)){
@@ -709,13 +718,12 @@ public final class TerminalRuntime {
                 syncStep("请求平台确认退出屏障");drain();finishDrain();return;
             }
             if(!sdkWork)return;
-            if(loginExpired||!receiptConflict.isEmpty()){
+            if(loginExpired){
                 ready=false;
                 if(session.optBoolean("resetDone")&&prepare()){
                     syncStep("处理原会话撤权及人员回执");
                     syncPeople(true);
                 }
-                if(!loginExpired)emit("待核对记录："+receiptConflict+"。原会话和记录保留，已继续检查撤权");
                 return;
             }
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
@@ -726,12 +734,12 @@ public final class TerminalRuntime {
             store.cleanup(System.currentTimeMillis());lastSyncError="";
         }catch(Exception|LinkageError e){failed=true;ready=false;lastSyncError=safe(e);if(markLoginExpired(e))return;emit("未完成步骤："+syncStep+"\n原因："+safe(e)+"\n本机记录保留，自动重试；重试倒计时见设备诊断，暂不可通行");}
         finally{
-            if(!receiptConflict.isEmpty())lastSyncError=receiptConflict;
+            if(!receiptProblem.isEmpty())lastSyncError=receiptProblem;
             syncFailures=failed?Math.min(8,syncFailures+1):0;
             long now=SystemClock.elapsedRealtime();
             boolean work=session!=null&&(exitingSession()||pendingEvents>0||(!loginExpired&&(!rosterReady||syncWorkDue(now))));
             boolean loading=session!=null&&sdkWork&&engine.loading()&&!modelFailed&&!failed;
-            nextTick=now+Math.max(client==null?0:client.retryDelayMillis(),loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
+            nextTick=now+(loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
                 pendingEvents>0||session==null||!"ACTIVE".equals(session.optString("state"))?"STANDARD":syncMode()));
             if((loading||(work&&!failed))&&!restoreContinuationQueued){restoreContinuationQueued=true;actor.schedule(()->{restoreContinuationQueued=false;tick();},Math.max(1,nextTick-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);}
         }

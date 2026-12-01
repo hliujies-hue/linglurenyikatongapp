@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner "com.lingluren.yikatong.terminal.TerminalScaleRunner"
         minSdkVersion 21
         targetSdkVersion 31
-        versionCode 164
-        versionName "0.7.45-receipt-recovery"
+        versionCode 165
+        versionName "0.7.46-sync-recovery"
 
         ndk {
             moduleName "facesdk"

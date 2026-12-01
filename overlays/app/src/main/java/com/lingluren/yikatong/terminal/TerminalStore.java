@@ -112,7 +112,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
             String owner=metadata("library_origin","");
             if(!owner.isEmpty()&&!owner.equals(origin))throw new IllegalStateException("人员库属于其他平台，请完成平台切换初始化");
             String id=metadata("library_id","");
-            if(id.isEmpty()){id=UUID.randomUUID().toString().replace("-","")+UUID.randomUUID().toString().replace("-","");metadata("library_id",id,true);}
+            if(id.isEmpty()){id=newLibraryId();metadata("library_id",id,true);}
             metadata("library_origin",origin,true);db.setTransactionSuccessful();return id;
         }finally{db.endTransaction();}
     }
@@ -123,14 +123,21 @@ public final class TerminalStore extends SQLiteOpenHelper {
             return !c.moveToFirst()||origin.equals(new JSONObject(crypto.open(c.getString(0),"snapshot")).optString("origin"));
         }
     }
-    public void switchLibrary(String origin) throws Exception {
-        if(active()!=null)throw new IllegalStateException("原账号尚未退出");
+    private static String newLibraryId(){
+        return UUID.randomUUID().toString().replace("-","")+UUID.randomUUID().toString().replace("-","");
+    }
+    private static String pendingLibraryKey(String origin){return "pending_library_id:"+origin;}
+    public String libraryIdForBind(String origin) throws Exception {
+        if(libraryBelongsTo(origin))return libraryId(origin);
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
-            clearFaces();db.delete("metadata","name IN ('library_origin','library_id')",null);
-            libraryId(origin);db.setTransactionSuccessful();
+            if(active()!=null)throw new IllegalStateException("原账号尚未退出");
+            // Persist the proposed ID before the request so a lost bind result can be retried.
+            String key=pendingLibraryKey(origin),id=metadata(key,"");
+            if(id.isEmpty()){id=newLibraryId();metadata(key,id,true);}
+            db.setTransactionSuccessful();return id;
         }finally{db.endTransaction();}
     }
-    public void bind(JSONObject session) throws Exception {
+    public JSONObject bind(JSONObject session) throws Exception {
         TerminalProtocol.validateSession(session);
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
         try {
@@ -138,13 +145,26 @@ public final class TerminalStore extends SQLiteOpenHelper {
             if(old!=null&&!old.getString("sessionId").equals(session.getString("sessionId")))throw new IllegalStateException("原账号未完成同步退出，不能覆盖");
             if(old==null && ((session.optBoolean("resumed") && !session.optBoolean("initialBindReplay")) || !session.getBoolean("resetRequired") || session.optLong("lastSequence",0)!=0 || !"ACTIVE".equals(session.getString("state"))))
                 throw new IllegalStateException("平台仍有原会话，但本机记录缺失；请联系平台核对，禁止清除应用数据");
+            String origin=session.optString("origin");
+            if(!origin.isEmpty()&&"SHARED".equals(session.optString("libraryMode"))&&!libraryBelongsTo(origin)){
+                if(old!=null)throw new IllegalStateException("原账号尚未退出");
+                String key=pendingLibraryKey(origin),newId=session.getString("libraryId");
+                if(newId.isEmpty()||!newId.equals(metadata(key,"")))throw new IllegalStateException("平台返回的人员库与待绑定标识不一致");
+                // Install the new library and its session in the same transaction.
+                clearFaces();
+                metadata("library_origin",origin,true);
+                metadata("library_id",newId,true);
+                db.delete("metadata","name=?",new String[]{key});
+            }
             ContentValues v=new ContentValues();v.put("snapshot",seal(session.toString(),"snapshot"));v.put("state",old!=null&&!"ACTIVE".equals(old.getString("state"))?old.getString("state"):session.getString("state"));
             if(old==null){v.put("id",session.getString("sessionId"));db.insertOrThrow("sessions",null,v);}
             else {
                 if(!old.optString("libraryMode").equals(session.optString("libraryMode")))v.put("reset_done",0);
                 db.update("sessions",v,"id=?",new String[]{session.getString("sessionId")});
             }
-            db.setTransactionSuccessful();
+            JSONObject bound=active();
+            if(bound==null||!session.getString("sessionId").equals(bound.getString("sessionId")))throw new IllegalStateException("本机会话保存失败");
+            db.setTransactionSuccessful();return bound;
         }finally{db.endTransaction();}
     }
     public void updateAccessToken(String sessionId,String token) throws Exception {
@@ -290,7 +310,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
         if(getWritableDatabase().insertWithOnConflict("metadata",null,values,SQLiteDatabase.CONFLICT_REPLACE)==-1)throw new IllegalStateException("无法保存照片拒绝结果，请检查本机存储");
     }
     public String metadata(String name,String fallback){try(Cursor c=getReadableDatabase().rawQuery("SELECT value FROM metadata WHERE name=?",new String[]{name})){return c.moveToFirst()?crypto.open(c.getString(0),"metadata:"+name):fallback;}}
-    public void metadata(String name,String value,boolean write){ContentValues v=new ContentValues();v.put("name",name);v.put("value",seal(value,"metadata:"+name));getWritableDatabase().insertWithOnConflict("metadata",null,v,SQLiteDatabase.CONFLICT_REPLACE);}
+    public void metadata(String name,String value,boolean write){ContentValues v=new ContentValues();v.put("name",name);v.put("value",seal(value,"metadata:"+name));if(getWritableDatabase().insertWithOnConflict("metadata",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1)throw new IllegalStateException("本机状态保存失败");}
     public void clearFaces(){getWritableDatabase().delete("faces",null,null);}
     public long faces(){return DatabaseUtils.queryNumEntries(getReadableDatabase(),"faces");}
     public Cursor faceBatch(int afterId,int limit){

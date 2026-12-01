@@ -148,17 +148,22 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String required=runtime.requiredUpdateVersion();
         if(required.isEmpty()){promptedUpdate="";return;}
         if(!foreground||destroyed||isFinishing()||checkingUpdate||required.equals(promptedUpdate))return;
-        promptedUpdate=required;
-        showAppUpdate();
+        showAppUpdate(true);
     }
-    private void showAppUpdate(){
+    private void showAppUpdate(){showAppUpdate(false);}
+    private void showAppUpdate(boolean requiredOnly){
         if(checkingUpdate)return;checkingUpdate=true;
         JSONObject config=runtime.appConfig();final int generation=pageVersion;
         if(appUpdater==null)appUpdater=new TerminalAppUpdater(this,runtime::appConfig,runtime::apkRateProof);
         appUpdater.inspectDownloaded(config,available->{
             checkingUpdate=false;
-            if(destroyed||generation!=pageVersion||!TerminalAppUpdater.releaseKey(config).equals(TerminalAppUpdater.releaseKey(runtime.appConfig())))return;
+            if(destroyed||!foreground||isFinishing())return;
+            if(generation!=pageVersion||!TerminalAppUpdater.releaseKey(config).equals(TerminalAppUpdater.releaseKey(runtime.appConfig()))){
+                if(requiredOnly)promptRequiredUpdate();
+                return;
+            }
             String required=runtime.requiredUpdateVersion();
+            if(requiredOnly&&required.isEmpty())return;
             String latest=config.optString("latestVersion");boolean newer=false;try{newer=TerminalAppPolicy.older(TerminalProtocol.VERSION,latest);}catch(Exception ignored){}
             android.app.AlertDialog.Builder dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme())).setTitle(required.isEmpty()?"APP版本与更新":"需要更新后继续核验")
                 .setMessage((required.isEmpty()?"":"本设备需要更新至 "+required+" 或更高版本。已有待确认记录会继续补传。\n\n")+"当前版本  "+TerminalProtocol.VERSION.split("-",2)[0]+"\n平台版本  "+(latest.isEmpty()?"未发布":latest.split("-",2)[0])+"\n\n"+(available?"安装包已下载，可直接安装。":newer?"发现新版本，可下载更新。":latest.isEmpty()?"平台尚未发布更新。":"暂无可安装的新版本。")+(newer&&!config.optString("updateNotes").trim().isEmpty()?"\n\n更新内容\n"+config.optString("updateNotes").trim():""))
@@ -166,6 +171,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             if(available)dialog.setPositiveButton("安装更新",(d,w)->appUpdater.installReady());
             else if(newer&&!config.optString("updateUrl").isEmpty())dialog.setPositiveButton("下载并更新",(d,w)->appUpdater.start(config));
             dialog.show();
+            if(!required.isEmpty())promptedUpdate=required;
         });
     }
     private void checkAppUpdate(){runtime.checkAppConfig(error->{if(destroyed)return;if(error!=null&&runtime.requiredUpdateVersion().isEmpty()){new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("检查更新失败").setMessage(error).setPositiveButton("知道了",null).show();return;}applyAppConfig();showAppUpdate();});}

@@ -8,6 +8,7 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
  @Override protected void setUp() throws Exception {super.setUp();context=getInstrumentation().getTargetContext();name="terminal-test-"+System.nanoTime()+".db";store=new TerminalStore(context,name);}
  @Override protected void tearDown() throws Exception {if(store!=null)store.close();if(context!=null&&name!=null)context.deleteDatabase(name);super.tearDown();}
  private JSONObject session(String id) throws Exception {return new JSONObject().put("protocolVersion",2).put("sessionId",id).put("sessionToken",repeat("b",64)).put("generation",1).put("fingerprint","journal-test-phone-1").put("state","ACTIVE").put("resetRequired",true);}
+ private JSONObject sharedSession(String id,String origin,String library) throws Exception {return session(id).put("origin",origin).put("libraryMode","SHARED").put("libraryId",library);}
  private static String repeat(String s,int n){StringBuilder b=new StringBuilder();while(n-->0)b.append(s);return b.toString();}
  private JSONObject receipt(JSONObject event) throws Exception{return new JSONObject().put("persisted",true).put("eventId",event.getString("eventId")).put("sequence",event.getLong("sequence")).put("receipt",repeat("c",48)).put("result","PASS").put("open",true).put("duplicate",false);}
  public void testUnpresentedLocalDenialIsDurableAndBlocksOnlyUntilDisplay() throws Exception {
@@ -43,7 +44,9 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   assertEquals("",store.rejectedPhoto("https://one.test",7,"photo:v2"));
   assertEquals("",store.rejectedPhoto("https://two.test",7,"photo:v1"));
   assertEquals("",store.rejectedPhoto("https://one.test",8,"photo:v1"));
-  store.clearFaces();store.switchLibrary("https://two.test");store.switchLibrary("https://one.test");
+  String two="https://two.test",one="https://one.test",id=repeat("a",48);
+  store.bind(sharedSession(id,two,store.libraryIdForBind(two)));store.state(id,"RELEASED");
+  store.bind(sharedSession(repeat("d",48),one,store.libraryIdForBind(one)));
   assertEquals("no face",store.rejectedPhoto("https://one.test",7,"photo:v1"));
  }
  public void testReauthenticationPreservesJournalFeaturesAndDrainState() throws Exception {
@@ -119,10 +122,43 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   assertEquals(library,store.libraryId(origin));assertEquals(1L,store.faces());assertNull(store.active());
   store.bind(session(repeat("d",48)).put("origin",origin).put("libraryMode","SHARED").put("libraryId",library));
   assertNotNull(store.faceFeature(7,"stable-hash"));assertFalse(store.active().getBoolean("resetDone"));
-  try{store.switchLibrary("https://other.example");fail("changed platform with active session");}catch(IllegalStateException expected){}
+  try{store.libraryIdForBind("https://other.example");fail("changed platform with active session");}catch(IllegalStateException expected){}
   assertEquals(1L,store.faces());
-  store.state(repeat("d",48),"RELEASED");store.switchLibrary("https://other.example");
-  assertEquals(0L,store.faces());assertFalse(library.equals(store.libraryId("https://other.example")));
+  store.state(repeat("d",48),"RELEASED");
+  String other="https://other.example";
+  String newLibrary=store.libraryIdForBind(other);
+  assertEquals(1L,store.faces());
+  store.bind(sharedSession(repeat("e",48),other,newLibrary));
+  assertEquals(0L,store.faces());assertFalse(library.equals(store.libraryId(other)));
+ }
+ public void testCrossPlatformBindRollsBackLibraryAndKeepsStableReplayId() throws Exception {
+  String old="https://old.example",next="https://new.example",oldId=repeat("a",48);
+  String oldLibrary=store.libraryIdForBind(old);
+  store.bind(sharedSession(oldId,old,oldLibrary));
+  store.saveFace(7,"old-hash",new byte[512]);
+  JSONObject event=store.event(7,"NO_MATCH");
+  store.receipt(event,receipt(event));store.confirmed(event);
+  store.state(oldId,"RELEASED");
+  String newLibrary=store.libraryIdForBind(next);
+  assertEquals(oldLibrary,store.libraryIdForBind(old));
+  assertNotNull(store.faceFeature(7,"old-hash"));
+  store.close();store=new TerminalStore(context,name);
+  assertEquals(newLibrary,store.libraryIdForBind(next));
+  try {
+   store.bind(sharedSession(oldId,next,newLibrary));
+   fail("accepted duplicate session ID");
+  }catch(android.database.sqlite.SQLiteConstraintException expected){}
+  assertNull(store.active());
+  assertEquals(old,store.metadata("library_origin",""));
+  assertEquals(oldLibrary,store.metadata("library_id",""));
+  assertEquals(newLibrary,store.libraryIdForBind(next));
+  assertNotNull(store.faceFeature(7,"old-hash"));
+  store.bind(sharedSession(repeat("d",48),next,newLibrary).put("resumed",true).put("initialBindReplay",true));
+  assertEquals(next,store.active().getString("origin"));
+  assertEquals(newLibrary,store.active().getString("libraryId"));
+  assertEquals(0L,store.faces());
+  assertEquals(1L,android.database.DatabaseUtils.longForQuery(store.getReadableDatabase(),
+      "SELECT COUNT(*) FROM events WHERE session_id=? AND event_id=? AND confirmed_at IS NOT NULL",new String[]{oldId,event.getString("eventId")}));
  }
  public void testSharedUpgradeKeepsJournalAndRequestsReadinessAck() throws Exception {
   String id=repeat("a",48);store.bind(session(id));store.resetDone(id);JSONObject e=store.event(7,"NO_MATCH");

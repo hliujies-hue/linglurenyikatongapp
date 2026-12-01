@@ -5,6 +5,7 @@ import java.io.*;
 import java.net.URL;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.HttpsURLConnection;
 
 /** HTTPS only. Credentials never follow redirects; signed photos receive no bearer token. */
@@ -12,8 +13,7 @@ public final class PlatformClient {
     private final String origin;
     private String token="";
     private String rateProof="";
-    private volatile long retryUntil;
-    public long retryDelayMillis(){return Math.max(0,(retryUntil-System.nanoTime())/1000000L);}
+    private final ConcurrentHashMap<String,Long> retryUntilByRoute=new ConcurrentHashMap<>();
     public static final class ApiException extends TerminalDrainCoordinator.ResponseException {
         static final int RECEIPT_MISMATCH=40982;
         final int code;
@@ -47,7 +47,11 @@ public final class PlatformClient {
         return json("/api/terminal/records?from="+from+"&to="+to+"&result="+java.net.URLEncoder.encode(result,"UTF-8")+"&receipt="+java.net.URLEncoder.encode(receipt,"UTF-8")+"&search="+java.net.URLEncoder.encode(search,"UTF-8")+"&scenicId="+scenic+"&page="+page,null);
     }
     private JSONObject json(String path,JSONObject body) throws Exception {
-        long wait=retryDelayMillis();if(wait>0)throw new ApiException(429,"平台限流保护中，请等待"+((wait+999)/1000)+"秒后重试；本机记录保留");
+        int query=path.indexOf('?');
+        String route=query<0?path:path.substring(0,query);
+        Long until=retryUntilByRoute.get(route);
+        long wait=until==null?0:Math.max(0,(until-System.nanoTime())/1000000L);
+        if(wait>0)throw new ApiException(429,"平台限流保护中，请等待"+((wait+999)/1000)+"秒后重试；本机记录保留");
         HttpsURLConnection connection=(HttpsURLConnection)new URL(origin+path).openConnection();configure(connection);
         if(!token.isEmpty()&&!path.startsWith("/api/terminal/recovery/"))connection.setRequestProperty("Authorization","Bearer "+token);
         if(!rateProof.isEmpty()&&"/api/terminal/app-config".equals(path))connection.setRequestProperty("X-YKT-Terminal-Rate",rateProof);
@@ -59,7 +63,7 @@ public final class PlatformClient {
             int http=connection.getResponseCode();
             if(http==429){
                 long seconds=retryAfterSeconds(connection.getHeaderField("Retry-After"));
-                retryUntil=System.nanoTime()+seconds*1000000000L;
+                retryUntilByRoute.put(route,System.nanoTime()+seconds*1000000000L);
                 String retry="/api/terminal/login".equals(path)?"秒后重新验证；密码不会保存":"秒后重试；本机记录保留";
                 throw new ApiException(429,"平台请求达到限流额度，请等待"+seconds+retry);
             }
@@ -72,17 +76,22 @@ public final class PlatformClient {
             Object data=reply.get("data");return data instanceof JSONObject?(JSONObject)data:new JSONObject().put("value",data);
         }finally{connection.disconnect();}
     }
+    static boolean legacyPhotoSourceFailure(String reason){
+        return "人员照片地址格式无效，请管理员检查照片记录".equals(reason)
+            ||"人员照片地址不属于当前平台，请管理员检查照片记录".equals(reason)
+            ||"人员照片超过终端2MiB下载上限，请后台压缩或重新上传".equals(reason);
+    }
     public byte[] photo(String url) throws Exception {
         URI uri,base=new URI(origin);
-        try{uri=new URI(url);}catch(java.net.URISyntaxException e){throw new PhotoException("人员照片地址格式无效，请管理员检查照片记录",true);}
-        if(!"https".equals(uri.getScheme())||uri.getRawUserInfo()!=null||uri.getRawFragment()!=null||!base.getHost().equalsIgnoreCase(uri.getHost())||port(base)!=port(uri)||uri.getRawPath()==null||!uri.getRawPath().matches("/api/device/photos/[A-Za-z0-9._%-]+"))throw new PhotoException("人员照片地址不属于当前平台，请管理员检查照片记录",true);
+        try{uri=new URI(url);}catch(java.net.URISyntaxException e){throw new PhotoException("人员照片地址格式无效，请管理员核对平台照片下载配置",false);}
+        if(!"https".equals(uri.getScheme())||uri.getRawUserInfo()!=null||uri.getRawFragment()!=null||!base.getHost().equalsIgnoreCase(uri.getHost())||port(base)!=port(uri)||uri.getRawPath()==null||!uri.getRawPath().matches("/api/device/photos/[A-Za-z0-9._%-]+"))throw new PhotoException("人员照片地址不属于当前平台，请管理员核对 API 和照片下载域名",false);
         HttpsURLConnection connection=(HttpsURLConnection)uri.toURL().openConnection();configure(connection);
         try {
             int status=connection.getResponseCode();
             if(status==410)throw new PhotoException("平台确认当前人员照片不可用，请重新上传该人员照片",true);
             if(status!=200)throw new PhotoException("人员照片下载失败（HTTP "+status+"），保留失败任务后重试",false);
             try{return read(connection.getInputStream(),2*1024*1024);}
-            catch(ResponseTooLargeException e){throw new PhotoException("人员照片超过终端2MiB下载上限，请后台压缩或重新上传",true);}
+            catch(ResponseTooLargeException e){throw new PhotoException("照片下载响应超过终端 2MiB 上限，请管理员核对平台照片处理和下载配置",false);}
         }
         finally{connection.disconnect();}
     }

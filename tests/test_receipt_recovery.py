@@ -92,7 +92,6 @@ public class ReceiptRecoveryTest {
         int releaseCalls, drainCalls, lookups, malformedThrough, recoveryStatus;
         long recoveryDelayMs;
         final List<Long> askedForAck=new ArrayList<>();
-        long retryDelayMillis(){return 0;}
         void logout(){}
         JSONObject request(String path,JSONObject body)throws Exception {
             check("original".equals(body.getString("sessionId")),"request switched session");
@@ -336,6 +335,17 @@ public class ReceiptRecoveryTest {
         check(blocked.cleanupPages==1&&client.releaseCalls==0&&store.pendingCount("original")==1,
             "receipt conflict blocked revoke-only work or cleared the original record");
         blocked.actor.shutdownNow();
+        for(int status:new int[]{429,503}){
+            client=new PlatformClient();store=new Store();store.session.put("resetDone",true);
+            ReceiptRecoveryTest selectiveOutage=new ReceiptRecoveryTest(client,store);
+            selectiveOutage.authorized=true;selectiveOutage.pendingEvents=1;
+            client.recoveryStatus=status;
+            selectiveOutage.tick();
+            check(client.uploads==1&&selectiveOutage.cleanupPages==1&&client.releaseCalls==0
+                &&selectiveOutage.pendingEvents==1&&!store.confirmed&&!selectiveOutage.ready,
+                "receipt-only failure blocked cleanup or dropped the pending event");
+            selectiveOutage.actor.shutdownNow();
+        }
         client=new PlatformClient();store=new Store();
         ReceiptRecoveryTest damaged=new ReceiptRecoveryTest(client,store);
         store.journal.put(1L,new JSONObject().put("eventId","journal-1").put("sequence",1L).put("localPayloadUnreadable",true));
