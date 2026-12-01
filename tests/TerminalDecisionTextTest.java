@@ -12,6 +12,10 @@ public final class TerminalDecisionTextTest {
   if(!TerminalDecisionText.describe(true,"TERMINAL_SINGLE_POINT","今日已使用单点账号核验，不能更换账号或设备").contains("该游客"))throw new AssertionError("legacy single-point text");
   if(!TerminalDecisionText.normalize("今日已使用普通账号核验，不能改用单点账号").contains("该游客"))throw new AssertionError("legacy ordinary text");
   if(!"自定义提示".equals(TerminalDecisionText.normalize("自定义提示")))throw new AssertionError("custom changed");
-  System.out.println("PASS: biometric failures and platform restrictions remain distinct");
+  if(TerminalDecisionText.describe(false,"NO_MATCH","人员不存在").contains("人员不存在"))throw new AssertionError("the title should not be repeated in the description");
+  if(!TerminalDecisionText.resultGuidance("noMatch",false).contains("已录入且人员同步完成"))throw new AssertionError("missing operator next step");
+  if(!TerminalDecisionText.resultGuidance("noMatch",true).contains("人员授权"))throw new AssertionError("matched face needs authorization guidance");
+  if(!TerminalDecisionText.reviewNotice("PASS",false).contains("放行情况"))throw new AssertionError("unclear recovery prompt");
+  System.out.println("PASS: decision reason, action guidance and confirmation text");
  }
 }

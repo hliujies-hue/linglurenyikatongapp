@@ -11,6 +11,6 @@ public final class TerminalResultType {
    case "LIVENESS_FAILED":return "liveness";case "EXPIRED":return "expired";
    case "NETWORK_UNAVAILABLE":case "PLATFORM_TIMEOUT":return "network";case "SDK_NOT_READY":return "sdk";default:return "denied";}
  }
- public static String title(String type){switch(type){case "pass":return "核验通过";case "notEffective":return "年票未生效";case "interval":return "核验间隔较短";case "noMatch":return "异常未匹配到";case "singlePoint":return "单点入园限制";case "quota":return "入园次数限制";case "restricted":return "无入园权限";case "liveness":return "活体未通过";case "expired":return "年票已过期";case "network":return "网络异常";case "sdk":return "设备未就绪";case "duplicate":return "记录已处理";default:return "本次未放行";}}
+ public static String title(String type){switch(type){case "pass":return "核验通过";case "notEffective":return "年票未生效";case "interval":return "核验间隔较短";case "noMatch":return "人员不存在";case "singlePoint":return "单点入园限制";case "quota":return "入园次数限制";case "restricted":return "无入园权限";case "liveness":return "活体未通过";case "expired":return "年票已过期";case "network":return "网络异常";case "sdk":return "设备未就绪";case "duplicate":return "记录已处理";default:return "本次未放行";}}
  private TerminalResultType(){}
 }

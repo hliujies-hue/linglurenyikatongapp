@@ -205,7 +205,7 @@ public final class TerminalRuntime {
         JSONObject out=presence.diagnostics();
         out.put("deviceName",deviceName()).put("appConfigRevision",appConfig.optLong("revision")).put("syncMode",syncMode()).put("appBlockedReason",appBlockedReason()).put("appVersion",TerminalProtocol.VERSION).put("authorized",authorized).put("hasSession",hasSession)
             .put("loginExpired",loginExpired).put("lastSyncError",lastSyncError).put("sdkReady",libraryReady()).put("modelFailed",libraryFailed()).put("loading",engine.loading())
-            .put("algorithmStalled",algorithms.stalled()).put("algorithmStallReason",algorithmStallReason)
+            .put("algorithmStalled",algorithms.stalled()).put("algorithmStallReason",algorithmStallReason).put("frameAnalysis",engine.diagnostics())
             .put("rosterReady",rosterReady).put("ready",ready()).put("settingsOpen",settingsOpen).put("platformSynced",platformSynced)
             .put("localFaces",store.faces()).put("loadedFaces",loadedFaces).put("loadTotal",loadTotal).put("loadElapsed",loadElapsed)
             .put("lastHeartbeat",lastHeartbeatWall).put("heartbeatAgeSeconds",lastHeartbeat==0?-1:(SystemClock.elapsedRealtime()-lastHeartbeat)/1000)
@@ -601,7 +601,8 @@ public final class TerminalRuntime {
     }
     private void rememberRecoveredOutcome(JSONObject event,JSONObject result) throws Exception {
         if(event.optString("eventId").equals(latestOutcome.optString("eventId"))){
-            latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt")).put("confirmed",false);
+            latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
+                    .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
             emit(lastStatus);
         }
         eventRevision++;
@@ -791,7 +792,9 @@ public final class TerminalRuntime {
                 long now=SystemClock.elapsedRealtime();
                 if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
                 if(now-lastDiagnostics>=800){
-                    lastDiagnostics=now;String info=engine.diagnostics()+(match.failure.startsWith("GUIDE_")?" · "+guidance(match.failure):"");
+                    lastDiagnostics=now;
+                    String info=!match.present?"请将面部移入取景框":match.failure.startsWith("GUIDE_")?
+                        guidance(match.failure):"请正对镜头，保持面部无遮挡";
                     main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics(info);});
                 }
                 if(!match.present){gate.absent(now);return;}
@@ -828,7 +831,8 @@ public final class TerminalRuntime {
             pendingEvents=store.pendingCount(session.getString("sessionId"));boolean saved=false;
             try{
                 JSONObject result=client.request(online?"/api/terminal/verify":"/api/terminal/recovery/events",event);
-                store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt")).put("confirmed",false);
+                store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
+                    .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
                 boolean currentConnection=hasCurrentNetwork(connection);
                 boolean open=online&&currentConnection&&TerminalProtocol.canOpen(result);
                 if((online&&!currentConnection)||("PASS".equals(result.optString("result"))&&!open&&!result.optBoolean("duplicate"))){

@@ -10,6 +10,7 @@ methods = source[source.index("    private void updateStaffNotice("):source.inde
 assert 'recoveryNotice.setOnClickListener(v->showRecoveryReview())' in source
 harness = r'''
 import java.util.function.Consumer;
+import com.lingluren.yikatong.terminal.TerminalDecisionText;
 public class StaffRecoveryNoticeTest {
     static class android { static class view { static class View { static final int VISIBLE=0,GONE=8; } } }
     static class Notice {
@@ -30,6 +31,14 @@ public class StaffRecoveryNoticeTest {
         boolean hasReview(){return review;}
         boolean hasSession(){return !id.isEmpty();}
         String currentSessionId(){return id;}
+        final JSONObject record=new JSONObject();
+        JSONObject reviewOutcome(){return record;}
+    }
+    static class JSONObject {
+        String result="";
+        boolean unreadable;
+        String optString(String field){return result;}
+        boolean optBoolean(String field){return unreadable;}
     }
     enum ScanState {RUNNING,PAUSED}
     ScanState scanState=ScanState.PAUSED;
@@ -48,6 +57,9 @@ public class StaffRecoveryNoticeTest {
         StaffRecoveryNoticeTest ui=new StaffRecoveryNoticeTest();
         ui.runtime.review=true;ui.updateStaffNotice();
         check(ui.recoveryNotice.visibility==0&&ui.staffNotice.visibility==8);
+        check(ui.recoveryNotice.text.contains("结果还未确认"));
+        ui.runtime.record.result="PASS";ui.updateStaffNotice();
+        check(ui.recoveryNotice.text.contains("确认现场放行情况"));
         ui.scanPage=true;ui.scanState=ScanState.RUNNING;ui.updateStaffNotice();check(ui.recoveryNotice.visibility==8);
         ui.scanState=ScanState.PAUSED;
         ui.runtime.expired=true;ui.updateStaffNotice();ui.promptExpiredAccount();
@@ -73,5 +85,5 @@ public class StaffRecoveryNoticeTest {
 with tempfile.TemporaryDirectory() as temp:
     java = Path(temp) / "StaffRecoveryNoticeTest.java"
     java.write_text(harness.replace("__PRODUCTION__", methods), encoding="utf-8")
-    subprocess.run(["javac","-encoding","UTF-8","-d",temp,str(java)], check=True)
+    subprocess.run(["javac","-encoding","UTF-8","-d",temp,str(java),str(activity.with_name("TerminalDecisionText.java"))], check=True)
     subprocess.run(["java","-cp",temp,"StaffRecoveryNoticeTest"], check=True)

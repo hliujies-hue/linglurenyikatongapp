@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = '', [switch]$DeferTests, [string]$AppName = '')
+param([string]$OutputDirectory = '', [switch]$DeferTests, [string]$AppName = '', [switch]$NoOpenFolder)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if(-not (Test-Path -LiteralPath (Join-Path $root 'signing.properties'))) {
@@ -75,4 +75,6 @@ try {
 Write-Host "APK exported: $destination" -ForegroundColor Green
 Write-Host "SHA256: $exportHash"
 if($DeferTests) { Write-Warning 'TESTS_DEFERRED：导出的 APK 尚未通过测试与业务验收。' }
-try { Start-Process explorer.exe -ArgumentList ('"' + $folder + '"') } catch { Write-Warning 'Could not open Explorer; use the output path above.' }
+if (-not $NoOpenFolder) {
+ try { Start-Process explorer.exe -ArgumentList ('"' + $folder + '"') } catch { Write-Warning 'Could not open Explorer; use the output path above.' }
+}

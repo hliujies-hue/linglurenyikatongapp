@@ -8,8 +8,13 @@ activity = (base / "TerminalEntryActivity.java").read_text(encoding="utf-8")
 runtime = (base / "TerminalRuntime.java").read_text(encoding="utf-8")
 result = activity[activity.index("private void renderResult("):activity.index("private void updateContinueVerification(")]
 assert 'page("核验结果",false)' in result and '"人员不存在"' in result
-assert 'action(root,"继续核验"' in result and 'runtime.ready()&&!runtime.hasReview())showScan()' in result
-assert 'setContentView(shell);startScanning(true)' in activity
+assert 'pageActionPair("继续核验","返回首页"' in result and 'runtime.ready()&&!runtime.hasReview())showScan()' in result
+assert 'addStaffNotice(root)' not in result, 'result must not attach a second notice'
+shared_page = activity[activity.index('private LinearLayout page(String title,boolean navigation)'):activity.index('private void addSupport(')]
+assert shared_page.index('resultPage=result') < shared_page.index('addStaffNotice(root)')
+assert 'shell.addView(pageActions' in shared_page and 'root.addView(pageActions' not in shared_page
+scan = activity[activity.index('private void showScan('):activity.index('private boolean syncPage')]
+assert 'startScanning(true);' in scan and 'new ScrollView' not in scan
 assert 'if(cameraAllowed())showScan();else requestCamera(true);' in activity
 assert 'runtime.startCamera(newRound)' in activity
 assert 'if(renderAfterReview)renderReviewedResult(review);' in activity
