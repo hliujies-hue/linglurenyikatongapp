@@ -102,6 +102,19 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   String id=repeat("a",48);store.bind(session(id));JSONObject a=store.event(1,"NO_MATCH"),b=store.event(2,"NO_MATCH");store.receipt(a,receipt(a));store.confirmed(a);
   store.cleanup(System.currentTimeMillis()+8L*86400000);assertEquals(1,store.pendingCount(id));assertEquals(b.getString("eventId"),store.pending(id).get(0).getString("eventId"));assertEquals(3,store.event(3,"NO_MATCH").getLong("sequence"));
  }
+ public void testMalformedCleanupMarkerKeepsAllRowsAndResetsSchedule() throws Exception {
+  String id=repeat("a",48);store.bind(session(id));
+  JSONObject confirmed=store.event(1,""),pending=store.event(2,"");
+  store.receipt(confirmed,receipt(confirmed));store.confirmed(confirmed);
+  long now=System.currentTimeMillis()+8L*86400000;
+  store.metadata("last_cleanup","not a timestamp",true);
+  store.cleanup(now);
+  assertEquals(Long.toString(now),store.metadata("last_cleanup",""));
+  assertEquals(2L,android.database.DatabaseUtils.queryNumEntries(store.getReadableDatabase(),"events"));
+  store.cleanup(now+8L*86400000);
+  assertEquals(1L,android.database.DatabaseUtils.queryNumEntries(store.getReadableDatabase(),"events"));
+  assertEquals(pending.getString("eventId"),store.pending(id).get(0).getString("eventId"));
+ }
  public void testFeatureReuseRequiresSamePersonAndHashAfterRestart() throws Exception {
   byte[] feature=new byte[512];feature[0]=42;store.saveFace(7,"hash-one",feature);
   store.close();store=new TerminalStore(context,name);
@@ -178,20 +191,29 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
  }
  public void testDashboardHandlesDamagedReceiptAndSingleCountsPendingLookup() throws Exception {
   String id=repeat("a",48);store.bind(session(id));
-  JSONObject damaged=store.event(42,""),lookup=store.event(43,""),ordinary=store.event(44,"");
+  JSONObject damaged=store.event(42,""),lookup=store.event(43,""),cached=store.event(44,""),ordinary=store.event(45,"");
   store.receipt(damaged,receipt(damaged));store.confirmed(damaged);
   store.receipt(lookup,receipt(lookup));
+  store.receipt(cached,receipt(cached));
   store.getWritableDatabase().execSQL("UPDATE events SET response=? WHERE event_id=?",new Object[]{"enc1:corrupt",damaged.getString("eventId")});
   store.getWritableDatabase().execSQL("UPDATE events SET response=NULL,recovery_lookup=1 WHERE event_id=?",new Object[]{lookup.getString("eventId")});
+  store.getWritableDatabase().execSQL("UPDATE events SET recovery_lookup=1 WHERE event_id=?",new Object[]{cached.getString("eventId")});
 
   JSONObject data=store.dashboard(id);
-  assertEquals(3,data.getInt("today"));assertEquals(1,data.getInt("passed"));assertEquals(2,data.getInt("awaiting"));
-  assertEquals(0,data.getInt("denied"));assertEquals(2,data.getInt("pending"));
-  assertEquals(3,data.getJSONArray("items").length());
-  assertTrue(data.getJSONArray("items").getJSONObject(2).getString("text").contains("记录暂不可读"));
-  assertEquals(2,store.pending(id).size());
+  assertEquals(4,data.getInt("today"));assertEquals(1,data.getInt("passed"));assertEquals(3,data.getInt("awaiting"));
+  assertEquals(0,data.getInt("denied"));assertEquals(3,data.getInt("pending"));
+  assertEquals(4,data.getJSONArray("items").length());
+  assertTrue(data.getJSONArray("items").getJSONObject(3).getString("text").contains("记录暂不可读"));
+  JSONObject displayedCached=data.getJSONArray("items").getJSONObject(1);
+  assertFalse(displayedCached.optBoolean("pass"));assertFalse(displayedCached.getBoolean("confirmed"));
+  assertTrue(displayedCached.getString("text").contains("等待核对原平台回执"));
+  assertEquals(3,store.pending(id).size());
   assertTrue(store.pending(id).get(0).getBoolean("localReceiptLookup"));
-  assertEquals(ordinary.getString("eventId"),store.pending(id).get(1).getString("eventId"));
+  assertTrue(store.pending(id).get(1).getBoolean("localReceiptLookup"));
+  assertEquals(ordinary.getString("eventId"),store.pending(id).get(2).getString("eventId"));
+  store.receipt(cached,receipt(cached));store.confirmed(cached);
+  JSONObject verified=store.dashboard(id);
+  assertEquals(2,verified.getInt("passed"));assertEquals(2,verified.getInt("awaiting"));assertEquals(2,verified.getInt("pending"));
  }
  public void testRecordArchiveMergeAndScope()throws Exception {
   String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";

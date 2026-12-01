@@ -143,21 +143,37 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private TerminalAppUpdater appUpdater;
     private boolean checkingUpdate;
+    private int updateCheckRequest,updateCheckPage;
     private String promptedUpdate="";
+    private boolean beginUpdateCheck(){
+        if(destroyed||!foreground||isFinishing()||(checkingUpdate&&updateCheckPage==pageVersion))return false;
+        checkingUpdate=true;
+        updateCheckPage=pageVersion;
+        updateCheckRequest++;
+        return true;
+    }
+    private boolean finishUpdateCheck(int request){
+        if(request!=updateCheckRequest)return false;
+        checkingUpdate=false;
+        return !destroyed&&foreground&&!isFinishing();
+    }
+    private void cancelUpdateCheck(){
+        updateCheckRequest++;
+        checkingUpdate=false;
+    }
     private void promptRequiredUpdate(){
         String required=runtime.requiredUpdateVersion();
         if(required.isEmpty()){promptedUpdate="";return;}
-        if(!foreground||destroyed||isFinishing()||checkingUpdate||required.equals(promptedUpdate))return;
+        if(required.equals(promptedUpdate))return;
         showAppUpdate(true);
     }
     private void showAppUpdate(){showAppUpdate(false);}
     private void showAppUpdate(boolean requiredOnly){
-        if(checkingUpdate)return;checkingUpdate=true;
-        JSONObject config=runtime.appConfig();final int generation=pageVersion;
+        if(!beginUpdateCheck())return;
+        JSONObject config=runtime.appConfig();final int generation=pageVersion,request=updateCheckRequest;
         if(appUpdater==null)appUpdater=new TerminalAppUpdater(this,runtime::appConfig,runtime::apkRateProof);
         appUpdater.inspectDownloaded(config,available->{
-            checkingUpdate=false;
-            if(destroyed||!foreground||isFinishing())return;
+            if(!finishUpdateCheck(request))return;
             if(generation!=pageVersion){
                 if(requiredOnly)promptRequiredUpdate();
                 return;
@@ -178,7 +194,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             if(!required.isEmpty())promptedUpdate=required;
         });
     }
-    private void checkAppUpdate(){runtime.checkAppConfig(error->{if(destroyed)return;if(error!=null&&runtime.requiredUpdateVersion().isEmpty()){new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("检查更新失败").setMessage(error).setPositiveButton("知道了",null).show();return;}applyAppConfig();showAppUpdate();});}
+    private void checkAppUpdate(){
+        if(!beginUpdateCheck())return;
+        final int generation=pageVersion,request=updateCheckRequest;
+        runtime.checkAppConfig(error->{
+            if(!finishUpdateCheck(request))return;
+            if(generation!=pageVersion){promptRequiredUpdate();return;}
+            if(error!=null&&runtime.requiredUpdateVersion().isEmpty()){
+                new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme())).setTitle("检查更新失败").setMessage(error).setPositiveButton("知道了",null).show();
+                return;
+            }
+            applyAppConfig();
+            showAppUpdate();
+        });
+    }
 
     private TerminalCamera camera;
     private TextToSpeech speech;
@@ -1330,7 +1359,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     @Override public void onBackPressed(){if(diagnosticsPage){if(!runtime.hasSession())showLogin();else if(diagnosticsReturn!=null)diagnosticsReturn.run();else showAccount();return;}if(scanPage||resultPage||syncPage||maintenancePage){showAccount();return;}if(runtime.hasSession()){showMaintenance();return;}super.onBackPressed();}
     @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(license!=null&&license.state().authorized()){authorized=true;if(activationPage)showLogin();resumeRestoredAccount();}updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());if(camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty())camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
-        foreground=false;stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
+        foreground=false;cancelUpdateCheck();stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();
     }
     @Override protected void onDestroy() {

@@ -6,16 +6,18 @@ import tempfile
 source = (Path(__file__).resolve().parents[1] / (
     "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalEntryActivity.java"
 )).read_text(encoding="utf-8")
-methods = source[source.index("    private void promptRequiredUpdate()"):source.index("    private void checkAppUpdate()")]
+methods = source[source.index("    private boolean beginUpdateCheck()"):source.index("    private TerminalCamera camera;")]
+assert "foreground=false;cancelUpdateCheck();" in source
 harness = r'''
 public class TerminalUpdatePromptTest {
     boolean checkingUpdate,foreground=true,destroyed;
     String promptedUpdate="";
-    int pageVersion,dialogs;
+    int pageVersion,dialogs,updateCheckRequest,updateCheckPage;
     TerminalAppUpdater appUpdater;
     final Runtime runtime=new Runtime();
     int dialogTheme(){return 0;}
     boolean isFinishing(){return false;}
+    void applyAppConfig(){}
     static class JSONObject {
         final String version;
         JSONObject(String version){this.version=version;}
@@ -23,6 +25,9 @@ public class TerminalUpdatePromptTest {
     }
     static class Runtime {
         String required="0.7.46-early",version=required;
+        int checks;
+        java.util.function.Consumer<String> networkResponse;
+        void checkAppConfig(java.util.function.Consumer<String> callback){checks++;networkResponse=callback;}
         JSONObject appConfig(){return new JSONObject(version);}
         String requiredUpdateVersion(){return required;}
         String apkRateProof(Object url){return "";}
@@ -95,7 +100,39 @@ public class TerminalUpdatePromptTest {
         check(t.dialogs==2&&t.appUpdater.reads==previousReads+1&&t.checkingUpdate,"manual request must inspect the current release after the publication changes");
         t.appUpdater.pending.done(false);
         check(t.dialogs==3&&!t.checkingUpdate,"refreshed result did not return to the manual update dialog");
-        System.out.println("PASS: forced update survives a page switch, shows once, and honors background and cleared policy");
+
+        t.checkAppUpdate();t.checkAppUpdate();
+        check(t.runtime.checks==1,"manual network check can start twice for the same page");
+        java.util.function.Consumer<String> departed=t.runtime.networkResponse;
+        t.pageVersion++;departed.accept("网络失败");
+        check(t.dialogs==3&&!t.checkingUpdate,"network error appeared on the next page");
+
+        t.checkAppUpdate();
+        java.util.function.Consumer<String> background=t.runtime.networkResponse;
+        t.foreground=false;t.cancelUpdateCheck();t.foreground=true;
+        t.checkAppUpdate();
+        java.util.function.Consumer<String> current=t.runtime.networkResponse;
+        background.accept(null);
+        check(t.checkingUpdate&&t.dialogs==3,"pre-background reply replaced the reopened request");
+        current.accept("网络失败");
+        check(t.dialogs==4&&!t.checkingUpdate,"current network error did not allow retry");
+
+        t.checkAppUpdate();
+        java.util.function.Consumer<String> oldPage=t.runtime.networkResponse;
+        t.pageVersion++;
+        t.checkAppUpdate();
+        current=t.runtime.networkResponse;
+        oldPage.accept(null);
+        check(t.dialogs==4&&t.checkingUpdate,"previous page success interfered with reopened maintenance");
+        current.accept(null);
+        CacheCallback oldCache=t.appUpdater.pending;
+        t.pageVersion++;t.checkAppUpdate();
+        oldCache.done(false);
+        check(t.dialogs==4&&t.checkingUpdate,"old cache result ended the current network request");
+        t.runtime.networkResponse.accept(null);
+        t.appUpdater.pending.done(false);
+        check(t.dialogs==5&&!t.checkingUpdate,"latest retry did not show the current update dialog");
+        System.out.println("PASS: current update dialog survives release changes, and stale network/cache responses are fenced across navigation and resume");
     }
 }
 '''

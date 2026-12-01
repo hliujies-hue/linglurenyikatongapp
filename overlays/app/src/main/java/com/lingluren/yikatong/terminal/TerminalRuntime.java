@@ -821,7 +821,10 @@ public final class TerminalRuntime {
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR",null);
             if(syncWorkDue(SystemClock.elapsedRealtime())){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready))heartbeat(true);
-            store.cleanup(System.currentTimeMillis());lastSyncError="";
+            try{store.cleanup(System.currentTimeMillis());lastSyncError="";}
+            catch(RuntimeException maintenanceError){
+                lastSyncError="本机历史记录整理未完成，原记录已保留："+safe(maintenanceError);
+            }
         }catch(Exception|LinkageError e){failed=true;ready=false;lastSyncError=safe(e);if(markLoginExpired(e))return;emit("未完成步骤："+syncStep+"\n原因："+safe(e)+"\n本机记录保留，自动重试；重试倒计时见设备诊断，暂不可通行");}
         finally{
             if(!receiptProblem.isEmpty())lastSyncError=receiptProblem;

@@ -873,3 +873,10 @@ a80fde4 真机编译成功，但 native self-query 进程 SIGSEGV。用户 crash
 - 人脸核验必须使用可验证互联网连接。Android 5.0–5.1 保留安装、登录、人员同步、补传和更新，核验及相机预览需要 Android 6.0 或更高版本。原签名、SDK 授权和本机未确认记录继续保留。入口为 `TerminalRuntime.java` 和 `TerminalEntryActivity.java`。
 - 损坏的回执在本机概况中单独标记，维护和卸载前检查可继续读取待确认数；正在查询回执的记录只计入待处理。手动检查更新期间若平台发布了新版，在当前页面改查新版本。入口为 `TerminalStore.java` 和 `TerminalEntryActivity.java`。
 - 16 组 Java 与 14 个 Python 主机测试通过，覆盖反馈缓存读写异常、旧系统断网限制和检查更新时的发布切换；隔离 SQLite 验证坏回执及待确认计数。发布构建、安装和原签名验证见对应发布回执。现场刷脸、Android 5.x 实机及双设备并发同步待验收。
+
+## YKT-078 平台与核验端联合修复（2026-12-02）
+
+- 版本 `0.7.49-maintenance-recovery / 168`，以本节所在提交为源码依据。清理时间标记损坏时重建计划，当次保留记录。其他本机清理异常进入诊断，平台心跳已确认的就绪状态与未确认记录继续保留。入口为 `TerminalStore.java`、`TerminalRuntime.java`。
+- APP 手动检查更新的网络与本地包检查共用请求标识，切页、退后台和重试时使旧回包失效。强制更新提示继续按平台规则校验。入口为 `TerminalEntryActivity.java`。
+- 从备份恢复且仍待向平台核对的记录，只计入等待；平台原始回执确认后才计入通过或未生效。维护列表单列待核对状态。入口为 `TerminalStore.java`。
+- 16 组 Java、14 个 Python 主机测试与隔离 SQLite 验证通过，覆盖清理标记异常、更新回包时序与待核对记录计数。发布 APK、签名和安装见发布回执；现场刷脸、旧 Android 与双设备并发仍须单独验收。

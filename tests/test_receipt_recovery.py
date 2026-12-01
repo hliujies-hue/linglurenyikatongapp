@@ -149,7 +149,8 @@ public class ReceiptRecoveryTest {
         JSONObject active(){return session;}
         void state(String id,String value){check("original".equals(id),"original state");session.put("state",value);}
         void clearReview(String id,String eventId){check(id.equals("original")&&eventId.equals(reviewId),"review changed");reviewId="";}
-        void cleanup(long now){}
+        boolean failCleanup;
+        void cleanup(long now){if(failCleanup)throw new IllegalStateException("local retention metadata unavailable");}
         void requireReview(String id,String eventId){check("original".equals(id),"wrong review session");reviewId=eventId;}
         JSONObject review(String id){
             JSONObject data=new JSONObject().put("eventId",reviewId).put("confirmed",confirmed);
@@ -215,7 +216,12 @@ public class ReceiptRecoveryTest {
     String safe(Throwable error){return error.getMessage();}
     String syncMode(){return "STANDARD";}
     void ensureSharedLibrary(){}
-    void heartbeat(boolean allow){throw new AssertionError("staff heartbeat should be deferred");}
+    int heartbeatCalls;
+    boolean mockHealthyHeartbeat;
+    void heartbeat(boolean allow){
+        if(!mockHealthyHeartbeat)throw new AssertionError("staff heartbeat should be deferred");
+        heartbeatCalls++;ready=allow;platformSynced=true;lastHeartbeat=SystemClock.elapsedRealtime();
+    }
     int prepareYields,cleanupPages;
     boolean prepare(){
         prepareCalls++;
@@ -399,6 +405,17 @@ public class ReceiptRecoveryTest {
         budgeted.upload();
         check(client.askedForAck.equals(Arrays.asList(1L,2L,3L))&&store.journal.isEmpty(),"budgeted round did not resume after overload");
         budgeted.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();store.confirmed=true;store.failCleanup=true;
+        ReceiptRecoveryTest maintenance=new ReceiptRecoveryTest(client,store);
+        maintenance.authorized=true;maintenance.platformSynced=true;maintenance.rosterReady=true;maintenance.ready=true;
+        maintenance.lastHeartbeat=SystemClock.elapsedRealtime();maintenance.mockHealthyHeartbeat=true;
+        maintenance.tick();
+        check(maintenance.ready&&maintenance.heartbeatCalls==1&&maintenance.syncFailures==0&&maintenance.lastSyncError.contains("原记录已保留")
+            &&store.confirmed,"housekeeping error unexpectedly disabled successful online reconciliation");
+        store.failCleanup=false;maintenance.nextTick=0;maintenance.tick();
+        check(maintenance.ready&&maintenance.heartbeatCalls==2&&maintenance.lastSyncError.isEmpty(),"maintenance warning should clear after successful retention pass");
+        maintenance.actor.shutdownNow();
 
         System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore and review barrier");
     }

@@ -282,7 +282,14 @@ public final class TerminalStore extends SQLiteOpenHelper {
         if(getWritableDatabase().update("events",v,"session_id=? AND sequence=? AND response IS NOT NULL",new String[]{event.getString("sessionId"),event.getString("sequence")})!=1)throw new IllegalStateException("确认回执保存失败");
     }
     public void cleanup(long now) {
-        long last=Long.parseLong(metadata("last_cleanup","0"));
+        long last;
+        try{last=Long.parseLong(metadata("last_cleanup","0"));}
+        catch(IllegalStateException|NumberFormatException unreadable){last=-1;}
+        if(last<0||last>now){
+            // Re-establish the retention schedule without expiring records on this pass.
+            metadata("last_cleanup",Long.toString(now),true);
+            return;
+        }
         if(now-last<7L*86400000)return;
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try {
             JSONObject current;
@@ -440,14 +447,14 @@ public final class TerminalStore extends SQLiteOpenHelper {
         JSONObject data=new JSONObject().put("localFaces",faces()).put("pending",pendingCount(sessionID));
         // Non-identifying result codes are indexed separately from encrypted receipts.
         try(Cursor c=getReadableDatabase().rawQuery("SELECT COUNT(*),"
-            +"COALESCE(SUM(response IS NOT NULL AND response_result='PASS'),0),"
-            +"COALESCE(SUM(response IS NULL),0),"
-            +"COALESCE(SUM(response IS NOT NULL AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')),0)"
+            +"COALESCE(SUM(response IS NOT NULL AND recovery_lookup=0 AND response_result='PASS'),0),"
+            +"COALESCE(SUM(response IS NULL OR recovery_lookup<>0),0),"
+            +"COALESCE(SUM(response IS NOT NULL AND recovery_lookup=0 AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')),0)"
             +" FROM events WHERE session_id=? AND created_at>=?",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
             c.moveToFirst();data.put("today",c.getLong(0)).put("passed",c.getLong(1)).put("awaiting",c.getLong(2)).put("notEffective",c.getLong(3)).put("denied",c.getLong(0)-c.getLong(1)-c.getLong(2)-c.getLong(3));
         }
         java.util.HashSet<Long> pendingPeople=new java.util.HashSet<>();
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM events WHERE session_id=? AND created_at>=? AND response IS NOT NULL AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM events WHERE session_id=? AND created_at>=? AND response IS NOT NULL AND recovery_lookup=0 AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
             while(c.moveToNext()){
                 JSONObject event=dashboardEvent(c.getString(0),"payload");
                 if(event!=null&&event.optLong("userId")>0)pendingPeople.add(event.optLong("userId"));
@@ -457,10 +464,12 @@ public final class TerminalStore extends SQLiteOpenHelper {
         java.util.HashSet<String> shownPending=new java.util.HashSet<>();
         org.json.JSONArray items=new org.json.JSONArray();
         SimpleDateFormat format=new SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA);format.setTimeZone(day.getTimeZone());
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response,confirmed_at,created_at FROM events WHERE session_id=? ORDER BY sequence DESC",new String[]{sessionID})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response,confirmed_at,created_at,recovery_lookup FROM events WHERE session_id=? ORDER BY sequence DESC",new String[]{sessionID})){
             while(items.length()<20 && c.moveToNext()){
-                JSONObject row=new JSONObject().put("time",format.format(new Date(c.getLong(3)))).put("confirmed",!c.isNull(2));
-                if(c.isNull(1))row.put("text","等待平台处理 / 补传");
+                boolean needsLookup=c.getInt(4)!=0;
+                JSONObject row=new JSONObject().put("time",format.format(new Date(c.getLong(3)))).put("confirmed",!needsLookup&&!c.isNull(2));
+                if(needsLookup)row.put("text","等待核对原平台回执");
+                else if(c.isNull(1))row.put("text","等待平台处理 / 补传");
                 else {
                     JSONObject reply=dashboardEvent(c.getString(1),"response"),event=dashboardEvent(c.getString(0),"payload");
                     if(reply==null||event==null){
