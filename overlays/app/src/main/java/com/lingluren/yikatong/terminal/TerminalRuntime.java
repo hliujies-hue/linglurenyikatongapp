@@ -546,13 +546,23 @@ public final class TerminalRuntime {
             events=store.pending(id,0);
         }
         PlatformClient.ApiException conflict=null;
+        long started=SystemClock.elapsedRealtime();
         for(JSONObject event:events){
             try{uploadEvent(event);}
             catch(PlatformClient.ApiException error){
-                if(error.status!=409)throw error;
-                if(conflict==null)conflict=error;
+                boolean malformed=error.status==400&&error.code==40001;
+                if(error.status!=409&&!malformed)throw error;
+                // The recovery route cannot decode this journal row. Keep it
+                // pending, but do not block later rows or revoke-only sync.
+                if(conflict==null){
+                    conflict=malformed?new PlatformClient.ApiException(409,error.code,
+                        "平台无法读取本机第 "+event.getLong("sequence")+" 条记录，请联系管理员从原备份核对"):error;
+                }
             }
             uploadCursor=event.getLong("sequence");
+            // A healthy burst can fill a page. Under weak networks, let the
+            // actor service sync and exit work between durable journal rows.
+            if(SystemClock.elapsedRealtime()-started>=TerminalSyncSchedule.batchBudgetMillis("STANDARD"))break;
         }
         if(conflict!=null)throw conflict;
     }

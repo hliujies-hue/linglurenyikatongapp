@@ -32,7 +32,7 @@ public class ReceiptRecoveryTest {
         static void encrypt(byte[] b,char[] pw,java.io.OutputStream out){}
     }
     final Context context=new Context();
-    static class SystemClock {static long elapsedRealtime(){return 5000;}}
+    static class SystemClock {static long now=5000;static long elapsedRealtime(){return now;}}
     static class Algorithms {boolean stalled(){return false;}}
     static class Engine {
         boolean loading(){return false;}
@@ -41,6 +41,7 @@ public class ReceiptRecoveryTest {
     static class Presence {void sdk(String a,String b,String c){}}
     static class TerminalSyncSchedule {
         static long delay(boolean work,int failure,int jitter,String mode){return 1000;}
+        static int batchBudgetMillis(String mode){return 1500;}
         static boolean heartbeatDue(long last,long now,boolean pending,boolean roster,boolean ready){return true;}
     }
     static class JSONObject extends HashMap<String,Object> {
@@ -88,7 +89,8 @@ public class ReceiptRecoveryTest {
         final Set<Long> committed=new HashSet<>();
         int batchStatus, singleStatus, uploads, eventAcks;
         boolean loseAck, rejectRelease, failFirstAck, missingLookup, disagree;
-        int releaseCalls, drainCalls, lookups;
+        int releaseCalls, drainCalls, lookups, malformedThrough, recoveryStatus;
+        long recoveryDelayMs;
         final List<Long> askedForAck=new ArrayList<>();
         long retryDelayMillis(){return 0;}
         void logout(){}
@@ -130,6 +132,9 @@ public class ReceiptRecoveryTest {
                 return response(body,"canonical",disagree?"DENY":"PASS");
             }
             uploads++;
+            SystemClock.now+=recoveryDelayMs;
+            if(recoveryStatus!=0)throw new ApiException(recoveryStatus);
+            if(body.getLong("sequence")<=malformedThrough)throw new ApiException(400,40001,"设备请求格式错误");
             return response(body,"original-receipt","PASS");
         }
         static JSONObject response(JSONObject event,String receipt,String result){
@@ -351,6 +356,39 @@ public class ReceiptRecoveryTest {
         catch(PlatformClient.ApiException e){check(e.status==409,"unexpected missing receipt result");}
         check(client.lookups==1&&client.uploads==0&&store.journal.containsKey(1L),"restored record with original receipt must be lookup-only");
         restoredPass.actor.shutdownNow();
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest malformed=new ReceiptRecoveryTest(client,store);
+        client.malformedThrough=21;
+        for(long seq=1;seq<=22;seq++){
+            store.journal.put(seq,new JSONObject().put("sessionId","original").put("eventId","format-"+seq).put("sequence",seq));
+        }
+        for(int pass=0;pass<2;pass++){
+            try{malformed.upload();throw new AssertionError("format failure was hidden");}
+            catch(PlatformClient.ApiException error){
+                check(error.status==409&&error.getMessage().contains("请联系管理员"),"format failure did not enter row review");
+            }
+        }
+        check(client.askedForAck.equals(Collections.singletonList(22L))&&store.journal.size()==21
+            &&store.journal.containsKey(1L)&&store.journal.containsKey(21L),"over 20 malformed rows starved later valid receipt or were discarded");
+        malformed.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest budgeted=new ReceiptRecoveryTest(client,store);
+        for(long seq=1;seq<=3;seq++){
+            store.journal.put(seq,new JSONObject().put("sessionId","original").put("eventId","slow-"+seq).put("sequence",seq));
+        }
+        client.recoveryDelayMs=2000;
+        budgeted.upload();
+        check(client.askedForAck.equals(Collections.singletonList(1L))&&store.journal.size()==2,"slow upload monopolized the actor");
+        client.recoveryStatus=429;
+        try{budgeted.upload();throw new AssertionError("retryable overload was swallowed");}
+        catch(PlatformClient.ApiException error){check(error.status==429&&budgeted.uploadCursor==1,"retryable overload advanced cursor");}
+        client.recoveryStatus=0;
+        budgeted.upload();
+        budgeted.upload();
+        check(client.askedForAck.equals(Arrays.asList(1L,2L,3L))&&store.journal.isEmpty(),"budgeted round did not resume after overload");
+        budgeted.actor.shutdownNow();
+
         System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore and review barrier");
     }
 }
