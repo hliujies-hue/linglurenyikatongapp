@@ -83,7 +83,7 @@ public class OnlineOnlyTest {
 assert "if(!scanning||!authorized||!ready()||!libraryReady()" in source
 assert 'if(match.failure.startsWith("GUIDE_")){gate.observing();return;}' in source
 accept = source[source.index("    private void acceptMatch("):source.index("    private static String guidance(")]
-assert accept.index("if(!hasCurrentNetwork(connection))") < accept.index("store.event(")
+assert accept.index("if(!hasCurrentNetwork(connection))") < accept.index("store.eventForPresentation(")
 assert "boolean currentConnection=hasCurrentNetwork(connection);" in accept
 
 with tempfile.TemporaryDirectory() as work:

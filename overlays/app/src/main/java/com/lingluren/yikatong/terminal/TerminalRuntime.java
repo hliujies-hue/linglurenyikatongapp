@@ -137,6 +137,7 @@ public final class TerminalRuntime {
     }
     private volatile String algorithmStallReason="";
     private volatile long viewEpoch;
+    private volatile boolean rearmUnjournaledAttempt;
     private boolean modelFailed,restoreContinuationQueued;
     private boolean pendingPeople=true;
     private long pausedSyncProbeAt;
@@ -276,8 +277,8 @@ public final class TerminalRuntime {
     }
     public void authorize(){authorized=true;actor.execute(()->{if(pendingLogin!=null)finishLogin(pendingLogin);nextTick=0;tick();});}
     public void activationFailed(String error){actor.execute(()->{if(pendingLogin!=null)failLogin(pendingLogin,error);});}
-    public void pauseCamera(){scanning=false;viewEpoch++;}
-    public boolean startCamera(boolean newRound){
+    public synchronized void pauseCamera(){scanning=false;viewEpoch++;}
+    public synchronized boolean startCamera(boolean newRound){
         refreshNetwork();
         if(!ready()||hasReview())return false;
         long epoch=++viewEpoch;
@@ -297,7 +298,7 @@ public final class TerminalRuntime {
         long epoch=viewEpoch;
         algorithms.offer(()->{
             if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
-            gate.reset();lastGuidance=0;showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false);
+            gate.reset();lastGuidance=0;showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
         });
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
@@ -520,6 +521,7 @@ public final class TerminalRuntime {
         actor.execute(()->{try{
             if(sessionId.equals(currentSessionId())&&eventId.equals(reviewOutcome.optString("eventId"))&&!reviewOutcome.optString("result").isEmpty()){
                 store.clearReview(sessionId,eventId);
+                if(!eventId.equals(latestOutcome.optString("eventId")))latestOutcome=reviewOutcome;
                 refreshReview();
                 if(exitingSession())nextTick=0;
                 emit(lastStatus);
@@ -780,6 +782,10 @@ public final class TerminalRuntime {
             boolean handedOff=false;
             try{
                 if(!scanning||!ready()||epoch!=viewEpoch||!engine.ready())return;
+                if(rearmUnjournaledAttempt){
+                    gate.reset();
+                    rearmUnjournaledAttempt=false;
+                }
                 if(!hasCurrentNetwork(readyNetworkEpoch)){main.post(this::refreshNetwork);return;}
                 TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation);
                 long now=SystemClock.elapsedRealtime();
@@ -803,51 +809,55 @@ public final class TerminalRuntime {
         ready=false;pauseCamera();presence.sdk("AUTHORIZED","ERROR",null);emit(algorithmStallReason);
     }
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
+        boolean journaled=false;
         try{
             if(!scanning||!ready()||epoch!=viewEpoch||session==null||!"ACTIVE".equals(session.optString("state")))return;
             long connection=readyNetworkEpoch;
             if(!hasCurrentNetwork(connection)){main.post(this::refreshNetwork);return;}
             if(SystemClock.elapsedRealtime()-matchedAt>1500){
                 main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics("核验等待超时，请重新正对镜头");});
-                algorithms.offer(gate::reset);
                 return;
             }
             boolean online=match.failure.isEmpty();
             String failure=online?"PLATFORM_TIMEOUT":match.failure;
             if(hasReview())return;
-            JSONObject event=store.event(match.user,failure,platformClock.at(matchedAt));
-            if(online)refreshReview();
+            JSONObject event=store.eventForPresentation(match.user,failure,platformClock.at(matchedAt));
+            journaled=true;
+            reviewOutcome=new JSONObject().put("eventId",event.getString("eventId"));
+            refreshReview();
             pendingEvents=store.pendingCount(session.getString("sessionId"));boolean saved=false;
             try{
                 JSONObject result=client.request(online?"/api/terminal/verify":"/api/terminal/recovery/events",event);
-                store.receipt(event,result);eventRevision++;saved=true;if(online)refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt")).put("confirmed",false);
+                store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt")).put("confirmed",false);
                 boolean currentConnection=hasCurrentNetwork(connection);
                 boolean open=online&&currentConnection&&TerminalProtocol.canOpen(result);
-                if(online&&!currentConnection){
-                    main.post(this::refreshNetwork);
+                if((online&&!currentConnection)||("PASS".equals(result.optString("result"))&&!open&&!result.optBoolean("duplicate"))){
+                    if(!currentConnection)main.post(this::refreshNetwork);
                     acknowledge(event,result);
                     refreshReview();emit(lastStatus);
                     return;
                 }
                 String display=result.optString("displayText",open?"核验成功，请通行":"暂不可通行");
                 if(!open)display=TerminalDecisionText.describe(match.user>0,result.optString("reason"),display);
-                showDecision(epoch,connection,online?event:null,result.optBoolean("duplicate")?"该记录已处理，可点击继续核验开启新一轮":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
+                showDecision(epoch,connection,event,result.optBoolean("duplicate")?"该记录已处理，可点击继续核验开启新一轮":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
                 acknowledge(event,result);
             }catch(Exception e){
                 if(!saved){
                     ready=false;
                     JSONObject outcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
-                    if(online){
-                        latestOutcome=outcome;
-                        showResult(epoch,"平台结果待核对，请先不要重复刷脸。联网后可查看本次结果。","",false,"review");
-                    }else localFeedback(epoch,"network","网络异常，暂不可通行",outcome);
+                    latestOutcome=outcome;
+                    showResult(epoch,"平台结果待核对，请先不要重复刷脸。联网后可查看本次结果。","",false,"review");
                 }
                 // A saved first response is never re-presented if only its ACK failed.
                 lastSyncError=safe(e);
                 if(!markLoginExpired(e))emit("记录等待补传或确认："+safe(e));
             }
         }catch(Exception|LinkageError e){ready=false;localFeedback(epoch,"sdk","设备尚未就绪，请联系工作人员");failure(e);}
-        finally{frameQueued.set(false);}
+        finally{
+            // The next algorithm frame may retry only decisions that never entered the journal.
+            if(!journaled)rearmUnjournaledAttempt=true;
+            frameQueued.set(false);
+        }
     }
     private static String guidance(String code){
         switch(code){
@@ -860,14 +870,12 @@ public final class TerminalRuntime {
     }
     private void localFeedback(long epoch,String key,String fallback){localFeedback(epoch,key,fallback,new JSONObject());}
     private void localFeedback(long epoch,String key,String fallback,JSONObject outcome){latestOutcome=outcome;JSONObject messages=feedback.optJSONObject("messages"),item=messages==null?null:messages.optJSONObject(key);showResult(epoch,item==null?fallback:item.optString("text",fallback),feedback.optBoolean("voiceEnabled",true)?(item==null?fallback:item.optString("speech")):"",false,key);}
-    private void showResult(long epoch,String text,String speech,boolean open){showResult(epoch,text,speech,open,open?"pass":"denied");}
     private void showResult(long epoch,String text,String speech,boolean open,String type){main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(readyNetworkEpoch)))l.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);});}
     private void showDecision(long epoch,long connection,JSONObject event,String text,String speech,boolean open,String type){
         main.post(()->{
             Listener view=listener;
             boolean shown=view!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(connection))
                 &&view.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);
-            if(event==null)return;
             if(shown)actor.execute(()->{try{
                 store.clearReview(event.optString("sessionId"),event.optString("eventId"));
                 refreshReview();emit(lastStatus);

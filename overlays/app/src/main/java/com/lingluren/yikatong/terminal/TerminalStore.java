@@ -166,16 +166,25 @@ public final class TerminalStore extends SQLiteOpenHelper {
         return event(userId,failure,System.currentTimeMillis());
     }
     public JSONObject event(long userId,String failure,long occurredAt) throws Exception {
+        return event(userId,failure,occurredAt,false);
+    }
+    public JSONObject eventForPresentation(long userId,String failure,long occurredAt) throws Exception {
+        return event(userId,failure,occurredAt,true);
+    }
+    private JSONObject event(long userId,String failure,long occurredAt,boolean presentResult) throws Exception {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
         try {
             JSONObject session=active();
             if(session==null||!"ACTIVE".equals(session.getString("state")))throw new IllegalStateException("已暂停核验");
+            String sessionId=session.getString("sessionId");
+            if(presentResult&&!metadata("event_review:"+sessionId,"").isEmpty())
+                throw new IllegalStateException("请先查看上一笔核验结果");
             long sequence=session.getLong("lastSequence")+1;
             if(sequence>1000000000L)throw new IllegalStateException("记录序号已达上限，请完成同步后重新登录");
             long now=System.currentTimeMillis();SimpleDateFormat fmt=new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",Locale.US);fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
             JSONObject out=TerminalProtocol.ref(session).put("sequence",sequence).put("eventId",UUID.randomUUID().toString()).put("userId",userId).put("occurredAt",fmt.format(new Date(occurredAt))).put("failure",failure);
             ContentValues v=new ContentValues();v.put("session_id",session.getString("sessionId"));v.put("sequence",sequence);v.put("event_id",out.getString("eventId"));v.put("payload",seal(out.toString(),"payload"));v.put("created_at",now);db.insertOrThrow("events",null,v);
-            if("PLATFORM_TIMEOUT".equals(failure))requireReview(session.getString("sessionId"),out.getString("eventId"));
+            if(presentResult||"PLATFORM_TIMEOUT".equals(failure))requireReview(sessionId,out.getString("eventId"));
             v=new ContentValues();v.put("last_sequence",sequence);db.update("sessions",v,"id=?",new String[]{session.getString("sessionId")});
             db.setTransactionSuccessful();return out;
         }finally{db.endTransaction();}
@@ -193,18 +202,28 @@ public final class TerminalStore extends SQLiteOpenHelper {
     JSONObject review(String sessionId) throws Exception {
         String id=metadata("event_review:"+sessionId,"");
         if(id.isEmpty())return new JSONObject();
-        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at,recovery_lookup FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
-            if(!row.moveToFirst())return new JSONObject();
+        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at,recovery_lookup,response FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
             JSONObject review=new JSONObject().put("eventId",id);
+            if(!row.moveToFirst())return review.put("localPayloadUnreadable",true);
             JSONObject event;
             try{
                 event=new JSONObject(crypto.open(row.getString(0),"payload"));
             }catch(Exception unreadable){
                 return review.put("localPayloadUnreadable",true);
             }
-            review.put("occurredAt",event.optString("occurredAt"));
+            String failure=event.optString("failure");
+            review.put("occurredAt",event.optString("occurredAt")).put("matchedFace",event.optLong("userId")>0)
+                .put("localDenial","NO_MATCH".equals(failure)||"LIVENESS_FAILED".equals(failure));
             if(row.getInt(4)!=0)return review;
-            return review.put("result",row.getString(1)).put("reason",row.getString(2)).put("confirmed",!row.isNull(3));
+            if(!row.isNull(5)){
+                try{
+                    JSONObject response=new JSONObject(crypto.open(row.getString(5),"response"));
+                    TerminalProtocol.validateReceipt(event,response);
+                    review.put("displayText",response.optString("displayText"));
+                }catch(Exception unreadable){/* The indexed outcome still identifies the original result. */}
+            }
+            return review.put("result",row.getString(1)).put("reason",row.getString(2))
+                .put("persisted",!row.isNull(1)).put("confirmed",!row.isNull(3));
         }
     }
     public List<JSONObject> pending(String id) throws Exception {return pending(id,0);}

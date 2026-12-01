@@ -6,13 +6,23 @@ import tempfile
 base = Path(__file__).resolve().parents[1] / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
 activity = (base / "TerminalEntryActivity.java").read_text(encoding="utf-8")
 runtime = (base / "TerminalRuntime.java").read_text(encoding="utf-8")
-result = activity[activity.index("public boolean result("):activity.index("private void updateContinueVerification(")]
+result = activity[activity.index("private void renderResult("):activity.index("private void updateContinueVerification(")]
 assert 'page("核验结果",false)' in result and '"人员不存在"' in result
 assert 'action(root,"继续核验"' in result and 'runtime.ready()&&!runtime.hasReview())showScan()' in result
 assert 'setContentView(shell);startScanning(true)' in activity
 assert 'if(cameraAllowed())showScan();else requestCamera(true);' in activity
 assert 'runtime.startCamera(newRound)' in activity
-method = runtime[runtime.index("    public boolean startCamera("):runtime.index("    public void nextAttempt(")]
+assert 'if(renderAfterReview)renderReviewedResult(review);' in activity
+assert 'renderResult(description,"",false,type,review)' in activity
+assert 'if(!resultPage)return;' in result
+assert 'if("guidance".equals(type))' in activity and 'value.startsWith("已开始新一轮")' not in activity
+accept = runtime[runtime.index("    private void acceptMatch("):runtime.index("    private static String guidance(")]
+assert accept.index("store.eventForPresentation(") < accept.index("journaled=true")
+assert accept.index("if(!journaled)rearmUnjournaledAttempt=true") < accept.rindex("frameQueued.set(false)")
+assert 'showDecision(epoch,connection,event,' in accept
+method = runtime[runtime.index("    public synchronized boolean startCamera("):runtime.index("    public void nextAttempt(")]
+
+delivery = runtime[runtime.index("    private void showDecision("):runtime.index("    private volatile JSONObject latestOutcome")]
 
 java = r"""
 import com.lingluren.yikatong.terminal.TerminalAttemptGate;
@@ -30,6 +40,31 @@ class ScanResultFlowTest {
     }
     final Queue algorithms=new Queue();
     __START__
+    record JSONObject(String sessionId,String eventId) {
+        String optString(String key){return "eventId".equals(key)?eventId:sessionId;}
+    }
+    static class TerminalDecisionText {static String normalize(String text){return text;}}
+    static class Store {
+        String pending="original";
+        void clearReview(String session,String event){
+            if ("session".equals(session)&&pending.equals(event))pending="";
+        }
+    }
+    final Store store=new Store();
+    final java.util.Queue<Runnable> messages=new java.util.ArrayDeque<>();
+    class Main {void post(Runnable action){messages.add(action);}}
+    final Main main=new Main();
+    class Actor {void execute(Runnable action){action.run();}}
+    final Actor actor=new Actor();
+    interface Listener {boolean result(String text,String speech,boolean open,String type);}
+    int presentations;
+    Listener listener=(text,speech,open,type)->{presentations++;return true;};
+    String lastStatus="";
+    void emit(String status){}
+    void failure(Exception error){throw new AssertionError(error);}
+    void refreshReview(){review=!store.pending.isEmpty();}
+    boolean hasCurrentNetwork(long connection){return connection==1;}
+    __DELIVERY__
     static void check(boolean ok,String reason){if(!ok)throw new AssertionError(reason);}
     void unknown(long at){
         check(!gate.decision(0,"NO_MATCH",at),"early no-match");
@@ -54,6 +89,19 @@ class ScanResultFlowTest {
         t.pauseCamera();
         check(t.startCamera(true),"continue with same enrolled visitor");
         check(!t.gate.decision(42,"",3000)&&t.gate.decision(42,"",3200),"same visitor blocked across explicit rounds");
+        JSONObject event=new JSONObject("session","original");
+        t.showDecision(t.viewEpoch,1,event,"人员不存在","",false,"noMatch");
+        t.pauseCamera();
+        t.messages.remove().run();
+        check(t.presentations==0&&t.store.pending.equals("original"),"background must keep the denial for presentation");
+        t.scanning=true;
+        t.showDecision(t.viewEpoch,1,event,"人员不存在","",false,"noMatch");
+        t.messages.remove().run();
+        check(t.presentations==1&&t.store.pending.isEmpty(),"displayed denial did not release the result marker");
+        t.store.pending="original";
+        t.showDecision(t.viewEpoch,2,event,"核验通过","",true,"pass");
+        t.messages.remove().run();
+        check(t.presentations==1&&t.store.pending.equals("original"),"stale PASS must require review");
         t.pauseCamera();t.algorithms.accept=false;
         check(!t.startCamera(true)&&!t.scanning,"camera started without a queued gate reset");
         System.out.println("PASS: separate result, explicit continue, unregistered A-B-A, same enrolled visitor, pending receipt protection");
@@ -62,6 +110,6 @@ class ScanResultFlowTest {
 """
 with tempfile.TemporaryDirectory(prefix="ykt-scan-result-") as folder:
     test = Path(folder) / "ScanResultFlowTest.java"
-    test.write_text(java.replace("__START__", method), encoding="utf-8")
+    test.write_text(java.replace("__START__", method).replace("__DELIVERY__", delivery), encoding="utf-8")
     subprocess.run(["javac", "-encoding", "UTF-8", "-d", folder, str(test), str(base / "TerminalAttemptGate.java")], check=True)
     subprocess.run(["java", "-cp", folder, "ScanResultFlowTest"], check=True)

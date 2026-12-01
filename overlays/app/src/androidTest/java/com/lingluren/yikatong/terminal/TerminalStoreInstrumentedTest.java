@@ -10,6 +10,32 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
  private JSONObject session(String id) throws Exception {return new JSONObject().put("protocolVersion",2).put("sessionId",id).put("sessionToken",repeat("b",64)).put("generation",1).put("fingerprint","journal-test-phone-1").put("state","ACTIVE").put("resetRequired",true);}
  private static String repeat(String s,int n){StringBuilder b=new StringBuilder();while(n-->0)b.append(s);return b.toString();}
  private JSONObject receipt(JSONObject event) throws Exception{return new JSONObject().put("persisted",true).put("eventId",event.getString("eventId")).put("sequence",event.getLong("sequence")).put("receipt",repeat("c",48)).put("result","PASS").put("open",true).put("duplicate",false);}
+ public void testUnpresentedLocalDenialIsDurableAndBlocksOnlyUntilDisplay() throws Exception {
+  String id=repeat("a",48);store.bind(session(id));
+  JSONObject event=store.eventForPresentation(0,"NO_MATCH",1700000000000L);
+  String eventId=event.getString("eventId");
+  assertEquals(eventId,store.review(id).getString("eventId"));
+  try{
+   store.eventForPresentation(0,"NO_MATCH",1700000001000L);
+   fail("new result overwrote unpresented denial");
+  }catch(IllegalStateException expected){}
+  assertEquals(1L,store.active().getLong("lastSequence"));
+  store.receipt(event,receipt(event).put("result","DENIED").put("reason","NO_MATCH").put("open",false).put("displayText","人员不存在"));
+  store.confirmed(event);
+  store.close();store=new TerminalStore(context,name);
+  JSONObject review=store.review(id);
+  assertEquals(eventId,review.getString("eventId"));
+  assertTrue(review.getBoolean("localDenial"));
+  assertEquals("NO_MATCH",review.getString("reason"));
+  assertEquals("人员不存在",review.getString("displayText"));
+  assertTrue(review.getBoolean("confirmed"));
+  store.clearReview(id,eventId);
+  JSONObject next=store.eventForPresentation(0,"NO_MATCH",1700000002000L);
+  assertEquals(2L,next.getLong("sequence"));
+  store.getWritableDatabase().delete("events","event_id=?",new String[]{next.getString("eventId")});
+  assertEquals(next.getString("eventId"),store.review(id).getString("eventId"));
+  assertTrue(store.review(id).getBoolean("localPayloadUnreadable"));
+ }
  public void testPhotoRejectionSurvivesRestartAndLibraryReset() throws Exception {
   store.libraryId("https://one.test");store.rejectPhoto("https://one.test",7,"photo:v1","no face");
   store.close();store=new TerminalStore(context,name);

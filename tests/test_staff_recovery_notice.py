@@ -35,7 +35,7 @@ public class StaffRecoveryNoticeTest {
     ScanState scanState=ScanState.PAUSED;
     final Notice staffNotice=new Notice(),recoveryNotice=new Notice();
     final Runtime runtime=new Runtime();
-    boolean scanPage,foreground,baiduSettingsOpen;
+    boolean scanPage,resultPage,foreground,baiduSettingsOpen;
     int prompts,reviewOpens,updateOpens;
     void showAppUpdate(){updateOpens++;}
     String promptedSession="";
@@ -60,7 +60,11 @@ public class StaffRecoveryNoticeTest {
         ui.runtime.required="0.7.34";ui.updateStaffNotice();ui.promptExpiredAccount();
         check(ui.staffNotice.text.contains("0.7.34")&&ui.recoveryNotice.visibility==0&&ui.prompts==3);
         ui.staffNotice.click.accept(ui.staffNotice);check(ui.updateOpens==1);
+        ui.scanPage=false;ui.resultPage=true;ui.updateStaffNotice();
+        check(ui.staffNotice.visibility==0&&ui.recoveryNotice.visibility==8);
         ui.runtime.required="";ui.runtime.exiting=true;ui.updateStaffNotice();ui.promptExpiredAccount();
+        check(ui.staffNotice.visibility==8&&ui.recoveryNotice.visibility==8&&ui.prompts==3);
+        ui.resultPage=false;ui.scanPage=true;ui.updateStaffNotice();
         check(ui.staffNotice.visibility==8&&ui.recoveryNotice.visibility==0&&ui.prompts==3);
         System.out.println("PASS: persistent login prompt and independent review entry during login expiry and forced update");
     }
