@@ -39,7 +39,7 @@ final class TerminalPresence {
     }
     String status(){return status;}
     void configure(String origin,String fingerprint){
-        final String normalized=TerminalEndpointPolicy.normalizeOrigin(origin);
+        final String normalized=TerminalEndpointPolicy.requestOrigin(origin);
         worker.execute(()->{if(!this.origin.equals(normalized)){lastAttempt=0;lastSuccess=0;consecutiveFailures=0;failureKind="";licenseBackup="尚未确认当前平台的算法授权备份";}this.origin=normalized;deviceName=prefs.getString("deviceName:"+normalized,"");this.fingerprint=fingerprint;tick();});
     }
     void sdk(String authorization,String sdkStatus,String license){worker.execute(()->{String nextLicense=license==null||license.isEmpty()?this.license:license;if(this.authorization.equals(authorization)&&this.sdkStatus.equals(sdkStatus)&&this.license.equals(nextLicense))return;this.authorization=authorization;this.sdkStatus=sdkStatus;this.license=nextLicense;tick();});}
@@ -48,6 +48,11 @@ final class TerminalPresence {
         checking=true;lastAttempt=System.currentTimeMillis();
         try {
             String key="credential:"+origin,token=store.metadata(key,"");
+            if(token.isEmpty()&&!prefs.contains(key)&&TerminalEndpointPolicy.PRODUCTION_ORIGIN.equals(origin)){
+                String previous="credential:"+TerminalEndpointPolicy.LEGACY_PRODUCTION_ORIGIN;
+                String saved=store.metadata(previous,"");
+                if(!saved.isEmpty()||prefs.contains(previous)){key=previous;token=saved;}
+            }
             if(token.isEmpty()){token=prefs.getString(key,"");if(!token.isEmpty())store.metadata(key,token,true);}
             if(prefs.contains(key)&&!prefs.edit().remove(key).commit())throw new IllegalStateException("旧版设备通信凭据清理失败，凭据已加密保存在本机记录库，请重试");
             if(token.isEmpty()){

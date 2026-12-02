@@ -4,7 +4,29 @@ import java.net.URI;
 
 /** User-configured HTTPS origin; credentials never follow redirects to another host. */
 public final class TerminalEndpointPolicy {
+    public static final String PRODUCTION_ORIGIN = "https://api.hdykt0310.cn";
+    static final String LEGACY_PRODUCTION_ORIGIN = "https://yktapi.qiliai.com";
+
     private TerminalEndpointPolicy() {}
+
+    /** The two official addresses identify the same migrated service. Never follow HTTP redirects. */
+    public static String requestOrigin(String origin) {
+        String normalized = normalizeOrigin(origin);
+        if (LEGACY_PRODUCTION_ORIGIN.equals(normalized) || (LEGACY_PRODUCTION_ORIGIN + ":443").equals(normalized)
+                || (PRODUCTION_ORIGIN + ":443").equals(normalized)) {
+            return PRODUCTION_ORIGIN;
+        }
+        return normalized;
+    }
+
+    static boolean samePlatform(String first, String second) {
+        try {
+            return requestOrigin(first).equals(requestOrigin(second));
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
     public static String normalizeOrigin(String origin) {
         if(origin==null) throw new IllegalArgumentException("请输入平台 HTTPS 地址");
         try {

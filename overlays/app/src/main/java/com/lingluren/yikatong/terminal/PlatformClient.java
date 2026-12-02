@@ -27,7 +27,7 @@ public final class PlatformClient {
     private static final class ResponseTooLargeException extends IOException {
         ResponseTooLargeException(){super("平台响应过大");}
     }
-    public PlatformClient(String origin){this.origin=TerminalEndpointPolicy.normalizeOrigin(origin);}
+    public PlatformClient(String origin){this.origin=TerminalEndpointPolicy.requestOrigin(origin);}
     public String origin(){return origin;}
     public void token(String token){this.token=token;}
     void rateProof(String proof){rateProof=proof;}

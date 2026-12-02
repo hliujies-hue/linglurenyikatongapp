@@ -7,6 +7,12 @@ public final class TerminalEndpointPolicyTest {
     }
     public static void main(String[] args) throws Exception {
         TerminalEndpointPolicy.requireOrigin("https://yktapi.qiliai.com");
+        String current=TerminalEndpointPolicy.PRODUCTION_ORIGIN;
+        for(String legacy:new String[]{"https://yktapi.qiliai.com"," HTTPS://YKTAPI.QILIAI.COM:443/ ",current+":443"})
+            if(!current.equals(TerminalEndpointPolicy.requestOrigin(legacy)))throw new AssertionError("Official cutover was not applied");
+        for(String custom:new String[]{"https://yktapi.qiliai.com:8443","https://yktapi.qiliai.com.example.test","https://api.example.test"})
+            if(!custom.equals(TerminalEndpointPolicy.requestOrigin(custom)))throw new AssertionError("Custom platform was changed");
+        rejected(()->TerminalEndpointPolicy.requestOrigin("https://yktapi.qiliai.com@api.example.test"));
         TerminalEndpointPolicy.requireOrigin("https://api.new-platform.test:8443");
         if(!"https://api.new-platform.test:8443".equals(TerminalEndpointPolicy.normalizeOrigin(" HTTPS://API.NEW-PLATFORM.TEST:8443/ ")))throw new AssertionError("Origin normalization failed");
         for(String origin:new String[]{"http://yktapi.qiliai.com","https://user@yktapi.qiliai.com","https://api.example.test/path","https://api.example.test?token=secret","https://api.example.test:0"})

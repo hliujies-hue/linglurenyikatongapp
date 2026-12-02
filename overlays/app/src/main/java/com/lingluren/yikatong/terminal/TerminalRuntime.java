@@ -72,7 +72,7 @@ public final class TerminalRuntime {
     }
     private String terminalRateProof(String origin){
         JSONObject current=session;
-        if(current==null||!origin.equals(current.optString("origin")))return "";
+        if(current==null||!TerminalEndpointPolicy.samePlatform(origin,current.optString("origin")))return "";
         try{
             return android.util.Base64.encodeToString(TerminalProtocol.ref(current).toString()
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8),android.util.Base64.URL_SAFE|android.util.Base64.NO_PADDING|android.util.Base64.NO_WRAP);
@@ -216,7 +216,7 @@ public final class TerminalRuntime {
         if(hasSession){
             // An older build could save a different address before discovering this session.
             try{
-                String restoredOrigin=TerminalEndpointPolicy.normalizeOrigin(platformOrigin());
+                String restoredOrigin=platformOrigin();
                 if(!restoredOrigin.equals(savedPlatformOrigin()))persistPlatformOrigin(restoredOrigin);
             }catch(IllegalStateException e){
                 message="已恢复原账号，但未能保存原平台地址。请在退出账号前完全关闭应用并重新打开重试";
@@ -235,13 +235,13 @@ public final class TerminalRuntime {
     }
     String platformOrigin(){
         JSONObject current=session;
-        if(current!=null)return current.optString("origin");
+        if(current!=null)return TerminalEndpointPolicy.requestOrigin(current.optString("origin"));
         String configured=configOrigin;
-        return configured.isEmpty()?savedPlatformOrigin():configured;
+        return configured.isEmpty()?TerminalEndpointPolicy.requestOrigin(savedPlatformOrigin()):configured;
     }
     private String savedPlatformOrigin(){
         return context.getSharedPreferences("terminal_connection",Context.MODE_PRIVATE)
-            .getString("platformOrigin","https://yktapi.qiliai.com");
+            .getString("platformOrigin",TerminalEndpointPolicy.PRODUCTION_ORIGIN);
     }
     private void persistPlatformOrigin(String origin){
         if(!context.getSharedPreferences("terminal_connection",Context.MODE_PRIVATE).edit().putString("platformOrigin",origin).commit())
@@ -256,14 +256,14 @@ public final class TerminalRuntime {
     synchronized void savePlatformOrigin(String origin){
         String blocked=platformChangeBlock();
         if(!blocked.isEmpty())throw new IllegalStateException(blocked);
-        String normalized=TerminalEndpointPolicy.normalizeOrigin(origin);
+        String normalized=TerminalEndpointPolicy.requestOrigin(origin);
         String device=fingerprint();
         persistPlatformOrigin(normalized);
         configureConnection(normalized,device);
     }
     public void attach(Listener value){listener=value;emit(lastStatus);value.communication(presence.status());}
     public void detach(Listener value){if(listener==value)listener=null;pauseCamera();}
-    private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.normalizeOrigin(origin),fingerprint());}
+    private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.requestOrigin(origin),fingerprint());}
     private synchronized void configureConnection(String normalized,String fingerprint){
         presence.configure(normalized,fingerprint);
         if(!normalized.equals(configOrigin)){configOrigin=normalized;try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}catch(Exception ignored){appConfig=new JSONObject();}checkAppConfig(null);}
@@ -389,11 +389,12 @@ public final class TerminalRuntime {
           PlatformClient next=null;
           try {
             if(TerminalLicenseManager.get(context).state().busy())throw new IllegalStateException("正在校验本机算法授权，请等待校验完成后登录");
-            if(session!=null&&(!origin.equals(session.getString("origin"))||!username.equals(session.getString("username"))))throw new IllegalStateException("请先在原账号完成同步退出，再切换账号或平台");
+            if(session!=null&&(!TerminalEndpointPolicy.samePlatform(origin,session.getString("origin"))||!username.equals(session.getString("username"))))throw new IllegalStateException("请先在原账号完成同步退出，再切换账号或平台");
             next=new PlatformClient(origin);
             JSONObject info=next.request("/api/terminal/login",new JSONObject().put("username",username).put("password",password));
             next.token(info.getString("accessToken"));
-            PendingLogin job=new PendingLogin(next,info,origin,fingerprint,username,done);
+            String sessionOrigin=session==null?next.origin():session.getString("origin");
+            PendingLogin job=new PendingLogin(next,info,sessionOrigin,fingerprint,username,done);
             if(!authorized){
                 String code=TerminalLicenseManager.get(context).savedCode();
                 if(code.isEmpty()){
@@ -401,7 +402,7 @@ public final class TerminalRuntime {
                     JSONObject restored;
                     try{restored=next.request("/api/terminal/license/restore",new JSONObject().put("fingerprint",fingerprint));}
                     catch(PlatformClient.ApiException e){if(e.status==404)throw new IllegalStateException("平台尚未提供算法授权恢复接口，请管理员先更新平台后重新登录");throw e;}
-                    code=restored.getString("license");presence.rememberName(origin,restored.optString("deviceName"));
+                    code=restored.getString("license");presence.rememberName(next.origin(),restored.optString("deviceName"));
                     emit("已找到设备「"+restored.optString("deviceName")+"」的算法授权，正在校验本机授权");
                 }
                 code=TerminalActivationGate.normalizeCode(code);
@@ -434,7 +435,7 @@ public final class TerminalRuntime {
     }
     private void ensureSharedLibrary() throws Exception {
         if("SHARED".equals(session.optString("libraryMode"))){
-            if(!session.optString("libraryId").equals(store.metadata("library_id",""))||!session.optString("origin").equals(store.metadata("library_origin","")))throw new IllegalStateException("共享人员库标识不一致，请联系平台核对，禁止清除数据");
+            if(!session.optString("libraryId").equals(store.metadata("library_id",""))||!TerminalEndpointPolicy.samePlatform(session.optString("origin"),store.metadata("library_origin","")))throw new IllegalStateException("共享人员库标识不一致，请联系平台核对，禁止清除数据");
             return;
         }
         JSONObject binding=client.request("/api/terminal/bind",new JSONObject().put("protocolVersion",2)

@@ -9,11 +9,13 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-source = (root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java").read_text()
+source_file = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java"
+source = source_file.read_text(encoding="utf-8")
 methods = source[source.index("    private boolean markLoginExpired("):source.index('    private volatile String algorithmStallReason')]
 harness = r'''
 import java.util.*;
 import java.util.concurrent.Executor;
+import com.lingluren.yikatong.terminal.TerminalEndpointPolicy;
 public class SessionRecoveryTest {
  interface Done { void done(String error); }
  static class JSONObject {
@@ -25,7 +27,8 @@ public class SessionRecoveryTest {
  static class PlatformClient {
   static Exception failure; static String returnedUser="staff",returnedToken="new-token";static int requests;
   String credential="old-token";
-  PlatformClient(String origin){}
+  final String origin;
+  PlatformClient(String origin){this.origin=TerminalEndpointPolicy.requestOrigin(origin);}
   static class ApiException extends Exception {int status;ApiException(int s){super("HTTP "+s);status=s;}}
   JSONObject request(String path,JSONObject body)throws Exception {
    requests++;if(failure!=null)throw failure;
@@ -66,6 +69,13 @@ public class SessionRecoveryTest {
    check(r.session.getString("state").equals(state)&&r.session.getString("lastSequence").equals("7"),"state and sequence unchanged");
    check(r.store.writes==1&&r.client.credential.equals("new-token"),"saved token installed");
   }
+  SessionRecoveryTest migrated=fresh();
+  migrated.session.put("origin","https://yktapi.qiliai.com").put("state","DRAINING");
+  migrated.loginExpired=true;
+  migrated.reauthenticate("original","password",migrated.callback());migrated.finish();
+  check(migrated.completion==null&&TerminalEndpointPolicy.PRODUCTION_ORIGIN.equals(migrated.client.origin),"old draining session did not reauthenticate at the new host");
+  check("https://yktapi.qiliai.com".equals(migrated.session.getString("origin"))&&"DRAINING".equals(migrated.session.getString("state"))
+    &&"7".equals(migrated.session.getString("lastSequence")),"migration rewrote the original session fence");
   for(int status:new int[]{401,403,429,503}){
    SessionRecoveryTest r=fresh();r.loginExpired=true;PlatformClient.failure=new PlatformClient.ApiException(status);
    r.reauthenticate("original","wrong",r.callback());r.finish();
@@ -88,5 +98,5 @@ with tempfile.TemporaryDirectory(prefix="ykt-session-") as directory:
     path = Path(directory) / "SessionRecoveryTest.java"
     path.write_text(harness)
     compiler = ["javac"] if shutil.which("javac") else ["java", "com.sun.tools.javac.Main"]
-    subprocess.run([*compiler, "-encoding", "UTF-8", "-d", directory, str(path)], check=True)
+    subprocess.run([*compiler, "-encoding", "UTF-8", "-d", directory, str(path), str(source_file.with_name("TerminalEndpointPolicy.java"))], check=True)
     subprocess.run(["java", "-cp", directory, "SessionRecoveryTest"], check=True, timeout=20)

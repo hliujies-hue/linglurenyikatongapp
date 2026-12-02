@@ -103,24 +103,25 @@ public final class TerminalStore extends SQLiteOpenHelper {
     }
     public JSONObject presenceProof(String origin) throws Exception {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT snapshot FROM sessions ORDER BY rowid DESC",null)) {
-            while(c.moveToNext()){JSONObject value=new JSONObject(crypto.open(c.getString(0),"snapshot"));if(origin.equals(value.optString("origin")))return value;}
+            while(c.moveToNext()){JSONObject value=new JSONObject(crypto.open(c.getString(0),"snapshot"));if(TerminalEndpointPolicy.samePlatform(origin,value.optString("origin")))return value;}
             return null;
         }
     }
     public String libraryId(String origin) throws Exception {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             String owner=metadata("library_origin","");
-            if(!owner.isEmpty()&&!owner.equals(origin))throw new IllegalStateException("人员库属于其他平台，请完成平台切换初始化");
+            if(!owner.isEmpty()&&!TerminalEndpointPolicy.samePlatform(owner,origin))throw new IllegalStateException("人员库属于其他平台，请完成平台切换初始化");
             String id=metadata("library_id","");
             if(id.isEmpty()){id=newLibraryId();metadata("library_id",id,true);}
-            metadata("library_origin",origin,true);db.setTransactionSuccessful();return id;
+            if(owner.isEmpty())metadata("library_origin",origin,true);
+            db.setTransactionSuccessful();return id;
         }finally{db.endTransaction();}
     }
     public boolean libraryBelongsTo(String origin) throws Exception {
         String owner=metadata("library_origin","");
-        if(!owner.isEmpty())return owner.equals(origin);
+        if(!owner.isEmpty())return TerminalEndpointPolicy.samePlatform(owner,origin);
         try(Cursor c=getReadableDatabase().rawQuery("SELECT snapshot FROM sessions ORDER BY rowid DESC LIMIT 1",null)){
-            return !c.moveToFirst()||origin.equals(new JSONObject(crypto.open(c.getString(0),"snapshot")).optString("origin"));
+            return !c.moveToFirst()||TerminalEndpointPolicy.samePlatform(origin,new JSONObject(crypto.open(c.getString(0),"snapshot")).optString("origin"));
         }
     }
     private static String newLibraryId(){
@@ -334,7 +335,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
     public JSONObject backupRecords(String origin,String fingerprint)throws Exception {
         JSONObject active=active();
         if(active==null)throw new IllegalStateException("请先登录原账号后备份记录");
-        if(!origin.equals(active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
+        if(!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
         org.json.JSONArray rows=new org.json.JSONArray();
         int incomplete=0;
         long bytes=0;
@@ -354,7 +355,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
             }
         }
         if(rows.length()==0&&incomplete>0)throw new IllegalStateException("当前会话没有可导出的记录，请保留本机数据并联系管理员");
-        return new JSONObject().put("format",1).put("origin",origin).put("fingerprint",fingerprint).put("sessionId",active.getString("sessionId"))
+        return new JSONObject().put("format",1).put("origin",active.getString("origin")).put("fingerprint",fingerprint).put("sessionId",active.getString("sessionId"))
             .put("createdAt",System.currentTimeMillis()).put("events",rows).put("incompleteRecords",incomplete);
     }
     private String readEventJSON(String sealed,String field){
@@ -368,8 +369,8 @@ public final class TerminalStore extends SQLiteOpenHelper {
         JSONObject active=active();
         if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
         String id=active.getString("sessionId");
-        if(archive.optInt("format")!=1||!origin.equals(archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||
-            !id.equals(archive.optString("sessionId"))||!origin.equals(active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))
+        if(archive.optInt("format")!=1||!TerminalEndpointPolicy.samePlatform(origin,archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||
+            !id.equals(archive.optString("sessionId"))||!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))
             throw new IllegalStateException("备份必须属于本设备、本平台及当前会话");
         org.json.JSONArray rows=archive.getJSONArray("events");
         SQLiteDatabase db=getWritableDatabase();

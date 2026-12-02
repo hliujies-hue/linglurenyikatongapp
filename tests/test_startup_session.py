@@ -9,15 +9,19 @@ runtime = (terminal / "TerminalRuntime.java").read_text(encoding="utf-8")
 activity = (terminal / "TerminalEntryActivity.java").read_text(encoding="utf-8")
 restore = runtime[runtime.index("    private void restoreSession("):runtime.index("    String fingerprint(")]
 settings = runtime[runtime.index("    String platformOrigin("):runtime.index("    public void attach(")]
+connect = runtime[runtime.index("    private void connect()"):runtime.index("    public synchronized void login(")]
 connection = runtime[runtime.index("    private void configureConnection("):runtime.index("    public void sdkAuthorization(")]
 view = activity[activity.index("    private boolean loginAllowed("):activity.index("    private void showLogin(")]
 
 harness = """
 import java.util.*;
+import com.lingluren.yikatong.terminal.TerminalEndpointPolicy;
 
 public class StartupSessionTest {
     static final String ORIGINAL="https://original.example";
     static final String OTHER="https://other.example";
+    static final String LEGACY="https://yktapi.qiliai.com";
+    static final String PRODUCTION=TerminalEndpointPolicy.PRODUCTION_ORIGIN;
 
     static final class JSONObject {
         final String value;
@@ -26,13 +30,14 @@ public class StartupSessionTest {
             if(value.equals("invalid-json"))throw new IllegalArgumentException("invalid JSON");
             this.value=value;
         }
-        String optString(String key){return value;}
+        String optString(String key){return key.equals("origin")?value:"fixture-token";}
+        String getString(String key){return optString(key);}
     }
     static final class Preferences {
         String value=OTHER, pending;
         int saves;
         boolean fail;
-        String getString(String key,String fallback){return value;}
+        String getString(String key,String fallback){return value==null?fallback:value;}
         Preferences edit(){return this;}
         Preferences putString(String key,String next){pending=next;return this;}
         boolean commit(){if(fail)return false;value=pending;saves++;return true;}
@@ -60,11 +65,11 @@ public class StartupSessionTest {
         String origin="";
         void configure(String next,String fingerprint){origin=next;}
     }
-    static final class TerminalEndpointPolicy {
-        static String normalizeOrigin(String origin) {
-            if(!origin.startsWith("https://"))throw new IllegalArgumentException("HTTPS required");
-            return origin;
-        }
+    static final class PlatformClient {
+        final String origin;
+        String token="";
+        PlatformClient(String origin){this.origin=TerminalEndpointPolicy.requestOrigin(origin);}
+        void token(String token){this.token=token;}
     }
     static final class Runtime {
         final Context context=new Context();
@@ -72,13 +77,13 @@ public class StartupSessionTest {
         final Presence presence=new Presence();
         JSONObject session,feedback,appConfig;
         boolean hasSession,signingIn;
-        String configOrigin="",businessOrigin="",lastStatus="";
+        String configOrigin="",lastStatus="";
+        PlatformClient client;
         volatile String sessionRestoreBlock="loading";
         long pendingEvents;
         boolean reviewed;
         String fingerprint(){return "fixture";}
         String currentSessionId(){return "original-session";}
-        void connect(){businessOrigin=session.optString("origin");}
         void refreshReview(){reviewed=true;}
         void emit(String s){lastStatus=s;}
         String safe(Throwable e){return e.getMessage();}
@@ -115,10 +120,29 @@ public class StartupSessionTest {
         authFirst.runtime.restoreSession();
         check(authFirst.resumeRestoredAccount()&&authFirst.homes==1&&!authFirst.resumeRestoredAccount(),"SDK-before-storage did not navigate exactly once");
         check(authFirst.runtime.pendingEvents==4&&authFirst.runtime.reviewed,"original receipts or review not restored");
-        check(ORIGINAL.equals(authFirst.runtime.businessOrigin)&&ORIGINAL.equals(authFirst.runtime.presence.origin)
+        check(ORIGINAL.equals(authFirst.runtime.client.origin)&&ORIGINAL.equals(authFirst.runtime.presence.origin)
             &&ORIGINAL.equals(authFirst.runtime.configOrigin)&&ORIGINAL.equals(authFirst.runtime.platformOrigin()),"stale preference split the active session routes");
         check(authFirst.runtime.context.prefs.saves==1&&ORIGINAL.equals(authFirst.runtime.context.prefs.value),"restored origin was not retained after restart");
         blocked(authFirst.runtime);
+
+        StartupSessionTest migrated=new StartupSessionTest();
+        migrated.runtime.store.current=new JSONObject(LEGACY);
+        migrated.runtime.context.prefs.value=LEGACY;
+        migrated.runtime.restoreSession();
+        check(migrated.runtime.hasSession&&migrated.runtime.pendingEvents==4&&migrated.runtime.reviewed,"cutover discarded active session or pending review");
+        check(LEGACY.equals(migrated.runtime.store.current.optString("origin"))&&"fixture-token".equals(migrated.runtime.client.token),"signed historical session changed");
+        check(PRODUCTION.equals(migrated.runtime.client.origin)&&PRODUCTION.equals(migrated.runtime.presence.origin)
+            &&PRODUCTION.equals(migrated.runtime.configOrigin)&&PRODUCTION.equals(migrated.runtime.platformOrigin())
+            &&PRODUCTION.equals(migrated.runtime.context.prefs.value),"cutover split business, config and communication destinations");
+        blocked(migrated.runtime);
+
+        for(String saved:new String[]{null,LEGACY,PRODUCTION}){
+            StartupSessionTest loggedOut=new StartupSessionTest();
+            loggedOut.runtime.store.current=null;loggedOut.runtime.context.prefs.value=saved;
+            loggedOut.runtime.restoreSession();
+            check(PRODUCTION.equals(loggedOut.runtime.platformOrigin())&&PRODUCTION.equals(loggedOut.runtime.configOrigin),
+                "new or logged-out terminal did not choose the new official API");
+        }
 
         StartupSessionTest afterLogout=new StartupSessionTest();
         afterLogout.runtime.store.current=null;
@@ -169,10 +193,10 @@ public class StartupSessionTest {
         System.out.println("PASS startup session, SDK ordering, resume, address lock, and preserved receipts");
     }
 }
-""".replace("__RUNTIME__", restore + settings + connection).replace("__VIEW__", view)
+""".replace("__RUNTIME__", restore + settings + connection + connect).replace("__VIEW__", view)
 
 with tempfile.TemporaryDirectory(prefix="ykt-startup-session-") as work:
     test_file = Path(work) / "StartupSessionTest.java"
     test_file.write_text(harness, encoding="utf-8")
-    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, test_file], check=True)
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, test_file, terminal / "TerminalEndpointPolicy.java"], check=True)
     subprocess.run(["java", "-cp", work, "StartupSessionTest"], check=True, timeout=20)
