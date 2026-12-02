@@ -23,13 +23,11 @@ final class TerminalPresence {
     private volatile long lastAttempt,lastSuccess;
     private volatile int consecutiveFailures;
     private volatile String failureKind="";
-    private volatile String licenseBackup="尚未确认算法授权备份";
     private volatile boolean checking;
     private volatile String deviceName="";
     String deviceName(){return deviceName;}
-    void rememberName(String platform,String name){worker.execute(()->{if(origin.equals(platform)&&!name.isEmpty()){deviceName=name;prefs.edit().putString("deviceName:"+origin,name).apply();publish(status);}});}
     JSONObject diagnostics(){
-        JSONObject out=new JSONObject();try{out.put("deviceName",deviceName).put("checking",checking||retryQueued.get()).put("lastAttempt",lastAttempt).put("lastSuccess",lastSuccess).put("consecutiveFailures",consecutiveFailures).put("failureKind",failureKind).put("licenseBackup",licenseBackup);}catch(Exception ignored){}return out;
+        JSONObject out=new JSONObject();try{out.put("deviceName",deviceName).put("checking",checking||retryQueued.get()).put("lastAttempt",lastAttempt).put("lastSuccess",lastSuccess).put("consecutiveFailures",consecutiveFailures).put("failureKind",failureKind);}catch(Exception ignored){}return out;
     }
     void retry(){if(retryQueued.compareAndSet(false,true))worker.execute(()->{try{tick();}finally{retryQueued.set(false);}});}
     private volatile String status="平台通信：等待配置";
@@ -40,9 +38,22 @@ final class TerminalPresence {
     String status(){return status;}
     void configure(String origin,String fingerprint){
         final String normalized=TerminalEndpointPolicy.requestOrigin(origin);
-        worker.execute(()->{if(!this.origin.equals(normalized)){lastAttempt=0;lastSuccess=0;consecutiveFailures=0;failureKind="";licenseBackup="尚未确认当前平台的算法授权备份";}this.origin=normalized;deviceName=prefs.getString("deviceName:"+normalized,"");this.fingerprint=fingerprint;tick();});
+        worker.execute(()->{
+            if(!this.origin.equals(normalized)||!this.fingerprint.equals(fingerprint)){
+                lastAttempt=0;lastSuccess=0;consecutiveFailures=0;failureKind="";
+                publish(fingerprint.isEmpty()?"平台通信：等待本机标识":"平台通信：正在核对设备登记");
+            }
+            this.origin=normalized;deviceName=prefs.getString("deviceName:"+normalized,"");this.fingerprint=fingerprint;tick();
+        });
     }
-    void sdk(String authorization,String sdkStatus,String license){worker.execute(()->{String nextLicense=license==null||license.isEmpty()?this.license:license;if(this.authorization.equals(authorization)&&this.sdkStatus.equals(sdkStatus)&&this.license.equals(nextLicense))return;this.authorization=authorization;this.sdkStatus=sdkStatus;this.license=nextLicense;tick();});}
+    void sdk(String authorization,String sdkStatus){sdk(authorization,sdkStatus,"");}
+    void sdk(String authorization,String sdkStatus,String validLocalCode){
+        worker.execute(()->{
+            String nextLicense="AUTHORIZED".equals(authorization)?validLocalCode.isEmpty()?license:validLocalCode:"";
+            if(this.authorization.equals(authorization)&&this.sdkStatus.equals(sdkStatus)&&this.license.equals(nextLicense))return;
+            this.authorization=authorization;this.sdkStatus=sdkStatus;this.license=nextLicense;tick();
+        });
+    }
     private void tick(){
         if(origin.isEmpty()||fingerprint.isEmpty())return;
         checking=true;lastAttempt=System.currentTimeMillis();
@@ -62,19 +73,18 @@ final class TerminalPresence {
             }
             JSONObject body=new JSONObject().put("fingerprint",fingerprint).put("connectionToken",token).put("appVersion",TerminalProtocol.VERSION)
                 .put("deviceInfo",new JSONObject().put("brand",android.os.Build.MANUFACTURER).put("model",android.os.Build.MODEL).put("androidVersion",android.os.Build.VERSION.RELEASE).put("androidApi",android.os.Build.VERSION.SDK_INT))
-                .put("sdkVersion","8.5").put("sdkStatus",sdkStatus).put("authorizationStatus",authorization).put("license",license);
+                .put("sdkVersion","8.5").put("sdkStatus",sdkStatus).put("authorizationStatus",authorization);
+            if(!license.isEmpty())body.put("license",license);
             // Original session survives logout in the journal, enabling automatic legacy upgrades.
             JSONObject proof=store.presenceProof(origin);
             if(proof!=null)body.put("sessionId",proof.getString("sessionId")).put("sessionToken",proof.getString("sessionToken")).put("generation",proof.getLong("generation"));
             JSONObject result=new PlatformClient(origin).request("/api/terminal/presence",body);
             if(!result.optBoolean("connected"))throw new IllegalStateException("平台尚未确认设备通信");
-            if("AUTHORIZED".equals(authorization)&&!license.isEmpty())licenseBackup=result.optBoolean("licenseBackedUp")?"算法授权码已备份到当前平台":"平台未确认授权备份，请管理员更新平台后重试连接";
             deviceName=result.optString("deviceName");prefs.edit().putString("deviceName:"+origin,deviceName).apply();
             lastSuccess=System.currentTimeMillis();consecutiveFailures=0;failureKind="";
             publish("平台通信：在线 · "+result.optString("deviceName")+("DISABLED".equals(result.optString("deviceStatus"))?"（后台已停用核验）":""));
         }catch(Exception e){consecutiveFailures=Math.min(9999,consecutiveFailures+1);String message=TerminalMessages.friendly(e.getMessage());
-            if("AUTHORIZED".equals(authorization)&&!license.isEmpty())licenseBackup="本机算法授权已保存，平台备份待重试："+message;
-            failureKind=message.contains("域名")?"平台域名解析失败":message.contains("超时")?"连接超时":message.contains("证书")?"安全连接校验失败":"平台通信失败";
+            failureKind=message.contains("尚未登记")?"本机尚未登记":message.contains("域名")?"设备上报时域名解析失败":message.contains("超时")?"设备上报超时":message.contains("证书")?"设备上报安全连接校验失败":"设备上报未确认";
             publish("平台通信：未连接 · "+message);
         }finally{checking=false;}
     }

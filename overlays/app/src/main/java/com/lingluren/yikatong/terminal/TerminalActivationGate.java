@@ -20,11 +20,23 @@ public final class TerminalActivationGate {
         attempts++;if(available){phase="VERIFYING";return READY;}
         if(attempts>=MAX_FINGERPRINT_ATTEMPTS){phase="FAILED";error=1007;return FAILED;}return RETRY;
     }
+    public synchronized boolean checkStoredLicense(long request){
+        if(request!=generation||!phase.equals("PREPARING"))return false;
+        phase="VERIFYING";return true;
+    }
+    public synchronized boolean retryAfterStoredCheck(long request){
+        if(request!=generation||(!phase.equals("VERIFYING")&&!phase.equals("SLOW")))return false;
+        phase="PREPARING";return true;
+    }
     public synchronized boolean finish(long request,int code){
         if(request!=generation||!state().busy())return false;
         // Success is only accepted after the real SDK verification was started.
         if(code==0&&!phase.equals("VERIFYING")&&!phase.equals("SLOW"))return false;
         error=code;phase=code==0?"AUTHORIZED":"FAILED";return true;
+    }
+    public synchronized boolean finishVerifiedNative(long request){
+        if(request!=generation||!state().busy())return false;
+        error=0;phase="AUTHORIZED";return true;
     }
     public synchronized boolean slow(long request){if(request!=generation||!phase.equals("VERIFYING"))return false;phase="SLOW";return true;}
     public static String normalizeCode(String raw){
@@ -37,6 +49,7 @@ public final class TerminalActivationGate {
     }
     public static String describe(int code){
         switch(code){
+            case 1005:return "本机没有可读取的算法授权文件（1005）。若为首次启用，请在算法授权页输入授权码；已授权设备可先核对原授权。";
             case 1007:return "算法组件未取得本机设备指纹（1007），尚未校验授权码。请保持联网后重试；仍失败请导出激活诊断。无需清除数据。";
             case 1006:return "授权组件初始化上下文异常（1006），请重启应用后重试";
             case 1009:case 1011:return "算法授权服务连接失败（"+code+"），平台在线不代表算法授权服务可达，请切换Wi-Fi或热点重试";

@@ -159,7 +159,18 @@ public class SettingActivity extends Activity {
         }catch(Exception error){new AlertDialog.Builder(this).setTitle("修改记录读取失败").setMessage(safe(error)).setPositiveButton("关闭",null).show();}
     }
     private String authText(){
-        try{BDFaceLicenseAuthInfo auth=new FaceAuth().getAuthInfo(this);if(auth==null)return "本机算法尚未授权，请返回登录页恢复授权或首次激活。";if(auth.expireTime<=0)return "已读取本机算法授权，授权服务未返回到期日期。";SimpleDateFormat format=new SimpleDateFormat("yyyy年MM月dd日",Locale.CHINA);format.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));return "授权有效期至："+format.format(new Date(auth.expireTime*1000L));}catch(Exception error){return "授权有效期暂时无法读取，请返回设备诊断查看授权状态。";}
+        if(!getIntent().getBooleanExtra("algorithmAuthorizationVerified",false)){
+            return "算法授权未就绪，请在设备维护中查看校验结果。";
+        }
+        try{
+            BDFaceLicenseAuthInfo auth=new FaceAuth().getAuthInfo(this);
+            if(auth==null||auth.expireTime<=0)return "算法授权已通过，暂无到期日期。";
+            SimpleDateFormat format=new SimpleDateFormat("yyyy年MM月dd日",Locale.CHINA);
+            format.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+            return "授权有效期至："+format.format(new Date(auth.expireTime*1000L));
+        }catch(RuntimeException|LinkageError error){
+            return "算法授权已通过，到期日期暂时无法读取。";
+        }
     }
     @Override public void onBackPressed(){
         boolean changed=false;for(Parameter p:parameters)if(!p.loaded.equals(p.input.getText().toString().trim())){changed=true;break;}

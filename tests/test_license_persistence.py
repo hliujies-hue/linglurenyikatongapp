@@ -9,11 +9,17 @@ import tempfile
 SOURCES = {
 "android/content/Context.java": '''package android.content;
 import java.util.*;
+import java.io.File;
 public class Context {
  public static final int MODE_PRIVATE=0;public boolean failCommit;
+ private static int next;
+ private final File files=new File(System.getProperty("ykt.test.storage"),"sdk-"+(++next));
  private final Map<String,SharedPreferences> stores=new HashMap<>();
  public Context getApplicationContext(){return this;}
  public SharedPreferences getSharedPreferences(String n,int mode){return stores.computeIfAbsent(n,k->new SharedPreferences(this));}
+ public File getFilesDir(){return files;}
+ public File getCacheDir(){return new File(files,"cache");}
+ public String getPackageName(){return "com.lingluren.yikatong.terminal";}
 }''',
 "android/content/SharedPreferences.java": '''package android.content;
 import java.util.*;
@@ -27,50 +33,155 @@ public class SharedPreferences {
 }''',
 "android/os/Looper.java": "package android.os; public class Looper { public static Looper getMainLooper(){return new Looper();} }",
 "android/os/Handler.java": "package android.os; public class Handler { public Handler(Looper l){} public void post(Runnable r){r.run();} }",
+"android/os/Environment.java": '''package android.os;
+import java.io.File;
+public class Environment {
+ public static final String MEDIA_MOUNTED="mounted";
+ public static String getExternalStorageState(){return MEDIA_MOUNTED;}
+ public static File getExternalStorageDirectory(){return new File(System.getProperty("ykt.test.storage"),"external");}
+}''',
 "com/baidu/idl/main/facesdk/utils/PreferencesUtil.java": '''package com.baidu.idl.main.facesdk.utils;
-public class PreferencesUtil {public static String value="";public static String getString(String k,String d){return value;}public static void putString(String k,String v){value=v;}}''',
+import android.content.Context;
+public class PreferencesUtil {
+ public static String value="",batch="";
+ public static void initPrefs(Context c){}
+ public static String getString(String k,String d){return k.equals("activate_online_key")?value:k.equals("activate_batch_key")?batch:d;}
+ public static void putString(String k,String v){if(k.equals("activate_online_key"))value=v;}
+}''',
+"com/baidu/idl/main/facesdk/callback/Callback.java": '''package com.baidu.idl.main.facesdk.callback;
+public interface Callback {void onResponse(int error,String message);}''',
+"com/baidu/idl/main/facesdk/FaceAuth.java": '''package com.baidu.idl.main.facesdk;
+import android.content.Context;
+import com.baidu.idl.main.facesdk.license.BDFaceLicenseAuthInfo;
+public class FaceAuth {
+ public static BDFaceLicenseAuthInfo info=new BDFaceLicenseAuthInfo();
+ public static volatile int created;
+ public BDFaceLicenseAuthInfo getAuthInfo(Context c){return info;}
+ public int createInstance(){created++;return 0;}
+}''',
+"com/baidu/idl/main/facesdk/license/BDFaceLicenseAuthInfo.java": '''package com.baidu.idl.main.facesdk.license;
+public class BDFaceLicenseAuthInfo {public String deviceId="",packageName="",licenseKey="";}''',
+"com/baidu/vis/facecollect/license/AndroidLicenser.java": '''package com.baidu.vis.facecollect.license;
+public class AndroidLicenser {
+ public enum ErrorCode {SUCCESS, LICENSE_NOT_INIT_ERROR}
+ private static final AndroidLicenser instance=new AndroidLicenser();
+ public static volatile ErrorCode status=ErrorCode.LICENSE_NOT_INIT_ERROR;
+ public static AndroidLicenser getInstance(){return instance;}
+ public ErrorCode getAuthStatus(int algorithm){if(algorithm!=3)throw new AssertionError("wrong algorithm");return status;}
+}''',
 "com/example/authlibrary/BdFaceAuth.java": '''package com.example.authlibrary;
 import android.content.Context;
-public class BdFaceAuth {public interface Callback {void call(int error,String message);}public static volatile Callback callback;public static volatile String submitted;
-public String getDeviceId(Context c){return "real-vendor-interface-test-double";}
-public void initLicenseOnLine(Context c,String code,Callback cb){submitted=code;callback=cb;}}
+import com.baidu.idl.main.facesdk.callback.Callback;
+public class BdFaceAuth {public static volatile Callback callback;public static volatile String submitted,mode;
+public static volatile int fingerprintReads;
+public String getDeviceId(Context c){fingerprintReads++;return "real-vendor-interface-test-double";}
+public void initLicenseOnLine(Context c,String code,Callback cb){mode="online";submitted=code;callback=cb;}
+public void initLicenseBatchLine(Context c,String code,Callback cb){mode="batch";submitted=code;callback=cb;}
+public void initLicenseOffLine(Context c,Callback cb){mode="offline";submitted="";callback=cb;}
+public void initLicenseOffLine(Context c,String path,String pref,Callback cb){mode="private-offline";submitted=path;callback=cb;}}
 ''',
 "com/lingluren/yikatong/terminal/TerminalRuntime.java": '''package com.lingluren.yikatong.terminal;
 import android.content.Context;
-public class TerminalRuntime {public static final TerminalRuntime instance=new TerminalRuntime();public volatile int authorized,failed;public volatile String backedUp="";
+public class TerminalRuntime {public static final TerminalRuntime instance=new TerminalRuntime();public volatile int authorized;public volatile String backedUp="";
 public static TerminalRuntime get(Context c){return instance;}public void sdkAuthorization(String status,String code){if(code!=null&&!code.isEmpty()){if(!status.equals("AUTHORIZED"))throw new AssertionError("unverified code uploaded");backedUp=code;}}
-public void authorize(){authorized++;}public void activationFailed(String error){failed++;}}
+public void sdkAuthorization(String status){}
+public void authorize(){authorized++;}}
 ''',
 "com/lingluren/yikatong/terminal/LicensePersistenceTest.java": '''package com.lingluren.yikatong.terminal;
-import android.content.Context;import com.example.authlibrary.BdFaceAuth;import com.baidu.idl.main.facesdk.utils.PreferencesUtil;
+import android.content.Context;import com.example.authlibrary.BdFaceAuth;import com.baidu.idl.main.facesdk.utils.PreferencesUtil;import com.baidu.idl.main.facesdk.callback.Callback;
+import com.baidu.idl.main.facesdk.FaceAuth;
+import com.baidu.vis.facecollect.license.AndroidLicenser;
 import java.lang.reflect.*;import java.util.*;import java.util.concurrent.*;import java.util.function.BooleanSupplier;
 public class LicensePersistenceTest {
  static final List<TerminalLicenseManager> managers=new ArrayList<>();
  static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
  static void waitFor(BooleanSupplier condition)throws Exception{long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);while(!condition.getAsBoolean()){if(System.nanoTime()>end)throw new AssertionError("callback timed out");Thread.sleep(2);}}
  static TerminalLicenseManager fresh(Context c)throws Exception{Constructor<TerminalLicenseManager> k=TerminalLicenseManager.class.getDeclaredConstructor(Context.class);k.setAccessible(true);TerminalLicenseManager m=k.newInstance(c);managers.add(m);return m;}
- static BdFaceAuth.Callback begin(TerminalLicenseManager m,String code)throws Exception{BdFaceAuth.callback=null;check(m.start(code),"activation started");waitFor(()->BdFaceAuth.callback!=null);return BdFaceAuth.callback;}
+ static String saved(Context c){return c.getSharedPreferences("terminal_license",0).getString("successful_code","");}
+ static Callback begin(TerminalLicenseManager m,String code)throws Exception{BdFaceAuth.callback=null;check(code==null?m.tryAutomatic():m.start(code),"activation started");waitFor(()->BdFaceAuth.callback!=null);return BdFaceAuth.callback;}
  public static void main(String[] args)throws Exception{try{
   String good="ABCD-EF12-GH34-JK56",bad="WRNG-WRNG-WRNG-WRNG";
   Context c=new Context();PreferencesUtil.value=good;TerminalLicenseManager m=fresh(c);
-  check(m.savedCode().equals(good),"upgrade reads legacy saved key");
-  BdFaceAuth.Callback failed=begin(m,bad);failed.call(290004,"");waitFor(()->!m.state().busy());
-  check(m.savedCode().equals(good)&&TerminalRuntime.instance.backedUp.isEmpty(),"failed candidate cannot replace or upload saved code");
-  BdFaceAuth.Callback accepted=begin(m,good);failed.call(0,"");Thread.sleep(20);check(!m.state().authorized(),"old callback cannot authorize new request");
-  accepted.call(0,"");waitFor(()->TerminalRuntime.instance.authorized==1);
-  check(m.savedCode().equals(good)&&TerminalRuntime.instance.backedUp.equals(good),"successful code committed before backup and authorize");
-  accepted.call(290002,"");Thread.sleep(20);check(m.state().authorized(),"duplicate failure cannot revoke success");
-  PreferencesUtil.value="";TerminalLicenseManager restarted=fresh(c);check(restarted.savedCode().equals(good),"process restart retains committed key even if vendor preferences are absent");
-  BdFaceAuth.Callback retry=begin(restarted,restarted.savedCode());retry.call(1009,"");waitFor(()->!restarted.state().busy());
-  check(restarted.savedCode().equals(good),"network failure preserves saved key");
-  c.failCommit=true;BdFaceAuth.Callback disk=begin(restarted,good);disk.call(0,"");waitFor(()->!restarted.state().busy());
-  check(restarted.state().error==-2003&&TerminalRuntime.instance.authorized==1,"failed durable save never claims completed activation");
-  Context clean=new Context();TerminalLicenseManager reinstall=fresh(clean);check(reinstall.savedCode().isEmpty(),"clean install does not invent a local license");
-  BdFaceAuth.Callback restored=begin(reinstall,good);restored.call(0,"");waitFor(()->TerminalRuntime.instance.authorized==2);
-  check(reinstall.savedCode().equals(good),"restored code still requires actual algorithm callback");
-  for(int error:new int[]{1007,1006,1009,1011,1010,290004,290009,290002,290003,290008,11,290006,7,8,9,14,12,13,-2001,-2002,-2003,999}){
+  Callback legacy=begin(m,null);
+  check(BdFaceAuth.mode.equals("online")&&BdFaceAuth.submitted.equals(good),"upgrade reuses legacy local SDK key");
+  legacy.onResponse(1009,"");waitFor(()->!m.state().busy());
+  Callback failed=begin(m,bad);failed.onResponse(290004,"");waitFor(()->!m.state().busy());
+  check(PreferencesUtil.value.equals(good)&&TerminalRuntime.instance.backedUp.isEmpty(),"failed candidate cannot replace or upload saved code");
+  Callback accepted=begin(m,good);failed.onResponse(0,"");Thread.sleep(20);check(!m.state().authorized(),"old callback cannot authorize new request");
+  accepted.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==1);
+  check(saved(c).equals(good)&&TerminalRuntime.instance.backedUp.equals(good),"successful code committed before backup and authorize");
+  accepted.onResponse(290002,"");Thread.sleep(20);check(m.state().authorized(),"duplicate failure cannot revoke success");
+  PreferencesUtil.value="";TerminalLicenseManager restarted=fresh(c);
+  Callback retry=begin(restarted,null);check(BdFaceAuth.submitted.equals(good),"process restart reuses committed code even without vendor prefs");retry.onResponse(1009,"");waitFor(()->!restarted.state().busy());
+  check(saved(c).equals(good),"network failure preserves saved key");
+  c.failCommit=true;Callback disk=begin(restarted,good);disk.onResponse(0,"");
+  waitFor(()->TerminalRuntime.instance.authorized==2);
+  check(restarted.state().authorized()&&restarted.persistenceWarning().contains("-2003"),"bookkeeping failure must not revoke actual SDK authorization");
+  PreferencesUtil.value="";
+  Context clean=new Context();TerminalLicenseManager reinstall=fresh(clean);
+  BdFaceAuth.callback=null;check(reinstall.tryAutomatic(),"SDK status and files check");
+  waitFor(()->!reinstall.state().busy());
+  check(BdFaceAuth.callback==null&&!reinstall.fingerprintReady(),"no authorization materials must not start a blocked fingerprint call");
+  check(!reinstall.state().authorized()&&saved(clean).isEmpty()&&reinstall.state().error==1005,"empty summary or missing SDK cache was accepted");
+  check(TerminalActivationGate.describe(1005).contains("没有可读取的算法授权文件"),"1005 must explain the actual cause");
+  Callback restored=begin(reinstall,good);restored.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==3);
+  check(saved(clean).equals(good),"explicit first code requires actual algorithm callback");
+  PreferencesUtil.value="";PreferencesUtil.batch="BATCH-ENTITLEMENT";
+  TerminalRuntime.instance.backedUp="";
+  TerminalLicenseManager batched=fresh(new Context());Callback batch=begin(batched,null);
+  check(BdFaceAuth.mode.equals("batch")&&BdFaceAuth.submitted.equals(PreferencesUtil.batch),"retained SDK batch entitlement was ignored");
+  batch.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==4);
+  check(TerminalRuntime.instance.backedUp.isEmpty(),"batch entitlement was reported as a per-device code");
+  PreferencesUtil.batch="";
+  Context privateStorage=new Context();
+  check(privateStorage.getFilesDir().mkdirs(),"fixture directory");
+  check(new java.io.File(privateStorage.getFilesDir(),"license.key").createNewFile(),"local key fixture");
+  check(new java.io.File(privateStorage.getFilesDir(),"license.ini").createNewFile(),"local info fixture");
+  PreferencesUtil.value=good;
+  int previousReads=BdFaceAuth.fingerprintReads;
+  TerminalLicenseManager privateFiles=fresh(privateStorage);Callback local=begin(privateFiles,null);
+  check(BdFaceAuth.mode.equals("private-offline")&&BdFaceAuth.fingerprintReads==previousReads,"startup must verify its private license before online or separate fingerprint checks");
+  local.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==5);
+  check(saved(privateStorage).equals(good)&&privateFiles.authorizationSource().equals("本机授权文件"),"verified SDK-local code was not retained");
+  TerminalLicenseManager rejectedStored=fresh(privateStorage);
+  Callback localFailure=begin(rejectedStored,null);
+  localFailure.onResponse(4,"");waitFor(()->BdFaceAuth.callback!=localFailure);
+  check(BdFaceAuth.mode.equals("online")&&BdFaceAuth.submitted.equals(good),"rejected file should fall back once to the saved code");
+  localFailure.onResponse(0,"");Thread.sleep(20);
+  check(!rejectedStored.state().authorized(),"late file callback authorized another route");
+  BdFaceAuth.callback.onResponse(1009,"");waitFor(()->!rejectedStored.state().busy());
+  PreferencesUtil.value="";TerminalRuntime.instance.backedUp="";
+  FaceAuth.info.deviceId="real-vendor-interface-test-double";FaceAuth.info.packageName="different.app";FaceAuth.info.licenseKey=good;
+  TerminalLicenseManager otherPackage=fresh(new Context());BdFaceAuth.callback=null;
+  check(otherPackage.tryAutomatic(),"foreign package check");waitFor(()->!otherPackage.state().busy());
+  check(BdFaceAuth.callback==null&&otherPackage.state().error==1005,"native authorization from another package was submitted");
+  Context sdkReported=new Context();FaceAuth.info.packageName=sdkReported.getPackageName();
+  TerminalLicenseManager nativeInfo=fresh(sdkReported);Callback candidate=begin(nativeInfo,null);
+  check(BdFaceAuth.mode.equals("online")&&BdFaceAuth.submitted.equals(good),"verified candidate was not given to the SDK");
+  check(!nativeInfo.state().authorized()&&TerminalRuntime.instance.backedUp.isEmpty(),"native metadata alone authorized or reported a code");
+  candidate.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==6);
+  check(saved(sdkReported).equals(good)&&TerminalRuntime.instance.backedUp.equals(good),"native candidate requires callback before inventory reporting");
+  TerminalRuntime.instance.backedUp="";
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;
+  TerminalLicenseManager alreadyLicensed=fresh(new Context());BdFaceAuth.callback=null;
+  check(alreadyLicensed.tryAutomatic(),"native status check started");
+  waitFor(()->TerminalRuntime.instance.authorized==7);
+  check(alreadyLicensed.state().authorized()&&BdFaceAuth.callback==null&&TerminalRuntime.instance.backedUp.isEmpty()&&FaceAuth.created==1,"native licensed state must start the engine without a new activation callback or reporting an unverified serial");
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  PreferencesUtil.value="";FaceAuth.info.licenseKey="";
+  TerminalLicenseManager nativeDuringCallback=fresh(new Context());Callback pending=begin(nativeDuringCallback,good);
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;pending.onResponse(1005,"");
+  waitFor(()->TerminalRuntime.instance.authorized==8);
+  check(nativeDuringCallback.state().authorized(),"callback error incorrectly overrode actual SDK success");
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  TerminalLicenseManager nativeAfterResume=fresh(new Context());
+  check(nativeAfterResume.tryAutomatic(),"start without files");waitFor(()->!nativeAfterResume.state().busy());
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;nativeAfterResume.refreshConfirmedAuthorization();
+  waitFor(()->TerminalRuntime.instance.authorized==9);
+  check(nativeAfterResume.state().authorized(),"foreground check ignored SDK success");
+  for(int error:new int[]{1005,1007,1006,1009,1011,1010,290004,290009,290002,290003,290008,11,290006,7,8,9,14,12,13,-2001,-2002,-2003,999}){
    String text=TerminalActivationGate.describe(error);check(!text.contains("百度")&&!text.contains("SDK"),"product terms in errors");}
-  System.out.println("PASS: upgrade cache, restart persistence, failed-code retention, stale callbacks, save failure, restored-code verification and product wording (fake Android/vendor)");
+  System.out.println("PASS: SDK-local automatic modes, first-time input, code retention, stale callbacks, save failure and per-device-only reporting");
  }finally{for(TerminalLicenseManager m:managers){Field f=TerminalLicenseManager.class.getDeclaredField("worker");f.setAccessible(true);((ScheduledExecutorService)f.get(m)).shutdownNow();}}}
 }''',
 }
@@ -87,4 +198,5 @@ with tempfile.TemporaryDirectory(prefix="ykt-license-") as directory:
     compiler = ["javac"] if shutil.which("javac") else ["java", "com.sun.tools.javac.Main"]
     subprocess.run([*compiler, "-encoding", "UTF-8", "-d", str(root), *files,
                     str(production / "TerminalActivationGate.java"), str(production / "TerminalLicenseManager.java")], check=True)
-    subprocess.run(["java", "-cp", str(root), "com.lingluren.yikatong.terminal.LicensePersistenceTest"], check=True, timeout=20)
+    subprocess.run(["java", f"-Dykt.test.storage={root / 'storage'}", "-cp", str(root),
+                    "com.lingluren.yikatong.terminal.LicensePersistenceTest"], check=True, timeout=20)

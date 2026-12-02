@@ -14,6 +14,7 @@ methods = (
     + source[source.index("    public void recordBackup("):source.index("    public void today(")]
 )
 harness = r'''
+package com.lingluren.yikatong.terminal;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -38,7 +39,7 @@ public class ReceiptRecoveryTest {
         boolean loading(){return false;}
         boolean ready(){return true;}
     }
-    static class Presence {void sdk(String a,String b,String c){}}
+    static class Presence {void sdk(String a,String b){}}
     static class TerminalSyncSchedule {
         static long delay(boolean work,int failure,int jitter,String mode){return 1000;}
         static int batchBudgetMillis(String mode){return 1500;}
@@ -281,9 +282,16 @@ public class ReceiptRecoveryTest {
         check(!pausing.hasSession&&client.releaseCalls==1&&client.drainCalls==1&&pausing.prepareCalls==0,"expired reset-completed session did not exit");
         pausing.actor.shutdownNow();
 
+        client=new PlatformClient();store=new Store();store.confirmed=true;store.state("original","PAUSING");store.session.put("libraryMode","SHARED");
+        ReceiptRecoveryTest unlicensedExit=new ReceiptRecoveryTest(client,store);
+        unlicensedExit.tick();
+        check(!unlicensedExit.hasSession&&client.drainCalls==1&&client.releaseCalls==1&&unlicensedExit.prepareCalls==0,
+            "shared-library session with no pending work had to initialize the SDK before releasing");
+        unlicensedExit.actor.shutdownNow();
+
         client=new PlatformClient();store=new Store();
         ReceiptRecoveryTest unavailable=new ReceiptRecoveryTest(client,store);
-        unavailable.pendingEvents=1;
+        unavailable.pendingEvents=1;unavailable.mockHealthyHeartbeat=true;
         unavailable.tick();
         check(store.confirmed&&client.uploads==1&&unavailable.hasReview()&&unavailable.prepareCalls==0,"SDK unavailable blocked original event recovery");
         unavailable.actor.shutdownNow();
@@ -417,12 +425,20 @@ public class ReceiptRecoveryTest {
         check(maintenance.ready&&maintenance.heartbeatCalls==2&&maintenance.lastSyncError.isEmpty(),"maintenance warning should clear after successful retention pass");
         maintenance.actor.shutdownNow();
 
-        System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore and review barrier");
+        store=new Store();client=new PlatformClient();
+        ReceiptRecoveryTest unlicensed=new ReceiptRecoveryTest(client,store);
+        unlicensed.mockHealthyHeartbeat=true;
+        unlicensed.tick();
+        check(unlicensed.platformSynced&&unlicensed.heartbeatCalls==1&&unlicensed.prepareCalls==0&&!unlicensed.ready,
+            "unlicensed session could not sync its platform information, or requested native work");
+        unlicensed.actor.shutdownNow();
+        System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore, review barrier and heartbeat without SDK");
     }
 }
 '''
 with tempfile.TemporaryDirectory() as work:
     java = Path(work) / "ReceiptRecoveryTest.java"
     java.write_text(harness.replace("__METHODS__", methods), encoding="utf-8")
-    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, str(java), str(runtime.with_name("TerminalDrainCoordinator.java"))], check=True)
-    subprocess.run(["java", "-cp", work, "ReceiptRecoveryTest"], check=True, timeout=20)
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, str(java), str(runtime.with_name("TerminalDrainCoordinator.java")),
+                    str(runtime.with_name("TerminalMessages.java"))], check=True)
+    subprocess.run(["java", "-cp", work, "com.lingluren.yikatong.terminal.ReceiptRecoveryTest"], check=True, timeout=20)

@@ -47,6 +47,10 @@ public class StartupSessionTest {
         final Preferences prefs=new Preferences();
         Preferences getSharedPreferences(String name,int mode){return prefs;}
     }
+    static final class TerminalLicenseManager {
+        static TerminalLicenseManager get(Context context){return new TerminalLicenseManager();}
+        void startIfIdle(){}
+    }
     static final class Store {
         JSONObject current=new JSONObject(ORIGINAL);
         boolean fail,unreadableFeedback;
@@ -62,9 +66,10 @@ public class StartupSessionTest {
         }
     }
     static final class Presence {
-        String origin="";
-        void configure(String next,String fingerprint){origin=next;}
+        String origin="", identity="";
+        void configure(String next,String fingerprint){origin=next;identity=fingerprint;}
     }
+    interface Done {void done(String error);}
     static final class PlatformClient {
         final String origin;
         String token="";
@@ -77,17 +82,22 @@ public class StartupSessionTest {
         final Presence presence=new Presence();
         JSONObject session,feedback,appConfig;
         boolean hasSession,signingIn;
-        String configOrigin="",lastStatus="";
+        String configOrigin="",platformReachability="",lastStatus="";
         PlatformClient client;
+        boolean identityUnavailable;
+        int configChecks;
         volatile String sessionRestoreBlock="loading";
         long pendingEvents;
         boolean reviewed;
-        String fingerprint(){return "fixture";}
+        String fingerprint(){
+            if(identityUnavailable)throw new IllegalStateException("identity unavailable");
+            return "fixture";
+        }
         String currentSessionId(){return "original-session";}
         void refreshReview(){reviewed=true;}
         void emit(String s){lastStatus=s;}
         String safe(Throwable e){return e.getMessage();}
-        void checkAppConfig(Object done){}
+        void checkAppConfig(Done done){configChecks++;}
         boolean signingIn(){return signingIn;}
         boolean hasSession(){return hasSession;}
         __RUNTIME__
@@ -154,15 +164,13 @@ public class StartupSessionTest {
         storageFirst.runtime.context.prefs.value=ORIGINAL;
         storageFirst.runtime.restoreSession();
         check(storageFirst.runtime.context.prefs.saves==0,"matching origin should not rewrite preferences");
-        check(!storageFirst.resumeRestoredAccount(),"bypassed SDK authorization");
-        storageFirst.authorized=true;storageFirst.foreground=false;
+        storageFirst.foreground=false;
         check(!storageFirst.resumeRestoredAccount(),"background event changed the visible destination");
         storageFirst.foreground=true;storageFirst.license.checking=true;
-        check(!storageFirst.resumeRestoredAccount(),"pending SDK check was bypassed");
-        storageFirst.license.checking=false;storageFirst.loginSubmitted=true;
+        storageFirst.loginSubmitted=true;
         check(!storageFirst.resumeRestoredAccount(),"the explicit login callback lost its destination");
         storageFirst.loginSubmitted=false;
-        check(storageFirst.resumeRestoredAccount(),"resume after background missed the successful restore");
+        check(storageFirst.resumeRestoredAccount(),"resume after background was blocked by unresolved SDK state");
 
         StartupSessionTest failedWrite=new StartupSessionTest();
         failedWrite.runtime.context.prefs.fail=true;
@@ -190,7 +198,12 @@ public class StartupSessionTest {
         retry.runtime.signingIn=true;blocked(retry.runtime);retry.runtime.signingIn=false;
         retry.runtime.savePlatformOrigin(ORIGINAL);
         check(retry.runtime.context.prefs.saves==1&&ORIGINAL.equals(retry.runtime.platformOrigin())&&ORIGINAL.equals(retry.runtime.presence.origin),"normal explicit address change failed");
-        System.out.println("PASS startup session, SDK ordering, resume, address lock, and preserved receipts");
+        retry.runtime.identityUnavailable=true;
+        int earlierChecks=retry.runtime.configChecks;
+        retry.runtime.savePlatformOrigin(OTHER);
+        check(OTHER.equals(retry.runtime.configOrigin)&&retry.runtime.presence.identity.isEmpty()&&retry.runtime.configChecks==earlierChecks+1,
+            "missing local identity blocked the independent public connection check");
+        System.out.println("PASS startup session, connection and navigation independent of SDK, address lock, and preserved receipts");
     }
 }
 """.replace("__RUNTIME__", restore + settings + connection + connect).replace("__VIEW__", view)

@@ -6,7 +6,7 @@ s=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalEntr
 method=s[s.index('    @Override public void onBackPressed()'):s.index('    @Override protected void onResume()')]
 source='''class BackBase {public void onBackPressed(){throw new AssertionError("unexpected app exit");}}
 public class DiagnosticBackTest extends BackBase {
- boolean diagnosticsPage=true,scanPage,resultPage,syncPage,maintenancePage;
+ boolean diagnosticsPage=true,scanPage,resultPage,syncPage,maintenancePage,activationPage;
  Runnable diagnosticsReturn;String destination="";Runtime runtime=new Runtime();
  static class Runtime {boolean session;boolean hasSession(){return session;}}
  void showLogin(){destination="login";}void showAccount(){destination="home";}void showMaintenance(){destination="maintenance";}
@@ -16,10 +16,12 @@ public class DiagnosticBackTest extends BackBase {
   t.diagnosticsReturn=()->{throw new AssertionError("expired session restored");};
   t.onBackPressed();if(!t.destination.equals("login"))throw new AssertionError();
   t.runtime.session=true;
-  for(String target:new String[]{"home","sync","maintenance"}){
+  for(String target:new String[]{"home","sync","maintenance","activation"}){
    t.diagnosticsReturn=()->t.destination=target;t.onBackPressed();if(!t.destination.equals(target))throw new AssertionError(target);
   }
   t.diagnosticsReturn=null;t.onBackPressed();if(!t.destination.equals("home"))throw new AssertionError();
+  t.diagnosticsPage=false;t.activationPage=true;t.onBackPressed();if(!t.destination.equals("home"))throw new AssertionError();
+  t.runtime.session=false;t.onBackPressed();if(!t.destination.equals("login"))throw new AssertionError();
   System.out.println("PASS diagnostic back: logged out, expired session, home/sync/maintenance return, fallback");
  }
 }'''.replace('__METHOD__',method)

@@ -53,9 +53,11 @@ class PolicyDeliveryTest {
     static class Handler {void post(Runnable action){action.run();}}
     static class Platform {
         long deletes,receipts;
+        String sdkStatus="";
         String origin(){return "https://fixture.test";}
         JSONObject request(String endpoint,JSONObject body){
             if(!endpoint.equals("/api/terminal/heartbeat"))throw new AssertionError("fixture only offers heartbeat");
+            sdkStatus=body.optString("sdkStatus");
             return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
                 .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",false)
                 .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
@@ -69,7 +71,7 @@ class PolicyDeliveryTest {
     JSONObject uiProfile=new JSONObject(),feedback=new JSONObject(),appConfig=new JSONObject().put("revision",1);
     final Context context=new Context();
     final String configOrigin="https://fixture.test";
-    boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true;
+    boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true;
     int pauses,retries;
     void pauseCamera(){pauses++;}
     void retry(){retries++;}
@@ -79,7 +81,8 @@ class PolicyDeliveryTest {
     boolean hasCurrentNetwork(long epoch){return true;}
     boolean canValidateRecognitionNetwork(){return true;}
     String recognitionNetworkBlock(){return "";}
-    boolean libraryReady(){return true;}
+    boolean libraryReady(){return authorized;}
+    boolean libraryFailed(){return false;}
     void refreshNetwork(){}
     void syncStep(String step){}
     boolean ready(){return ready;}
@@ -88,6 +91,9 @@ class PolicyDeliveryTest {
     __HEARTBEAT__
     public static void main(String[] args)throws Exception{
         PolicyDeliveryTest r=new PolicyDeliveryTest();r.heartbeat(true);
+        PolicyDeliveryTest unlicensed=new PolicyDeliveryTest();unlicensed.authorized=false;unlicensed.heartbeat(true);
+        if(unlicensed.ready||!unlicensed.platformSynced||!unlicensed.client.sdkStatus.equals("UNAUTHORIZED")||!unlicensed.uiProfile.optBoolean("platformSynced"))
+            throw new AssertionError("unlicensed terminal lost business heartbeat or opened recognition");
         if(r.ready||!r.requiredUpdateVersion().equals("0.7.35")||r.appConfig.optLong("revision")!=2||r.pauses!=1)
             throw new AssertionError("heartbeat did not gate admission and enable the required update action");
         r.acceptAppConfig(r.configOrigin,new JSONObject().put("revision",1),true);

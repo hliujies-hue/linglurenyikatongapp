@@ -46,6 +46,7 @@ public final class TerminalRuntime {
     private volatile Listener listener;
     private final ScheduledExecutorService configWorker=Executors.newSingleThreadScheduledExecutor();
     private volatile String configOrigin="";
+    private volatile String platformReachability="尚未检查平台地址";
     private PlatformClient configClient;
     private volatile JSONObject appConfig=new JSONObject();
     public JSONObject appConfig(){try{return new JSONObject(appConfig.toString());}catch(Exception e){return new JSONObject();}}
@@ -58,7 +59,7 @@ public final class TerminalRuntime {
         return TerminalAppPolicy.requiredVersion(TerminalProtocol.VERSION,config.optString("minimumVersion"),config.optString("forcedUpdateVersion"));
     }
     private String syncMode(){return appConfig.optString("syncMode","STANDARD");}
-    public String deviceName(){String name=uiProfile.optString("deviceName");if(name.isEmpty())name=presence.deviceName();return name.isEmpty()?"尚未取得平台设备名称，请登录恢复设备授权后重试连接":name;}
+    public String deviceName(){String name=uiProfile.optString("deviceName");if(name.isEmpty())name=presence.deviceName();return name.isEmpty()?"设备名称待登记，请使用景区子账号登录":name;}
     public void checkAppConfig(Done done){configWorker.execute(()->fetchAppConfig(done));}
     private void fetchAppConfig(Done done){
         String origin=configOrigin;if(origin.isEmpty()){if(done!=null)complete(done,"尚未设置平台地址");return;}
@@ -66,9 +67,25 @@ public final class TerminalRuntime {
             if(configClient==null||!origin.equals(configClient.origin()))configClient=new PlatformClient(origin);
             configClient.rateProof(terminalRateProof(origin));
             JSONObject next=configClient.request("/api/terminal/app-config",null);
+            if(!next.has("revision"))throw new IllegalStateException("该地址未返回核验端配置，请核对平台 API 地址");
+            reportPlatformReachability(origin,"平台地址可访问");
             acceptAppConfig(origin,next,true);
-            if(done!=null)complete(done,origin.equals(configOrigin)?null:"平台地址已变化，请重新检查更新");
-        }catch(Exception e){if(done!=null)complete(done,e instanceof PlatformClient.ApiException&&((PlatformClient.ApiException)e).status==404?"当前平台尚未部署APP配置接口，请管理员先更新平台":"APP配置检查失败："+safe(e));}
+            if(done!=null)complete(done,origin.equals(configOrigin)?null:"平台地址已变化，请重新检查");
+        }catch(Exception e){
+            String error=e instanceof PlatformClient.ApiException&&((PlatformClient.ApiException)e).status==404
+                ?"该地址没有核验端配置接口，请核对平台 API 地址"
+                :safe(e);
+            reportPlatformReachability(origin,"平台地址检查未通过："+error);
+            if(done!=null)complete(done,origin.equals(configOrigin)?error:"平台地址已变化，请重新检查");
+        }
+    }
+
+    String platformReachability(){return platformReachability;}
+    boolean platformReachable(){return "平台地址可访问".equals(platformReachability);}
+    private synchronized void reportPlatformReachability(String origin,String message){
+        if(!origin.equals(configOrigin)||platformReachability.equals(message))return;
+        platformReachability=message;
+        main.post(()->{Listener view=listener;if(view!=null)view.communication(presence.status());});
     }
     private String terminalRateProof(String origin){
         JSONObject current=session;
@@ -166,13 +183,8 @@ public final class TerminalRuntime {
     private volatile JSONObject session;
     private volatile JSONObject feedback=new JSONObject();
     private PlatformClient client;
-    // Credentials are kept only for this in-flight login; passwords are never stored.
-    private PendingLogin pendingLogin;
     private volatile boolean signingIn;
-    private static final class PendingLogin {
-        final PlatformClient client;final JSONObject info;final String origin,fingerprint,username;final Done done;
-        PendingLogin(PlatformClient c,JSONObject i,String o,String f,String u,Done d){client=c;info=i;origin=o;fingerprint=f;username=u;done=d;}
-    }
+    private volatile boolean libraryResetPending;
     public boolean signingIn(){return signingIn;}
     private TerminalRuntime(Context context){
         this.context=context;store=new TerminalStore(context);
@@ -212,7 +224,7 @@ public final class TerminalRuntime {
         try{feedback=new JSONObject(store.metadata("feedback","{}"));}
         catch(Exception unreadable){feedback=new JSONObject();}
         hasSession=session!=null;
-        String message=hasSession?"已恢复原账号，正在确认核验条件":"请登录景区子账号，已激活设备将自动恢复算法授权";
+        String message=hasSession?"已恢复原账号，正在同步平台信息":"请登录景区子账号";
         if(hasSession){
             // An older build could save a different address before discovering this session.
             try{
@@ -226,6 +238,7 @@ public final class TerminalRuntime {
         catch(IllegalArgumentException|IllegalStateException e){message=safe(e);}
         sessionRestoreBlock="";
         emit(message);
+        if(hasSession)TerminalLicenseManager.get(context).startIfIdle();
     }
     public String sessionRestoreBlock(){return sessionRestoreBlock;}
     String fingerprint(){
@@ -253,29 +266,43 @@ public final class TerminalRuntime {
         if(hasSession)return "请先完成原账号同步与回执后退出，再修改平台地址";
         return signingIn?"正在登录，请完成后再修改平台地址":"";
     }
-    synchronized void savePlatformOrigin(String origin){
+    void savePlatformOrigin(String origin){savePlatformOrigin(origin,null);}
+    synchronized void savePlatformOrigin(String origin,Done checked){
         String blocked=platformChangeBlock();
         if(!blocked.isEmpty())throw new IllegalStateException(blocked);
         String normalized=TerminalEndpointPolicy.requestOrigin(origin);
-        String device=fingerprint();
         persistPlatformOrigin(normalized);
-        configureConnection(normalized,device);
+        configureConnection(normalized,checked);
     }
     public void attach(Listener value){listener=value;emit(lastStatus);value.communication(presence.status());}
     public void detach(Listener value){if(listener==value)listener=null;pauseCamera();}
-    private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.requestOrigin(origin),fingerprint());}
-    private synchronized void configureConnection(String normalized,String fingerprint){
-        presence.configure(normalized,fingerprint);
-        if(!normalized.equals(configOrigin)){configOrigin=normalized;try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}catch(Exception ignored){appConfig=new JSONObject();}checkAppConfig(null);}
+    private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.requestOrigin(origin),null);}
+    private synchronized void configureConnection(String normalized,Done checked){
+        boolean changed=!normalized.equals(configOrigin);
+        if(changed){
+            configOrigin=normalized;
+            platformReachability="正在检查平台地址";
+            try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}
+            catch(Exception ignored){appConfig=new JSONObject();}
+        }
+        // The public HTTPS check runs even when the device identity is unavailable.
+        if(changed||checked!=null)checkAppConfig(checked);
+        String device;
+        try{device=fingerprint();}
+        catch(IllegalStateException unavailable){device="";}
+        presence.configure(normalized,device);
     }
-    public void sdkAuthorization(String state,String code){presence.sdk(state,"AUTHORIZED".equals(state)?"AUTHORIZED":"UNAUTHORIZED",code);}
+    public void sdkAuthorization(String state){presence.sdk(state,"AUTHORIZED".equals(state)?"MODEL_LOADING":"UNAUTHORIZED");}
+    public void sdkAuthorization(String state,String validLocalCode){presence.sdk(state,"MODEL_LOADING",validLocalCode);}
     public String communicationStatus(){return presence.status();}
     public void retryConnection(){
         if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}
+        checkAppConfig(null);
         presence.retry();if(hasSession)retry();
     }
     public void diagnostics(Stats done){actor.execute(()->{try{
         JSONObject out=presence.diagnostics();
+        out.put("platformReachability",platformReachability()).put("registration",presence.status());
         out.put("deviceName",deviceName()).put("appConfigRevision",appConfig.optLong("revision")).put("syncMode",syncMode()).put("appBlockedReason",appBlockedReason()).put("appVersion",TerminalProtocol.VERSION).put("authorized",authorized).put("hasSession",hasSession)
             .put("loginExpired",loginExpired).put("lastSyncError",lastSyncError).put("sdkReady",libraryReady()).put("modelFailed",libraryFailed()).put("loading",engine.loading())
             .put("algorithmStalled",algorithms.stalled()).put("algorithmStallReason",algorithmStallReason).put("frameAnalysis",engine.diagnostics())
@@ -322,7 +349,7 @@ public final class TerminalRuntime {
         if(active==null)emit("网络已断开，核验已暂停；待确认记录保留");
         else {emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");if(hasSession)retry();}
     }
-    public boolean ready(){return canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&!algorithms.stalled()&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
+    public boolean ready(){return libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     public boolean waitingForDecision(){
         return scanning&&frameQueued.get()&&pendingEvents>0&&ready&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
@@ -336,7 +363,7 @@ public final class TerminalRuntime {
     private volatile long loadedFaces,loadTotal,loadElapsed;
     public boolean accountRequiresExit(){return uiProfile.optBoolean("accountRequiresExit");}
     public JSONObject uiProfile(){try{return new JSONObject(uiProfile.toString());}catch(Exception e){return new JSONObject();}}
-    public boolean libraryReady(){return engine.ready()&&!algorithms.stalled();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
+    public boolean libraryReady(){return authorized&&!libraryResetPending&&engine.ready()&&!algorithms.stalled();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
     public long loadedFaces(){return loadedFaces;} public long loadTotal(){return loadTotal;} public long loadElapsed(){return loadElapsed;}
 
     public void beginSettings(Done done){
@@ -353,8 +380,7 @@ public final class TerminalRuntime {
             settingsOpen=false;ready=false;nextTick=0;emit("算法设置已读取，正在重新同步平台状态；请手动开始核验");tick();
         }catch(Exception e){ready=false;settingsOpen=false;modelFailed=true;failure(e);}});
     }
-    public void authorize(){authorized=true;actor.execute(()->{if(pendingLogin!=null)finishLogin(pendingLogin);nextTick=0;tick();});}
-    public void activationFailed(String error){actor.execute(()->{if(pendingLogin!=null)failLogin(pendingLogin,error);});}
+    public void authorize(){authorized=true;actor.execute(()->{nextTick=0;tick();});}
     public synchronized void pauseCamera(){scanning=false;viewEpoch++;}
     public synchronized boolean startCamera(boolean newRound){
         refreshNetwork();
@@ -380,58 +406,40 @@ public final class TerminalRuntime {
         });
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
-    public synchronized void login(String origin,String fingerprint,String username,String password,Done done){
+    public synchronized void login(String origin,String username,String password,Done done){
         String restoring=sessionRestoreBlock;
         if(!restoring.isEmpty()){complete(done,restoring);return;}
-        if(signingIn){complete(done,"上一笔登录和授权恢复仍在处理中，请等待当前结果");return;}
+        if(signingIn){complete(done,"正在登录，请等待当前结果");return;}
+        if(session==null&&!platformReachable()){
+            complete(done,platformReachability()+"。请先在平台连接设置中保存并检查地址");
+            return;
+        }
         signingIn=true;
         pauseCamera();actor.execute(()->{
           PlatformClient next=null;
           try {
-            if(TerminalLicenseManager.get(context).state().busy())throw new IllegalStateException("正在校验本机算法授权，请等待校验完成后登录");
             if(session!=null&&(!TerminalEndpointPolicy.samePlatform(origin,session.getString("origin"))||!username.equals(session.getString("username"))))throw new IllegalStateException("请先在原账号完成同步退出，再切换账号或平台");
             next=new PlatformClient(origin);
             JSONObject info=next.request("/api/terminal/login",new JSONObject().put("username",username).put("password",password));
             next.token(info.getString("accessToken"));
+            String fingerprint=fingerprint();
             String sessionOrigin=session==null?next.origin():session.getString("origin");
-            PendingLogin job=new PendingLogin(next,info,sessionOrigin,fingerprint,username,done);
-            if(!authorized){
-                String code=TerminalLicenseManager.get(context).savedCode();
-                if(code.isEmpty()){
-                    emit("账号已验证，正在恢复本机算法授权…");
-                    JSONObject restored;
-                    try{restored=next.request("/api/terminal/license/restore",new JSONObject().put("fingerprint",fingerprint));}
-                    catch(PlatformClient.ApiException e){if(e.status==404)throw new IllegalStateException("平台尚未提供算法授权恢复接口，请管理员先更新平台后重新登录");throw e;}
-                    code=restored.getString("license");presence.rememberName(next.origin(),restored.optString("deviceName"));
-                    emit("已找到设备「"+restored.optString("deviceName")+"」的算法授权，正在校验本机授权");
-                }
-                code=TerminalActivationGate.normalizeCode(code);
-                pendingLogin=job;
-                if(!TerminalLicenseManager.get(context).start(code))throw new IllegalStateException("本机算法授权已有校验任务，请等待完成后登录");
-                return;
-            }
-            pendingLogin=job;finishLogin(job);
-          }catch(Exception e){pendingLogin=null;if(next!=null)next.logout();signingIn=false;String error=safe(e);emit(error);complete(done,error);}
-        });
-    }
-    private void failLogin(PendingLogin job,String error){
-        if(pendingLogin!=job)return;pendingLogin=null;job.client.logout();signingIn=false;emit(error);complete(job.done,error);
-    }
-    private void finishLogin(PendingLogin job){
-        if(pendingLogin!=job)return;
-        PlatformClient next=job.client;JSONObject info=job.info;String origin=job.origin,fingerprint=job.fingerprint,username=job.username;
-        try{
-            if(!authorized)throw new IllegalStateException("算法授权尚未通过校验，无法开始核验会话");
-            boolean changingPlatform=!store.libraryBelongsTo(origin);
-            String libraryId=store.libraryIdForBind(origin);
+            boolean changingPlatform=!store.libraryBelongsTo(sessionOrigin);
+            String libraryId=store.libraryIdForBind(sessionOrigin);
             JSONObject binding=next.request("/api/terminal/bind",new JSONObject().put("protocolVersion",2).put("fingerprint",fingerprint).put("appVersion",TerminalProtocol.VERSION).put("libraryId",libraryId));
             if(!"SHARED".equals(binding.optString("libraryMode"))||!libraryId.equals(binding.optString("libraryId"))){throw new IllegalStateException("平台未确认共享人员库，请先更新平台");}
-            binding.put("origin",origin).put("fingerprint",fingerprint).put("username",username).put("accessToken",info.getString("accessToken"));
-            if(changingPlatform)algorithms.call(()->{engine.invalidateLibrary();return null;});
-            session=store.bind(binding);algorithms.offer(gate::reset);hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
+            binding.put("origin",sessionOrigin).put("fingerprint",fingerprint).put("username",username).put("accessToken",info.getString("accessToken"));
+            session=store.bind(binding);
+            if(changingPlatform)libraryResetPending=true;
+            hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
+            algorithms.offer(gate::reset);
             if(changingPlatform)reviewOutcome=new JSONObject();else refreshReview();
-            lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+username+"\n平台信息：等待同步";pendingLogin=null;signingIn=false;presence.retry();emit("账号已登录，正在同步人员与记录");complete(job.done,null);tick();
-        }catch(Exception e){failLogin(job,safe(e));}
+            lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+username+"\n平台信息：等待同步";
+          }catch(Exception e){if(next!=null)next.logout();signingIn=false;String error=safe(e);emit(error);complete(done,error);return;}
+          signingIn=false;presence.retry();emit("账号已登录、设备已登记，正在同步平台信息");complete(done,null);
+          TerminalLicenseManager.get(context).startIfIdle();
+          tick();
+        });
     }
     private void ensureSharedLibrary() throws Exception {
         if("SHARED".equals(session.optString("libraryMode"))){
@@ -447,21 +455,22 @@ public final class TerminalRuntime {
         session=store.bind(binding);platformSynced=false;pendingPeople=true;ready=false;
     }
     private boolean prepare() throws Exception {
-        if(!authorized)throw new IllegalStateException("等待设备激活");
+        if(!authorized)throw new IllegalStateException("算法授权未就绪");
         if(algorithms.stalled())throw new IllegalStateException(algorithmStallReason.isEmpty()?"算法操作已超时，已暂停核验；请重启应用，原账号记录保留":algorithmStallReason);
         if(modelFailed)throw new IllegalStateException("算法加载失败，请重启应用后重试；原账号记录已保留");
+        if(libraryResetPending){algorithms.call(()->{engine.invalidateLibrary();return null;});libraryResetPending=false;}
         if(!engine.ready()){
             try{
                 TerminalFaceEngine.Progress progress=(loaded,total,elapsed)->{loadedFaces=loaded;loadTotal=total;loadElapsed=elapsed;long now=SystemClock.elapsedRealtime();if(loaded==0||loaded==total||now-lastLoadNotice>=500){lastLoadNotice=now;emit("正在加载本地特征："+loaded+" / "+total+"，已用时 "+elapsed/1000+" 秒；无需重新下载照片");}};
                 if(!engine.loading()){
-                    emit("正在初始化领路人脸算法，请稍候");presence.sdk("AUTHORIZED","MODEL_LOADING",null);
+                    emit("正在初始化人脸算法，请稍候");presence.sdk("AUTHORIZED","MODEL_LOADING");
                     algorithms.call(()->{if(!ConfigUtils.isConfigExit(context)||!ConfigUtils.initConfig(context))throw new IllegalStateException("算法配置读取失败");return null;});
                     algorithms.call(()->{engine.init(context,store,progress);return null;});
                 }
                 algorithms.call(()->{engine.restoreBatch(store,progress);return null;});
                 if(!engine.ready())return false;
-                algorithms.call(()->{engine.applySettings();return null;});presence.sdk("AUTHORIZED","READY",null);
-            }catch(Exception|LinkageError e){modelFailed=true;presence.sdk("AUTHORIZED","ERROR",null);throw new IllegalStateException("算法加载失败："+safe(e));}
+                algorithms.call(()->{engine.applySettings();return null;});presence.sdk("AUTHORIZED","READY");
+            }catch(Exception|LinkageError e){modelFailed=true;presence.sdk("AUTHORIZED","ERROR");throw new IllegalStateException("算法加载失败："+safe(e));}
         }
         if(!session.optBoolean("resetDone")){
             if(!"SHARED".equals(session.optString("libraryMode")))algorithms.call(()->{engine.reset(store);return null;});
@@ -715,7 +724,7 @@ public final class TerminalRuntime {
         long connection=networkEpoch;
         pendingEvents=store.pendingCount(session.getString("sessionId"));
         JSONObject request=TerminalProtocol.ref(session).put("appVersion",TerminalProtocol.VERSION)
-            .put("sdkStatus",algorithms.stalled()?"ERROR":engine.ready()?"READY":"MODEL_LOADING").put("localFaces",store.faces()).put("pendingEvents",pendingEvents);
+            .put("sdkStatus",!authorized?"UNAUTHORIZED":libraryFailed()?"ERROR":libraryReady()?"READY":"MODEL_LOADING").put("localFaces",store.faces()).put("pendingEvents",pendingEvents);
         long requestStarted=SystemClock.elapsedRealtime();
         JSONObject result=client.request("/api/terminal/heartbeat",request);
         acceptAppConfig(client.origin(),result.optJSONObject("appConfig"),false);
@@ -748,7 +757,7 @@ public final class TerminalRuntime {
         pendingPeople=result.optLong("pendingSync")>0;
         boolean currentConnection=hasCurrentNetwork(connection);
         readyNetworkEpoch=connection;
-        ready=allowReady&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
+        ready=allowReady&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
         if(!currentConnection&&canValidateRecognitionNetwork())main.post(this::refreshNetwork);
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
@@ -758,16 +767,17 @@ public final class TerminalRuntime {
             +"\n本地已保存特征："+store.faces()+" · 待同步："+result.optLong("pendingPeople")+" · 待回执："+result.optLong("pendingReceipts")
             +"\n待确认入园记录："+pendingEvents
             +"\n人员库："+("SHARED".equals(session.optString("libraryMode"))?"同平台共享 · 换账号保留":"旧版会话库")
-            +"\n领路人脸算法："+(engine.ready()?"已就绪":"加载中")+" · APP："+TerminalProtocol.VERSION
+            +"\n算法授权："+(!authorized?"未就绪":libraryReady()?"已授权 · 人员库已就绪":"已授权 · 正在准备人员库")+" · APP："+TerminalProtocol.VERSION
             +"\n平台状态更新时间："+result.optString("serverTime");
         String stage=TerminalSyncSchedule.stage(ready(),rosterReady,engine.ready(),result.optLong("pendingPeople"),result.optLong("pendingReceipts"),pendingEvents);
         if(!appBlockedReason().isEmpty())stage=appBlockedReason();
         else if(!result.optString("appBlockedReason").isEmpty())stage=result.optString("appBlockedReason");
         else if(!result.optString("accountBlockedReason").isEmpty())stage=result.optString("accountBlockedReason");
+        else if(!authorized)stage="平台信息已同步，算法授权未就绪；可查看人员任务和核验记录";
         else if(!rosterReady&&result.optJSONObject("roster")!=null)stage=result.getJSONObject("roster").optString("message",stage);
         else if(pendingPeople&&"PAUSE_NEW".equals(syncMode()))stage="平台已暂停下发新照片，撤权与回执继续处理；等待管理员恢复人员同步";
         else if(!canValidateRecognitionNetwork())stage=recognitionNetworkBlock();
-        syncStep(ready()?"同步完成":!rosterReady?"等待平台生成人员清单":!engine.ready()?"加载本地特征":pendingPeople?"同步人员及回执":pendingEvents>0?"确认入园记录":"等待平台核验条件确认");
+        syncStep(!authorized?"平台信息已同步，等待算法授权":ready()?"同步完成":!rosterReady?"等待平台生成人员清单":!engine.ready()?"加载本地特征":pendingPeople?"同步人员及回执":pendingEvents>0?"确认入园记录":"等待平台核验条件确认");
         emit(stage);
     }
     public boolean exitingSession(){
@@ -779,14 +789,13 @@ public final class TerminalRuntime {
     private void tick(){
         if(!sessionRestoreBlock.isEmpty()||session==null||signingIn||SystemClock.elapsedRealtime()<nextTick)return;
         boolean sdkWork=authorized&&!settingsOpen;
-        if(!sdkWork&&!exitingSession()&&pendingEvents==0)return;
         boolean failed=false;
         String receiptProblem="";
         try {
             syncStep("上传并确认本机入园记录");
             try{upload();}
             catch(Exception error){
-                failed=true;ready=false;receiptProblem=safe(error);
+                failed=true;ready=false;receiptProblem=TerminalMessages.recoveryGuidance(safe(error));
                 markLoginExpired(error);
                 if(sdkWork&&session.optBoolean("resetDone")&&prepare()){
                     syncStep("处理原会话撤权及人员回执");
@@ -801,17 +810,16 @@ public final class TerminalRuntime {
                 finishDrain();return;
             }
             if("PAUSING".equals(state)){
-                if(!session.optBoolean("resetDone")){
-                    if(!sdkWork){emit("等待设备授权或关闭算法设置，人员库就绪后继续退出");return;}
+                if(!session.optBoolean("resetDone")&&!"SHARED".equals(session.optString("libraryMode"))){
+                    if(!sdkWork){emit("等待算法授权或关闭算法设置，人员库就绪后继续退出");return;}
                     syncStep("完成原账号人员库确认");
                     if(!prepare())return;
                 }
                 syncStep("请求平台确认退出屏障");drain();finishDrain();return;
             }
-            if(!sdkWork)return;
             if(loginExpired){
                 ready=false;
-                if(session.optBoolean("resetDone")&&prepare()){
+                if(sdkWork&&session.optBoolean("resetDone")&&prepare()){
                     syncStep("处理原会话撤权及人员回执");
                     syncPeople(true);
                 }
@@ -819,19 +827,23 @@ public final class TerminalRuntime {
             }
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
             if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(false);}
-            syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR",null);
+            if(!sdkWork)return;
+            syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
             if(syncWorkDue(SystemClock.elapsedRealtime())){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready))heartbeat(true);
             try{store.cleanup(System.currentTimeMillis());lastSyncError="";}
             catch(RuntimeException maintenanceError){
                 lastSyncError="本机历史记录整理未完成，原记录已保留："+safe(maintenanceError);
             }
-        }catch(Exception|LinkageError e){failed=true;ready=false;lastSyncError=safe(e);if(markLoginExpired(e))return;emit("未完成步骤："+syncStep+"\n原因："+safe(e)+"\n本机记录保留，自动重试；重试倒计时见设备诊断，暂不可通行");}
+        }catch(Exception|LinkageError e){
+            failed=true;ready=false;lastSyncError=safe(e);if(markLoginExpired(e))return;
+            emit("未完成步骤："+syncStep+"\n原因："+TerminalMessages.recoveryGuidance(lastSyncError)+"\n本机记录保留，暂不可通行");
+        }
         finally{
             if(!receiptProblem.isEmpty())lastSyncError=receiptProblem;
             syncFailures=failed?Math.min(8,syncFailures+1):0;
             long now=SystemClock.elapsedRealtime();
-            boolean work=session!=null&&(exitingSession()||pendingEvents>0||(!loginExpired&&(!rosterReady||syncWorkDue(now))));
+            boolean work=session!=null&&(exitingSession()||pendingEvents>0||(sdkWork&&!loginExpired&&(!rosterReady||syncWorkDue(now))));
             boolean loading=session!=null&&sdkWork&&engine.loading()&&!modelFailed&&!failed;
             nextTick=now+(loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
                 pendingEvents>0||session==null||!"ACTIVE".equals(session.optString("state"))?"STANDARD":syncMode()));
@@ -921,7 +933,7 @@ public final class TerminalRuntime {
     }
     private void recognitionTimedOut(){
         algorithmStallReason="人脸识别超过15秒未返回，已暂停核验；请在系统应用信息中强行停止后重新打开，原账号和记录保留，不要卸载或清除数据";
-        ready=false;pauseCamera();presence.sdk("AUTHORIZED","ERROR",null);emit(algorithmStallReason);
+        ready=false;pauseCamera();presence.sdk("AUTHORIZED","ERROR");emit(algorithmStallReason);
     }
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
         boolean journaled=false;
