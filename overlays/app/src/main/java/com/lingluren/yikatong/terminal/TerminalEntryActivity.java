@@ -8,6 +8,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.graphics.Color;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.*;
 import android.graphics.drawable.GradientDrawable;
@@ -1293,16 +1294,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout outcome=card(root);
         TerminalIconView badge=new TerminalIconView(this,open?"check":reviewedPass?"record":review?"clock":"alert",tone);
         badge.setBackground(background(tint,0));
-        outcome.addView(badge,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        LinearLayout.LayoutParams badgeSize=new LinearLayout.LayoutParams(dp(44),dp(44));
+        badgeSize.gravity=Gravity.CENTER_HORIZONTAL;
+        outcome.addView(badge,badgeSize);
         String heading=review?"核验结果待确认":reviewedPass?"平台已记录通过":
             "noMatch".equals(type)?"人员不存在":TerminalResultType.title(type);
         TextView title=text(heading,26,tone);
+        title.setGravity(Gravity.CENTER_HORIZONTAL);
         title.setTypeface(null,android.graphics.Typeface.BOLD);
         title.setPadding(0,dp(12),0,0);
         outcome.addView(title,new LinearLayout.LayoutParams(-1,-2));
         String detail=TerminalDecisionText.resultDetail(type,value);
         if(!detail.isEmpty()){
             TextView description=text(detail,16,INK);
+            description.setGravity(Gravity.CENTER_HORIZONTAL);
             description.setPadding(0,dp(8),0,0);
             outcome.addView(description,new LinearLayout.LayoutParams(-1,-2));
         }

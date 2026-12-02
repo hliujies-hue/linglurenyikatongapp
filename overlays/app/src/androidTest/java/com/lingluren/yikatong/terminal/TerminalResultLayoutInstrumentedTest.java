@@ -2,6 +2,7 @@ package com.lingluren.yikatong.terminal;
 
 import android.content.Intent;
 import android.test.InstrumentationTestCase;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -24,6 +25,7 @@ public final class TerminalResultLayoutInstrumentedTest extends InstrumentationT
             render(activity,TerminalDecisionText.describe(false,"NO_MATCH","人员不存在"),"noMatch",confirmed);
             View root=activity.getWindow().getDecorView();
             assertEquals(1,countLabel(root,"人员不存在"));
+            assertCenteredOutcome(root,"人员不存在","本机未匹配到这位游客。");
             assertEquals(1,countLabel(root,"平台已确认"));
             assertEquals(0,countContaining(root,"上一笔"));
             assertEquals(1,countContaining(root,"已录入且人员同步完成"));
@@ -33,6 +35,7 @@ public final class TerminalResultLayoutInstrumentedTest extends InstrumentationT
             render(activity,"","review",pending);
             root=activity.getWindow().getDecorView();
             assertEquals(1,countLabel(root,"核验结果待确认"));
+            assertCenteredOutcome(root,"核验结果待确认",TerminalDecisionText.resultDetail("review",""));
             assertEquals(1,countLabel(root,"等待平台确认"));
             assertEquals(1,countContaining(root,"请勿让同一位游客重复刷脸"));
             assertEquals(1,countLabel(root,"查看本次结果"));
@@ -53,6 +56,31 @@ public final class TerminalResultLayoutInstrumentedTest extends InstrumentationT
             }catch(ReflectiveOperationException e){throw new AssertionError(e);}
         });
         getInstrumentation().waitForIdleSync();
+    }
+
+    private void assertCenteredOutcome(View root,String heading,String detail){
+        TextView title=findLabel(root,heading);
+        TextView description=findLabel(root,detail);
+        assertNotNull(title);
+        assertNotNull(description);
+        assertEquals(Gravity.CENTER_HORIZONTAL,title.getGravity()&Gravity.HORIZONTAL_GRAVITY_MASK);
+        assertEquals(Gravity.CENTER_HORIZONTAL,description.getGravity()&Gravity.HORIZONTAL_GRAVITY_MASK);
+        LinearLayout outcome=(LinearLayout)title.getParent();
+        View icon=outcome.getChildAt(0);
+        assertTrue(icon instanceof TerminalIconView);
+        assertTrue("result icon is off center",Math.abs(icon.getLeft()+icon.getRight()-outcome.getWidth())<=1);
+    }
+
+    private TextView findLabel(View view,String label){
+        if(view instanceof TextView&&label.contentEquals(((TextView)view).getText()))return (TextView)view;
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++){
+                TextView result=findLabel(group.getChildAt(i),label);
+                if(result!=null)return result;
+            }
+        }
+        return null;
     }
 
     private void assertStickyActions(TerminalEntryActivity activity,View root) throws Exception {
