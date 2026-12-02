@@ -881,13 +881,16 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             return;
         }
         boolean unreadable=review.optBoolean("localPayloadUnreadable");
-        String details=unreadable?"原核验记录无法读取，请联系管理员核对。":result.isEmpty()?"正在等待平台确认，请先不要让同一游客重复刷脸。":
+        boolean confirmedReceiptUnreadable=review.optBoolean("localReceiptUnreadable")&&review.optBoolean("previouslyConfirmed");
+        String details=unreadable?"原核验记录无法读取，请联系管理员核对。":
+            confirmedReceiptUnreadable?"本机回执无法读取，请联系管理员通过原设备备份恢复后核对平台回执。":
+            result.isEmpty()?"正在等待平台确认，请先不要让同一游客重复刷脸。":
             "PASS".equals(result)?"平台已记为核验通过，可能已计入次数。请核对现场情况后再处理。":
                 "DEVICE_CLOCK_INVALID".equals(review.optString("reason"))?"旧记录的设备时间异常，平台已补存为未通过。核对后可重新核验。":
                     "平台确认本次未通过。核对后可重新核验。";
         TerminalDialogBuilder builder=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()));
         builder.setTitle("上一笔核验结果").setMessage(details+"\n记录编号 "+event).setNegativeButton("关闭",null);
-        if(!unreadable&&result.isEmpty())builder.setPositiveButton("重试同步",(d,w)->runtime.retry());
+        if(!unreadable&&!confirmedReceiptUnreadable&&result.isEmpty())builder.setPositiveButton("重试同步",(d,w)->runtime.retry());
         if(!result.isEmpty())builder.setPositiveButton("已核对",(d,w)->finishResultReview(review,true));
         builder.show();
     }

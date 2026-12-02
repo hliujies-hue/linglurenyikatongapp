@@ -222,7 +222,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
     JSONObject review(String sessionId) throws Exception {
         String id=metadata("event_review:"+sessionId,"");
         if(id.isEmpty())return new JSONObject();
-        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response_result,response_reason,confirmed_at,recovery_lookup,response FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
+        try(Cursor row=getReadableDatabase().rawQuery("SELECT payload,response,confirmed_at,recovery_lookup FROM events WHERE session_id=? AND event_id=?",new String[]{sessionId,id})){
             JSONObject review=new JSONObject().put("eventId",id);
             if(!row.moveToFirst())return review.put("localPayloadUnreadable",true);
             JSONObject event;
@@ -234,16 +234,13 @@ public final class TerminalStore extends SQLiteOpenHelper {
             String failure=event.optString("failure");
             review.put("occurredAt",event.optString("occurredAt")).put("matchedFace",event.optLong("userId")>0)
                 .put("localDenial","NO_MATCH".equals(failure)||"LIVENESS_FAILED".equals(failure));
-            if(row.getInt(4)!=0)return review;
-            if(!row.isNull(5)){
-                try{
-                    JSONObject response=new JSONObject(crypto.open(row.getString(5),"response"));
-                    TerminalProtocol.validateReceipt(event,response);
-                    review.put("displayText",response.optString("displayText"));
-                }catch(Exception unreadable){/* The indexed outcome still identifies the original result. */}
+            if(row.getInt(3)!=0||row.isNull(1))return review;
+            JSONObject response=storedReceipt(event,row.getString(1));
+            if(response==null){
+                return review.put("localReceiptUnreadable",true).put("previouslyConfirmed",!row.isNull(2));
             }
-            return review.put("result",row.getString(1)).put("reason",row.getString(2))
-                .put("persisted",!row.isNull(1)).put("confirmed",!row.isNull(3));
+            return review.put("result",response.getString("result")).put("reason",response.optString("reason"))
+                .put("displayText",response.optString("displayText")).put("persisted",true).put("confirmed",!row.isNull(2));
         }
     }
     public List<JSONObject> pending(String id) throws Exception {return pending(id,0);}
@@ -260,9 +257,10 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 }
                 if(c.getInt(6)!=0){
                     event.put("localReceiptLookup",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
-                }else if(!c.isNull(3)){
-                    try{event.put("savedResponse",new JSONObject(crypto.open(c.getString(3),"response")));}
-                    catch(Exception unreadable){
+                }else if(!c.isNull(3)||!c.isNull(4)&&!c.getString(4).isEmpty()){
+                    JSONObject response=storedReceipt(event,c.getString(3));
+                    if(response!=null)event.put("savedResponse",response);
+                    else{
                         event.put("localReceiptUnreadable",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
                     }
                 }
@@ -399,7 +397,8 @@ public final class TerminalStore extends SQLiteOpenHelper {
                         String original=readEventJSON(existing.getString(1),"payload");
                         if(!eventId.equals(existing.getString(0))||(original!=null&&!payload.equals(original)))
                             throw new IllegalStateException("备份与现有记录冲突，未覆盖原记录");
-                        if(original!=null)continue;
+                        boolean hadReceipt=!existing.isNull(2)||!existing.isNull(5)||(!existing.isNull(3)&&!existing.getString(3).isEmpty());
+                        if(original!=null&&(existing.getInt(6)!=0||!hadReceipt||storedReceipt(event,existing.getString(2))!=null))continue;
                         archiveDamagedRecord(db,existing,id,seq,eventId);
                         ContentValues repair=new ContentValues();
                         repair.put("payload",seal(payload,"payload"));
@@ -445,41 +444,45 @@ public final class TerminalStore extends SQLiteOpenHelper {
         java.util.Calendar day=java.util.Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai"));
         day.set(java.util.Calendar.HOUR_OF_DAY,0);day.set(java.util.Calendar.MINUTE,0);day.set(java.util.Calendar.SECOND,0);day.set(java.util.Calendar.MILLISECOND,0);
         JSONObject data=new JSONObject().put("localFaces",faces()).put("pending",pendingCount(sessionID));
-        // Non-identifying result codes are indexed separately from encrypted receipts.
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT COUNT(*),"
-            +"COALESCE(SUM(response IS NOT NULL AND recovery_lookup=0 AND response_result='PASS'),0),"
-            +"COALESCE(SUM(response IS NULL OR recovery_lookup<>0),0),"
-            +"COALESCE(SUM(response IS NOT NULL AND recovery_lookup=0 AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')),0)"
-            +" FROM events WHERE session_id=? AND created_at>=?",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
-            c.moveToFirst();data.put("today",c.getLong(0)).put("passed",c.getLong(1)).put("awaiting",c.getLong(2)).put("notEffective",c.getLong(3)).put("denied",c.getLong(0)-c.getLong(1)-c.getLong(2)-c.getLong(3));
-        }
+        long today=0,passed=0,awaiting=0,notEffective=0,denied=0;
         java.util.HashSet<Long> pendingPeople=new java.util.HashSet<>();
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM events WHERE session_id=? AND created_at>=? AND response IS NOT NULL AND recovery_lookup=0 AND COALESCE(response_result,'')<>'PASS' AND response_reason IN ('NOT_EFFECTIVE','NOT_YET_EFFECTIVE')",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response,recovery_lookup FROM events WHERE session_id=? AND created_at>=?",new String[]{sessionID,Long.toString(day.getTimeInMillis())})){
             while(c.moveToNext()){
-                JSONObject event=dashboardEvent(c.getString(0),"payload");
-                if(event!=null&&event.optLong("userId")>0)pendingPeople.add(event.optLong("userId"));
+                today++;
+                if(c.getInt(2)!=0||c.isNull(1)){awaiting++;continue;}
+                JSONObject event=storedEvent(c.getString(0));
+                JSONObject reply=storedReceipt(event,c.getString(1));
+                if(reply==null){awaiting++;continue;}
+                if("PASS".equals(reply.optString("result")))passed++;
+                else if(notEffective(reply.optString("reason"))){
+                    notEffective++;
+                    long user=event.optLong("userId");
+                    if(user>0)pendingPeople.add(user);
+                }else denied++;
             }
         }
-        data.put("notEffectivePeople",pendingPeople.size());
+        data.put("today",today).put("passed",passed).put("awaiting",awaiting).put("notEffective",notEffective)
+            .put("denied",denied).put("notEffectivePeople",pendingPeople.size());
         java.util.HashSet<String> shownPending=new java.util.HashSet<>();
         org.json.JSONArray items=new org.json.JSONArray();
         SimpleDateFormat format=new SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA);format.setTimeZone(day.getTimeZone());
         try(Cursor c=getReadableDatabase().rawQuery("SELECT payload,response,confirmed_at,created_at,recovery_lookup FROM events WHERE session_id=? ORDER BY sequence DESC",new String[]{sessionID})){
             while(items.length()<20 && c.moveToNext()){
                 boolean needsLookup=c.getInt(4)!=0;
-                JSONObject row=new JSONObject().put("time",format.format(new Date(c.getLong(3)))).put("confirmed",!needsLookup&&!c.isNull(2));
+                JSONObject row=new JSONObject().put("time",format.format(new Date(c.getLong(3)))).put("confirmed",false);
                 if(needsLookup)row.put("text","等待核对原平台回执");
                 else if(c.isNull(1))row.put("text","等待平台处理 / 补传");
                 else {
-                    JSONObject reply=dashboardEvent(c.getString(1),"response"),event=dashboardEvent(c.getString(0),"payload");
-                    if(reply==null||event==null){
+                    JSONObject event=storedEvent(c.getString(0)),reply=storedReceipt(event,c.getString(1));
+                    if(reply==null){
                         items.put(row.put("text","本机记录暂不可读，请联系管理员核对"));
                         continue;
                     }
                     String reason=reply.optString("reason");long user=event.optLong("userId");
                     String dayKey=Long.toString((c.getLong(3)+8L*60*60*1000)/(24L*60*60*1000));
-                    if(user>0 && !c.isNull(2) && ("NOT_EFFECTIVE".equals(reason)||"NOT_YET_EFFECTIVE".equals(reason)) && !shownPending.add(dayKey+":"+user))continue;
-                    row.put("pass","PASS".equals(reply.optString("result"))).put("title",TerminalResultType.title(TerminalResultType.of(reply.optString("result"),reply.optString("reason"),false)));
+                    if(user>0 && !c.isNull(2) && notEffective(reason) && !shownPending.add(dayKey+":"+user))continue;
+                    row.put("confirmed",!c.isNull(2)).put("pass","PASS".equals(reply.optString("result")))
+                        .put("title",TerminalResultType.title(TerminalResultType.of(reply.optString("result"),reason,false)));
                     row.put("text","PASS".equals(reply.optString("result"))?"平台记录：核验通过":TerminalDecisionText.describe(event.optLong("userId")>0,reply.optString("reason"),reply.optString("displayText","未放行")));
                 }
                 items.put(row);
@@ -487,9 +490,21 @@ public final class TerminalStore extends SQLiteOpenHelper {
         }
         return data.put("items",items);
     }
-    private JSONObject dashboardEvent(String sealed,String field){
-        try{return new JSONObject(crypto.open(sealed,field));}
+    private static boolean notEffective(String reason){
+        return "NOT_EFFECTIVE".equals(reason)||"NOT_YET_EFFECTIVE".equals(reason);
+    }
+    private JSONObject storedEvent(String sealed){
+        try{return new JSONObject(crypto.open(sealed,"payload"));}
         catch(IllegalStateException|org.json.JSONException unreadable){return null;}
+    }
+    private JSONObject storedReceipt(JSONObject event,String sealed){
+        if(event==null||sealed==null)return null;
+        try{
+            JSONObject reply=new JSONObject(crypto.open(sealed,"response"));
+            TerminalProtocol.validateReceipt(event,reply);
+            String result=reply.optString("result");
+            return "PASS".equals(result)||"DENY".equals(result)||"DENIED".equals(result)?reply:null;
+        }catch(Exception unreadable){return null;}
     }
     public byte[] faceFeature(long user,String hash){
         try(Cursor c=getReadableDatabase().rawQuery("SELECT feature FROM faces WHERE user_id=? AND target_hash=?",new String[]{Long.toString(user),hash})){

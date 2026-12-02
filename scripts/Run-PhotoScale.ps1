@@ -66,7 +66,7 @@ try {
  }
  Adb @('get-state') | Out-Host
  $installed=(Adb @('shell','dumpsys','package',$package)) -join "`n"
- if($installed -notmatch 'versionCode=(136|137|138|139|140|141|142|143|144|145|146|147|148|149|150|151|152|153|154|155|156|157|158|159|160|161|162|163|164|165|166|167|168)\b'){throw 'Production versionCode 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167 or 168 required; no production APK will be installed'}
+ if($installed -notmatch 'versionCode=(136|137|138|139|140|141|142|143|144|145|146|147|148|149|150|151|152|153|154|155|156|157|158|159|160|161|162|163|164|165|166|167|168|169)\b'){throw 'Production versionCode 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168 or 169 required; no production APK will be installed'}
  & (Join-Path $PSScriptRoot 'Test-NativeScale.ps1') -PrepareOnly
  $apk=Join-Path (Split-Path $PSScriptRoot -Parent) 'demo-work\app\build\outputs\apk\androidTest\release\app-release-androidTest.apk'
  Adb @('install','-r',$apk) | Out-Host
