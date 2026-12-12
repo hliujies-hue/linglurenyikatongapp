@@ -16,6 +16,7 @@ methods = (
     + source[source.index("    private final AtomicBoolean manualAckQueued"):source.index("    public JSONObject outcome(")]
     + source[source.index("    private void cleanupConfirmedRecords("):source.index("    private volatile long eventRevision")]
     + source[source.index("    public void recordBackup("):source.index("    public void today(")]
+    + source[source.index("    String recordScope()"):source.index("    public void records(")]
 )
 harness = r'''
 package com.lingluren.yikatong.terminal;
@@ -100,8 +101,10 @@ public class ReceiptRecoveryTest {
         long recoveryDelayMs;
         final List<Long> askedForAck=new ArrayList<>();
         int summaryReads,recentReads;
+        Runnable duringRecent;
         JSONObject recentRecords(String from){
             recentReads++;
+            if(duringRecent!=null)duringRecent.run();
             return new JSONObject().put("day",from);
         }
         void logout(){}
@@ -512,6 +515,36 @@ public class ReceiptRecoveryTest {
         SystemClock.now+=15000;
         home.todayCache.load(client,"another",false);home.recentCache.load(client,"another",true);
         check(client.summaryReads==5&&client.recentReads==5,"stale data across day, ACK, session or TTL");
+        home.networkEpoch++;
+        home.todayCache.load(client,"another",false);home.recentCache.load(client,"another",true);
+        home.uiProfile.put("scenicId",9L);
+        home.todayCache.load(client,"another",false);home.recentCache.load(client,"another",true);
+        check(client.summaryReads==7&&client.recentReads==7,"reused another connection or scenic scope");
+        home.session.put("generation",2L);
+        client.duringRecent=()->home.networkEpoch++;
+        try{home.recentCache.load(client,"original",true);throw new AssertionError("old connection filled cache");}
+        catch(IllegalStateException changed){}
+        client.duringRecent=null;
+        home.recentCache.load(client,"original",true);
+        check(client.recentReads==9,"handover did not get fresh records");
+        client.loseAck=true;
+        String originalScope=home.recordScope();
+        try{home.upload();throw new AssertionError("lost first ACK swallowed");}
+        catch(java.io.IOException expected){}
+        String waitingScope=home.recordScope();
+        check(!originalScope.equals(waitingScope)&&store.saved!=null&&!store.confirmed,"new durable receipt did not invalidate scope");
+        for(int i=0;i<20;i++){
+            try{home.upload();throw new AssertionError("lost retry swallowed");}
+            catch(java.io.IOException expected){}
+            home.recentCache.load(client,"original",true);
+        }
+        check(waitingScope.equals(home.recordScope())&&client.recentReads==10&&client.uploads==1&&!store.confirmed,
+            "failed retries repeatedly dropped recent cache or acknowledged the record");
+        client.loseAck=false;
+        home.upload();
+        home.recentCache.load(client,"original",true);
+        check(store.confirmed&&!waitingScope.equals(home.recordScope())&&client.recentReads==11&&client.uploads==1,
+            "successful ACK did not refresh records inside cache TTL");
         home.actor.shutdownNow();
         System.out.println("PASS: original receipt recovery, ACK retry, archived reviews, damaged rows, expired-session restore, platform day, report cache and heartbeat without SDK");
     }

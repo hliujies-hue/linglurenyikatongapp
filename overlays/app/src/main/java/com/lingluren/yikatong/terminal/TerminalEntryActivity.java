@@ -941,47 +941,70 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         final int version=pageVersion;
         refreshHomeStatistics=new Runnable(){
             private boolean loading,reading;
-            private String recentKey="";
+            private String displayedScope="",wantedKey="",recentKey="";
             private long nextRead;
-            private void refreshRecent(String key){
-                if(reading||(key.equals(recentKey)&&SystemClock.elapsedRealtime()<nextRead))return;
+            private void schedule(){
+                main.removeCallbacks(this);main.postDelayed(this,16000);
+            }
+            private void refreshRecent(String requestScope,String key){
+                wantedKey=key;
+                long started=SystemClock.elapsedRealtime();
+                if(reading||(key.equals(recentKey)&&started<nextRead))return;
                 reading=true;
                 runtime.recentRecords((data,error)->{
                     reading=false;
-                    if(destroyed||pageVersion!=version||!foreground)return;
+                    if(destroyed||pageVersion!=version||!foreground||!key.equals(wantedKey)
+                            ||!requestScope.equals(runtime.recordScope()))return;
                     recent.removeAllViews();
-                    if(error!=null||data==null){
+                    JSONArray rows=data==null?null:data.optJSONArray("items");
+                    if(error!=null||rows==null){
+                        recentKey="";
                         recent.addView(text("暂时无法读取记录，稍后自动重试",15,ALERT));return;
                     }
-                    recentKey=key;nextRead=SystemClock.elapsedRealtime()+120000;
-                    JSONArray rows=data.optJSONArray("items");
-                    if(rows==null||rows.length()==0)recent.addView(text("今日暂无平台核验记录",15,MUTED));
+                    boolean pending=false;
+                    if(rows.length()==0)recent.addView(text("今日暂无平台核验记录",15,MUTED));
                     else for(int i=0;i<Math.min(3,rows.length());i++){
-                        JSONObject item=rows.optJSONObject(i);if(item!=null)recordRow(recent,item);
+                        JSONObject item=rows.optJSONObject(i);
+                        if(item==null)continue;
+                        if(item.has("confirmed")&&!item.optBoolean("confirmed"))pending=true;
+                        recordRow(recent,item);
                     }
+                    // Another device can confirm a row without changing today's totals.
+                    // Use the next ordinary poll while pending, never a separate timer.
+                    recentKey=key;nextRead=pending?started+15000:SystemClock.elapsedRealtime()+120000;
                 });
             }
             public void run(){
                 if(destroyed||pageVersion!=version||!foreground||loading)return;
+                String requestScope=runtime.recordScope();
+                if(!requestScope.equals(displayedScope)||requestScope.isEmpty()){
+                    displayedScope=requestScope;recentKey=wantedKey="";
+                    for(TextView value:values)value.setText("—");
+                    scope.setText(requestScope.isEmpty()?"请先验证账号":"正在读取景区共享统计…");
+                    recent.removeAllViews();
+                    recent.addView(text(requestScope.isEmpty()?"登录后可查看记录":"正在读取记录…",15,MUTED));
+                }
+                if(requestScope.isEmpty()){schedule();return;}
                 loading=true;
                 runtime.today((data,error)->{
                     loading=false;
                     if(destroyed||pageVersion!=version||!foreground)return;
+                    schedule();
+                    if(!requestScope.equals(runtime.recordScope()))return;
                     JSONObject counts=data==null?null:data.optJSONObject("counts");
                     if(error!=null||counts==null){
                         for(TextView value:values)value.setText("—");
                         scope.setText(error!=null?"统计暂不可用，稍后自动重试":"统计格式不匹配，请更新平台");
-                        recent.removeAllViews();recent.addView(text("记录暂未刷新，可点击下方查看全部",15,MUTED));recentKey="";
+                        recent.removeAllViews();recent.addView(text("记录暂未刷新，可点击下方查看全部",15,MUTED));recentKey=wantedKey="";
                     }else{
                         String date=data.optString("date",runtime.platformDay());
-                        String key=date;
+                        String key=requestScope+"\n"+date;
                         for(int i=0;i<4;i++){
                             String value=String.valueOf(counts.optLong(keys[i]));
                             values[i].setText(value);key+="/"+value;
                         }
-                        scope.setText(date+"  ·  同景区设备共享");refreshRecent(key);
+                        scope.setText(date+"  ·  同景区设备共享");refreshRecent(requestScope,key);
                     }
-                    main.removeCallbacks(this);main.postDelayed(this,16000);
                 });
             }
         };if(foreground)refreshHomeStatistics.run();

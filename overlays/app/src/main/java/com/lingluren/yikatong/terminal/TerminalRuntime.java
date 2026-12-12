@@ -753,11 +753,13 @@ public final class TerminalRuntime {
             result=readOriginalReceipt(event,resultCode,reason);
             if(!archived&&"PASS".equals(result.optString("result"))&&!hasReview())store.requireReview(currentSessionId(),event.getString("eventId"));
             store.receipt(event,result);
+            eventRevision++;
         }else if(result==null){
             result=client.request("/api/terminal/recovery/events",event);
             TerminalProtocol.validateReceipt(event,result);
             if("PASS".equals(result.optString("result"))&&!hasReview())store.requireReview(currentSessionId(),event.getString("eventId"));
             store.receipt(event,result);
+            eventRevision++;
         }
         refreshReview();
         rememberRecoveredOutcome(event,result);
@@ -766,6 +768,7 @@ public final class TerminalRuntime {
             if(error.code!=PlatformClient.ApiException.RECEIPT_MISMATCH)throw error;
             JSONObject original=readOriginalReceipt(event,result.optString("result"),result.optString("reason"));
             store.receipt(event,original);
+            eventRevision++;
             rememberRecoveredOutcome(event,original);
             acknowledge(event,original);
         }
@@ -782,12 +785,13 @@ public final class TerminalRuntime {
         return original;
     }
     private void rememberRecoveredOutcome(JSONObject event,JSONObject result) throws Exception {
+        // Replaying an already saved receipt may repeatedly fail on a weak link.
+        // Invalidate reports only when a receipt or its confirmation is persisted.
         if(event.optString("eventId").equals(latestOutcome.optString("eventId"))){
             latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
                     .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
             emit(lastStatus);
         }
-        eventRevision++;
     }
     private boolean syncWorkDue(long now){
         return pendingPeople&&(!"PAUSE_NEW".equals(syncMode())||!"ACTIVE".equals(session.optString("state"))||now>=pausedSyncProbeAt);
@@ -1212,17 +1216,19 @@ public final class TerminalRuntime {
         return TerminalPlatformClock.day(now,subtractDays);
     }
     // Only touched on the serial reporting worker. Queued duplicate reads share a
-    // short-lived snapshot, never across identities, platform days or new receipts.
+    // short-lived snapshot under the same scope as the visible records.
     private final class HomeCache {
-        String sessionId="",day="",payload;
-        long revision,loadedAt;
+        String sessionId="",scope="",payload;
+        long loadedAt;
         JSONObject load(PlatformClient connection,String id,boolean recent) throws Exception {
-            long now=SystemClock.elapsedRealtime(),currentRevision=eventRevision;
-            String currentDay=platformDay();
-            if(payload==null||!id.equals(sessionId)||!currentDay.equals(day)||currentRevision!=revision||now-loadedAt>=15000){
+            long now=SystemClock.elapsedRealtime();
+            String currentDay=platformDay(),currentScope=recordScope(currentDay);
+            if(currentScope.isEmpty())throw new IllegalStateException("请重新验证账号");
+            if(payload==null||!id.equals(sessionId)||!currentScope.equals(scope)||now-loadedAt>=15000){
                 JSONObject result=recent?connection.recentRecords(currentDay):connection.request("/api/terminal/today",null);
+                if(!currentScope.equals(recordScope()))throw new IllegalStateException("记录范围已变化，请稍后重试");
                 payload=result.toString();
-                sessionId=id;day=currentDay;revision=currentRevision;loadedAt=now;
+                sessionId=id;scope=currentScope;loadedAt=now;
                 return result;
             }
             return new JSONObject(payload);
@@ -1309,10 +1315,13 @@ public final class TerminalRuntime {
         main.post(()->done.done(result,null));
     }catch(Exception e){main.post(()->done.done(null,safe(e)));}});}
     String recordScope(){
+        return recordScope(platformDay());
+    }
+    private String recordScope(String day){
         JSONObject current=session;
         if(current==null||loginExpired)return "";
         return current.optString("origin")+"\n"+current.optString("sessionId")+"\n"+current.optLong("generation")
-            +"\n"+uiProfile.optLong("scenicId")+"\n"+platformDay()+"\n"+eventRevision+"\n"+networkEpoch;
+            +"\n"+uiProfile.optLong("scenicId")+"\n"+day+"\n"+eventRevision+"\n"+networkEpoch;
     }
     public void records(String from,String to,String result,String receipt,String search,long scenic,int page,String summaryKey,Stats done){
         readPlatform(done,(connection,id)->connection.records(from,to,result,receipt,search,scenic,page,summaryKey));

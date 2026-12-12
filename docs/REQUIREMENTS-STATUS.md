@@ -1023,3 +1023,11 @@ a80fde4 真机编译成功，但 native self-query 进程 SIGSEGV。用户 crash
 - Android 基线 `9319ae2c35a88c22fc949913ecec23967dbcc810`，同一主线交付 YKT-125 至 YKT-131 的核验端变动。平台基线 `34b09fe55de07cb523b8ef0cdf5eea50a6088cdb`。上线先更新平台，再发布原签名安装包。保留算法授权、业务数据及未确认记录，不卸载、不重置、不提高强制升级门槛。
 - `TerminalRecordPages.java`、`TerminalEntryActivity.java`、`tests/test_record_pages.py`。翻页期间同范围摘要跨过 60 秒，沿原筛选和页码只去掉 summaryKey 重查一次。账号、会话、日期、网络、筛选或页码已改变时不回填旧响应。迟到拒照、真实清理回执与有效账号试算由平台同步修复。
 - 原签名 release 186，`0.7.67-record-refresh`，90,236,347 字节，SHA-256 `92ec37c4787079bbc07a894a3ea53476242eced26bd471eda74f111e34371f9e`。正式证书与 185 一致，v1/v2、双 ABI、58 个 overlay 文件比对、18 项 Python 与 16 项 Java 主机检查通过。Lint 零错误、424 项警告，验签 22 条 META-INF 提示。Gradle 单元测试 NO-SOURCE。未完成真机安装、SDK 换图、现场弱网与原机升级实测。提交时平台和下载链接待发布验证。
+
+## YKT-132 首页最近核验记录与回执刷新（2026-12-12）
+
+- 03 以 APP 主线 `32f6c779e9801458db711c0c2b0b202e517a63f0` 为基线。首页首次显示“等待平台确认”后，补传确认可以不改变当天四项统计。原先页面只按日期和统计数限频，最长 120 秒仍会显示旧状态。
+- `TerminalEntryActivity.java` 和 `TerminalRuntime.java` 的首页缓存都核对平台、账号会话与代次、景区、平台日期、回执版本和网络。新回执落盘或确认成功后，下一次首页刷新即使统计数不变也重新读取最近 3 条。重试同一已保存回执失败时不反复使缓存失效。最近 3 条仍有待确认项时，沿用每 16 秒一次的首页刷新检查，无额外定时器。全部确认且范围和统计不变时保留 120 秒限频。页面隐藏时暂停刷新，丢弃范围或页面变化前的成功和失败回调。
+- `tests/test_home_receipts.py` 执行实际首页刷新逻辑，模拟 30 次快速恢复前台、统计不变时本机确认、其他设备确认、迟到响应、账号和网络切换。待确认时连续恢复仅触发 1 次列表读取，全部确认后连续 7 轮不再读列表。扩展 `tests/test_receipt_recovery.py` 验证弱网重复丢失 20 次确认响应，只补传 1 次原事件，成功确认后立即使缓存失效。19 项 Python、16 项 Java 主机检查通过，包括原会话重试和离线暂停核验。未测真机请求耗时及响应字节。
+- `overlays/app/build.gradle` 和 `TerminalProtocol.java` 同步为 187 / `0.7.68-home-receipts`。本地原签名离线 release 共 90,236,876 字节，SHA-256 `7894c5158b47e08d2d2b5fdf8efa957234939f80ee9a2d3b4685d93ca4b58324`。v1/v2 通过，证书与 186 一致，最低 API 21，包含 arm64-v8a 和 armeabi-v7a，未请求 READ_PHONE_STATE。58 个 overlay 与实际构建目录逐一核对一致。Lint 0 错误、424 项警告，验签 22 条 META-INF 提示，Gradle 单元测试无测试源。
+- 本轮仅改 APP。本地构建时尚未提交、发布或安装，未改签名、SDK 授权和未确认记录。待原机覆盖升级后实测弱网断线、恢复补传、共享设备回执刷新和退出切换。
