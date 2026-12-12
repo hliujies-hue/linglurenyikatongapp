@@ -17,6 +17,9 @@ import java.util.TimeZone;
 
 /** Private, durable session journal. UI exposes current-session outcomes only, without identities or photographs. */
 public final class TerminalStore extends SQLiteOpenHelper {
+    // Both modes require lookup-only reconciliation. A completed archive must not
+    // manufacture a fresh on-site review when a historical PASS is looked up.
+    private static final int LOOKUP_RECEIPT=1,LOOKUP_ARCHIVE=2;
     interface MigrationListener {void progress(String table,long migrated);}
     private MigrationListener migration;
     void migrationListener(MigrationListener listener){migration=listener;}
@@ -46,6 +49,8 @@ public final class TerminalStore extends SQLiteOpenHelper {
     }
     @Override public void onOpen(SQLiteDatabase db){
         super.onOpen(db);
+        // Older databases can predate the pending index even after a schema migration.
+        db.execSQL("CREATE INDEX IF NOT EXISTS event_pending ON events(session_id,confirmed_at,sequence)");
         db.execSQL("CREATE TABLE IF NOT EXISTS crypto_state(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
         boolean existing=DatabaseUtils.longForQuery(db,"SELECT COUNT(*) FROM crypto_state WHERE name='key'",null)>0;
         crypto.initialize(existing);
@@ -168,14 +173,14 @@ public final class TerminalStore extends SQLiteOpenHelper {
             db.setTransactionSuccessful();return bound;
         }finally{db.endTransaction();}
     }
-    public void updateAccessToken(String sessionId,String token) throws Exception {
+    public void updateAccessToken(String sessionId,String token,String account) throws Exception {
         if(token==null||token.isEmpty())throw new IllegalArgumentException("平台未返回登录凭证");
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
         try {
             JSONObject current=active();
             if(current==null||!sessionId.equals(current.getString("sessionId")))throw new IllegalStateException("账号会话已变更，请重新打开验证窗口");
-            // Only replace the encrypted bearer credential. Never bind, reset or replace the journal.
-            current.put("accessToken",token);
+            // Keep the authenticated spelling and credential together. Do not rebind or reset the journal.
+            current.put("accessToken",token).put("username",account);
             ContentValues values=new ContentValues();values.put("snapshot",seal(current.toString(),"snapshot"));
             if(db.update("sessions",values,"id=?",new String[]{sessionId})!=1)throw new IllegalStateException("登录凭证保存失败");
             db.setTransactionSuccessful();
@@ -202,7 +207,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 throw new IllegalStateException("请先查看上一笔核验结果");
             long sequence=session.getLong("lastSequence")+1;
             if(sequence>1000000000L)throw new IllegalStateException("记录序号已达上限，请完成同步后重新登录");
-            long now=System.currentTimeMillis();SimpleDateFormat fmt=new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",Locale.US);fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+            long now=occurredAt;SimpleDateFormat fmt=new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",Locale.US);fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
             JSONObject out=TerminalProtocol.ref(session).put("sequence",sequence).put("eventId",UUID.randomUUID().toString()).put("userId",userId).put("occurredAt",fmt.format(new Date(occurredAt))).put("failure",failure);
             ContentValues v=new ContentValues();v.put("session_id",session.getString("sessionId"));v.put("sequence",sequence);v.put("event_id",out.getString("eventId"));v.put("payload",seal(out.toString(),"payload"));v.put("created_at",now);db.insertOrThrow("events",null,v);
             if(presentResult||"PLATFORM_TIMEOUT".equals(failure))requireReview(sessionId,out.getString("eventId"));
@@ -233,7 +238,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 return review.put("localPayloadUnreadable",true);
             }
             String failure=event.optString("failure");
-            review.put("occurredAt",event.optString("occurredAt")).put("matchedFace",event.optLong("userId")>0)
+            review.put("sequence",event.optLong("sequence")).put("occurredAt",event.optString("occurredAt")).put("matchedFace",event.optLong("userId")>0)
                 .put("localDenial","NO_MATCH".equals(failure)||"LIVENESS_FAILED".equals(failure));
             if(row.getInt(3)!=0||row.isNull(1))return review;
             JSONObject response=storedReceipt(event,row.getString(1));
@@ -252,12 +257,16 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 JSONObject event;
                 try{
                     event=new JSONObject(crypto.open(c.getString(2),"payload"));
+                    if(!id.equals(event.optString("sessionId"))||c.getLong(0)!=event.optLong("sequence")
+                            ||!c.getString(1).equals(event.optString("eventId")))
+                        throw new IllegalStateException("核验记录与本机编号不一致");
                 }catch(Exception unreadable){
                     out.add(new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("localPayloadUnreadable",true));
                     continue;
                 }
                 if(c.getInt(6)!=0){
                     event.put("localReceiptLookup",true).put("localReceiptResult",c.getString(4)).put("localReceiptReason",c.getString(5));
+                    if(c.getInt(6)==LOOKUP_ARCHIVE)event.put("localArchivedReceipt",true);
                 }else if(!c.isNull(3)||!c.isNull(4)&&!c.getString(4).isEmpty()){
                     JSONObject response=storedReceipt(event,c.getString(3));
                     if(response!=null)event.put("savedResponse",response);
@@ -278,7 +287,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
     }
     public void confirmed(JSONObject event) throws Exception {
         ContentValues v=new ContentValues();v.put("confirmed_at",System.currentTimeMillis());
-        if(getWritableDatabase().update("events",v,"session_id=? AND sequence=? AND response IS NOT NULL",new String[]{event.getString("sessionId"),event.getString("sequence")})!=1)throw new IllegalStateException("确认回执保存失败");
+        if(getWritableDatabase().update("events",v,"session_id=? AND sequence=? AND event_id=? AND recovery_lookup=0 AND response IS NOT NULL",new String[]{event.getString("sessionId"),event.getString("sequence"),event.getString("eventId")})!=1)throw new IllegalStateException("确认回执保存失败");
     }
     public void cleanup(long now) {
         long last;
@@ -294,8 +303,11 @@ public final class TerminalStore extends SQLiteOpenHelper {
             JSONObject current;
             try{current=active();}catch(Exception e){throw new IllegalStateException("读取本机会话失败，已保留历史记录",e);}
             String review=current==null?"":metadata("event_review:"+current.optString("sessionId"),"");
-            db.delete("events","confirmed_at IS NOT NULL AND created_at<=? AND event_id<>?",new String[]{Long.toString(now-7L*86400000),review});
-            metadata("last_cleanup",Long.toString(now),true);db.setTransactionSuccessful();
+            // Spread a long retention pass across sync ticks. Never evict a
+            // pending ACK, a lookup in progress, or the active review.
+            int removed=db.delete("events","rowid IN (SELECT rowid FROM events WHERE confirmed_at IS NOT NULL AND recovery_lookup=0 AND created_at<=? AND event_id<>? LIMIT 256)",new String[]{Long.toString(now-7L*86400000),review});
+            if(removed<256)metadata("last_cleanup",Long.toString(now),true);
+            db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
     // Durable negative result; scoped to platform, person and immutable photo revision.
@@ -337,6 +349,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
         if(active==null)throw new IllegalStateException("请先登录原账号后备份记录");
         if(!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
         org.json.JSONArray rows=new org.json.JSONArray();
+        String pendingReview=metadata("event_review:"+active.getString("sessionId"),"");
         int incomplete=0;
         long bytes=0;
         try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=? ORDER BY sequence",new String[]{active.getString("sessionId")})){
@@ -349,6 +362,8 @@ public final class TerminalStore extends SQLiteOpenHelper {
                     .put("response",response==null?JSONObject.NULL:response).put("confirmedAt",c.isNull(4)?JSONObject.NULL:c.getLong(4))
                     .put("createdAt",c.getLong(5)).put("hadReceipt",!c.isNull(3)||c.getInt(6)!=0)
                     .put("receiptResult",c.getString(7)).put("receiptReason",c.getString(8));
+                if(c.getInt(6)==LOOKUP_ARCHIVE)row.put("archivedConfirmed",true);
+                if(c.getString(1).equals(pendingReview))row.put("reviewPending",true);
                 bytes+=row.toString().getBytes("UTF-8").length;
                 if(bytes>24L*1024*1024)throw new IllegalStateException("记录超过备份容量，请联系管理员归档");
                 rows.put(row);
@@ -390,6 +405,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 JSONObject backupReceipt=row.isNull("response")?null:new JSONObject(row.getString("response"));
                 if(backupReceipt!=null)TerminalProtocol.validateReceipt(event,backupReceipt);
                 boolean knownReceipt=backupReceipt!=null||!row.isNull("confirmedAt")||row.optBoolean("hadReceipt");
+                boolean archived=(!row.isNull("confirmedAt")||row.optBoolean("archivedConfirmed"))&&!row.optBoolean("reviewPending");
                 String backupResult=backupReceipt!=null?backupReceipt.optString("result"):row.optString("receiptResult");
                 String backupReason=backupReceipt!=null?backupReceipt.optString("reason"):row.optString("receiptReason");
                 String[] rowKey={id,Long.toString(seq)};
@@ -411,7 +427,9 @@ public final class TerminalStore extends SQLiteOpenHelper {
                             throw new IllegalStateException("原回执与备份结果不一致，未恢复任何记录");
                         repair.put("response_result",priorResult.isEmpty()?backupResult:priorResult);
                         repair.put("response_reason",priorReason.isEmpty()?backupReason:priorReason);
-                        repair.put("recovery_lookup",knownReceipt||!existing.isNull(2)||!existing.isNull(5)||existing.getInt(6)!=0||!priorResult.isEmpty()?1:0);
+                        boolean lookup=knownReceipt||hadReceipt||existing.getInt(6)!=0;
+                        boolean confirmedBeforeRepair=!existing.isNull(5)||existing.getInt(6)==LOOKUP_ARCHIVE;
+                        repair.put("recovery_lookup",!lookup?0:confirmedBeforeRepair?LOOKUP_ARCHIVE:LOOKUP_RECEIPT);
                         if(db.update("events",repair,"session_id=? AND sequence=?",rowKey)!=1)
                             throw new IllegalStateException("原记录已变更，未恢复任何记录");
                         restored++;
@@ -422,7 +440,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 v.put("payload",seal(payload,"payload"));v.put("created_at",row.getLong("createdAt"));
                 // If a platform receipt ever existed, lookup can only reconcile the original decision.
                 if(knownReceipt){
-                    v.put("recovery_lookup",1);
+                    v.put("recovery_lookup",archived?LOOKUP_ARCHIVE:LOOKUP_RECEIPT);
                     v.put("response_result",backupResult);v.put("response_reason",backupReason);
                     if(backupReceipt!=null)v.put("response",seal(backupReceipt.toString(),"response"));
                 }

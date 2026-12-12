@@ -130,6 +130,11 @@ final class TerminalAppUpdater {
             }
             offset=range.offset;final long length=range.total;long limit=512L*1024*1024;
             if(length>limit)throw new IOException("安装包超过 512MB");
+            // A valid cached APK has already returned. A 200 restart replaces this partial file.
+            if(offset==0&&file.length()>0){
+                checkDownload(key);
+                try(java.io.RandomAccessFile partial=new java.io.RandomAccessFile(file,"rw")){partial.setLength(0);}
+            }
             if(dir.getUsableSpace()<(length>0?Math.max(0,length-offset):limit)+32L*1024*1024)throw new IOException("存储空间不足，请释放空间后重试");
             long total=offset,last=0,start=System.currentTimeMillis();
             try(InputStream in=connection.getInputStream();FileOutputStream out=new FileOutputStream(file,offset>0)) {

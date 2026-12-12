@@ -15,7 +15,7 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
     private final Activity activity;private final TerminalRuntime runtime;private final TextureView view;private final Error error;
     private final android.content.SharedPreferences lensPreferences;
     private State stateListener;
-    private Camera camera;private boolean wanted,previewOnly;private int rotation,bufferWidth,bufferHeight,selectedId=-1;
+    private Camera camera;private boolean wanted,previewOnly,receivedFrame;private int rotation,bufferWidth,bufferHeight,selectedId=-1;
     public TerminalCamera(Activity activity,TerminalRuntime runtime,TextureView view,Error error){this.activity=activity;this.runtime=runtime;this.view=view;this.error=error;lensPreferences=activity.getSharedPreferences("terminal_camera",android.content.Context.MODE_PRIVATE);selectedId=lensPreferences.getInt("selectedId",-1);view.setSurfaceTextureListener(this);}
     public void setStateListener(State listener){stateListener=listener;}
     public boolean preview(){previewOnly=true;wanted=true;if(view.isAvailable())open(view.getSurfaceTexture());return wanted;}
@@ -44,10 +44,17 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
             camera.setDisplayOrientation(front?(360-rotation)%360:rotation);camera.setPreviewTexture(texture);
             Camera.Size actual=camera.getParameters().getPreviewSize();bufferWidth=actual.width;bufferHeight=actual.height;fitPreview();
             camera.setErrorCallback((code,c)->{if(c!=camera)return;stop();error.show("摄像头异常（"+code+"），请关闭其他相机应用后重新开始核验");});
-            camera.setPreviewCallback((data,c)->{if(c==camera&&wanted&&!previewOnly)runtime.frame(data,actual.width,actual.height,rotation);});camera.startPreview();
+            camera.setPreviewCallback((data,c)->{
+                if(c!=camera||!wanted||previewOnly||data==null||data.length==0)return;
+                runtime.frame(data,actual.width,actual.height,rotation);
+                if(!receivedFrame){
+                    receivedFrame=true;
+                    if(stateListener!=null)stateListener.changed(true);
+                }
+            });
+            camera.startPreview();
             boolean hadPreference=lensPreferences.contains("facing");rememberLens(id,info.facing);
             if(fallback&&hadPreference)android.widget.Toast.makeText(activity,"上次选择的摄像头当前不可用，已切换至"+(front?"前置":"后置")+"摄像头",android.widget.Toast.LENGTH_LONG).show();
-            if(stateListener!=null)stateListener.changed(true);
         }catch(SecurityException e){stop();error.show("相机权限已关闭，请在系统应用权限中开启后重新核验");}
         catch(Exception e){stop();error.show("摄像头无法打开，请检查相机权限或关闭其他占用相机的应用");}
     }
@@ -77,7 +84,21 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
         transform.setScale(source>target?source/target:1f,source<target?target/source:1f,view.getWidth()/2f,view.getHeight()/2f);
         view.setTransform(transform);
     }
-    public void stop(){boolean active=wanted||camera!=null;wanted=false;if(active&&!previewOnly)runtime.pauseCamera();if(camera!=null){Camera c=camera;camera=null;try{c.setPreviewCallback(null);}catch(RuntimeException ignored){}try{c.setErrorCallback(null);}catch(RuntimeException ignored){}try{c.stopPreview();}catch(RuntimeException ignored){}try{c.release();}catch(RuntimeException ignored){}}if(active&&stateListener!=null)stateListener.changed(false);}
+    public void stop(){
+        boolean active=wanted||camera!=null;
+        wanted=false;
+        receivedFrame=false;
+        if(active&&!previewOnly)runtime.pauseCamera();
+        if(camera!=null){
+            Camera c=camera;
+            camera=null;
+            try{c.setPreviewCallback(null);}catch(RuntimeException ignored){}
+            try{c.setErrorCallback(null);}catch(RuntimeException ignored){}
+            try{c.stopPreview();}catch(RuntimeException ignored){}
+            try{c.release();}catch(RuntimeException ignored){}
+        }
+        if(active&&stateListener!=null)stateListener.changed(false);
+    }
     @Override public void onSurfaceTextureAvailable(SurfaceTexture surface,int width,int height){open(surface);}
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface,int width,int height){fitPreview();}
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface){stop();return true;}

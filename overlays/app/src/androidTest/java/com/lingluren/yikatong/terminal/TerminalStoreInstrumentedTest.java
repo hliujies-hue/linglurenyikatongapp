@@ -26,6 +26,7 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   store.close();store=new TerminalStore(context,name);
   JSONObject review=store.review(id);
   assertEquals(eventId,review.getString("eventId"));
+  assertEquals(event.getLong("sequence"),review.getLong("sequence"));
   assertTrue(review.getBoolean("localDenial"));
   assertEquals("NO_MATCH",review.getString("reason"));
   assertEquals("人员不存在",review.getString("displayText"));
@@ -54,14 +55,15 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   store.resetDone(id);store.saveFace(7,"original-hash",new byte[512]);JSONObject event=store.event(7,"NETWORK_UNAVAILABLE");
   store.receipt(event,receipt(event));String pending=store.pending(id).get(0).toString();
   for(String state:new String[]{"ACTIVE","PAUSING","DRAINING"}){
-   store.state(id,state);store.updateAccessToken(id,"renewed-"+state);store.close();store=new TerminalStore(context,name);
+   store.state(id,state);store.updateAccessToken(id,"renewed-"+state,"Staff");store.close();store=new TerminalStore(context,name);
+   assertEquals("Staff",store.active().getString("username"));
    JSONObject active=store.active();assertEquals("renewed-"+state,active.getString("accessToken"));assertEquals(state,active.getString("state"));
    assertEquals(id,active.getString("sessionId"));assertEquals(repeat("b",64),active.getString("sessionToken"));assertEquals(1L,active.getLong("generation"));
    assertTrue(active.getBoolean("resetDone"));assertEquals(1L,active.getLong("lastSequence"));assertEquals(1L,store.pendingCount(id));
    assertEquals(pending,store.pending(id).get(0).toString());assertNotNull(store.faceFeature(7,"original-hash"));
   }
-  try{store.updateAccessToken(repeat("d",48),"wrong-session");fail("updated another session");}catch(IllegalStateException expected){}
-  try{store.updateAccessToken(id,"");fail("saved empty token");}catch(IllegalArgumentException expected){}
+  try{store.updateAccessToken(repeat("d",48),"wrong-session","Staff");fail("updated another session");}catch(IllegalStateException expected){}
+  try{store.updateAccessToken(id,"","Staff");fail("saved empty token");}catch(IllegalArgumentException expected){}
   assertEquals("renewed-DRAINING",store.active().getString("accessToken"));assertEquals(pending,store.pending(id).get(0).toString());
  }
  public void testUnpresentedDecisionSurvivesRestartAndKeepsOriginalReceipt() throws Exception {
@@ -245,6 +247,9 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   JSONObject archive=store.backupRecords(origin,fp);assertEquals(0,store.restoreRecords(archive,origin,fp));
   try{store.restoreRecords(archive,origin,"other-device");fail("cross-device restore");}catch(IllegalStateException expected){}
   store.getWritableDatabase().delete("events","session_id=?",new String[]{id});assertEquals(1,store.restoreRecords(archive,origin,fp));assertEquals(1,store.pendingCount(id));assertEquals(0,store.restoreRecords(archive,origin,fp));
+  assertTrue(store.pending(id).get(0).optBoolean("localArchivedReceipt"));
+  JSONObject repeated=store.backupRecords(origin,fp);
+  assertTrue(repeated.getJSONArray("events").getJSONObject(0).optBoolean("archivedConfirmed"));
   assertEquals(2,store.event(43,"NO_MATCH").getLong("sequence"));
  }
  public void testDamagedRecordCanBeRestoredWithoutDiscardingOriginal() throws Exception {
@@ -298,6 +303,8 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   db.execSQL("INSERT INTO metadata(name,value) VALUES('library_id','legacy-library')");
   db.setVersion(1);db.close();store=new TerminalStore(context,name);
   assertEquals("legacy-sensitive-token",store.active().getString("accessToken"));
+  assertEquals(1L,android.database.DatabaseUtils.longForQuery(store.getReadableDatabase(),
+      "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='event_pending'",null));
   assertEquals(event.toString(),store.pending(id).get(0).toString());assertEquals("legacy-library",store.metadata("library_id",""));
   assertTrue(java.util.Arrays.equals(feature,store.faceFeature(7,"hash")));
   try(android.database.Cursor c=store.getReadableDatabase().rawQuery("SELECT snapshot FROM sessions",null)){assertTrue(c.moveToFirst());assertTrue(c.getString(0).startsWith("enc1:"));assertFalse(c.getString(0).contains("legacy-sensitive-token"));}

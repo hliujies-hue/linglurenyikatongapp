@@ -32,16 +32,20 @@ delivery = runtime[runtime.index("    private void showDecision("):runtime.index
 java = r"""
 import com.lingluren.yikatong.terminal.TerminalAttemptGate;
 class ScanResultFlowTest {
+    static class SystemClock {static long now;static long elapsedRealtime(){return now;}}
+    static final long LIVE_RESULT_WINDOW_MS=6000;
     final TerminalAttemptGate gate=new TerminalAttemptGate();
-    boolean scanning,ready=true,review;
+    boolean scanning,ready=true,review,newRoundPending;
     long viewEpoch;
     void refreshNetwork(){}
     boolean ready(){return ready;}
     boolean hasReview(){return review;}
     void pauseCamera(){scanning=false;viewEpoch++;}
     static class Queue {
-        boolean accept=true;
-        boolean offer(Runnable action){if(!accept)return false;action.run();return true;}
+        boolean accept=true,defer;
+        final java.util.Queue<Runnable> waiting=new java.util.ArrayDeque<>();
+        boolean offer(Runnable action){if(!accept)return false;if(defer)waiting.add(action);else action.run();return true;}
+        void drain(){while(!waiting.isEmpty())waiting.remove().run();}
     }
     final Queue algorithms=new Queue();
     __START__
@@ -95,21 +99,44 @@ class ScanResultFlowTest {
         check(t.startCamera(true),"continue with same enrolled visitor");
         check(!t.gate.decision(42,"",3000)&&t.gate.decision(42,"",3200),"same visitor blocked across explicit rounds");
         JSONObject event=new JSONObject("session","original");
-        t.showDecision(t.viewEpoch,1,event,"人员不存在","",false,"noMatch");
+        t.showDecision(t.viewEpoch,1,event,0,"人员不存在","",false,"noMatch");
         t.pauseCamera();
         t.messages.remove().run();
         check(t.presentations==0&&t.store.pending.equals("original"),"background must keep the denial for presentation");
         t.scanning=true;
-        t.showDecision(t.viewEpoch,1,event,"人员不存在","",false,"noMatch");
+        t.showDecision(t.viewEpoch,1,event,0,"人员不存在","",false,"noMatch");
         t.messages.remove().run();
         check(t.presentations==1&&t.store.pending.isEmpty(),"displayed denial did not release the result marker");
         t.store.pending="original";
-        t.showDecision(t.viewEpoch,2,event,"核验通过","",true,"pass");
+        t.showDecision(t.viewEpoch,2,event,0,"核验通过","",true,"pass");
         t.messages.remove().run();
         check(t.presentations==1&&t.store.pending.equals("original"),"stale PASS must require review");
+        t.listener=(text,speech,open,type)->{
+            check(!open&&speech.isEmpty()&&"review".equals(type),"late PASS presented as live");
+            t.presentations++;return true;
+        };
+        t.showDecision(t.viewEpoch,1,event,0,"核验通过","请放行",true,"pass");
+        SystemClock.now=6000;
+        t.messages.remove().run();
+        check(t.presentations==2&&t.store.pending.equals("original"),"late PASS lost its review");
         t.pauseCamera();t.algorithms.accept=false;
         check(!t.startCamera(true)&&!t.scanning,"camera started without a queued gate reset");
-        System.out.println("PASS: separate result, explicit continue, unregistered A-B-A, same enrolled visitor, pending receipt protection");
+        t.algorithms.accept=true;
+        check(t.startCamera(false),"resume after temporarily full queue");
+        check(!t.gate.decision(42,"",3300)&&t.gate.decision(42,"",3500),"queue rejection discarded the new round");
+
+        t.pauseCamera();t.algorithms.defer=true;
+        check(t.startCamera(true),"continue before camera interruption");
+        t.pauseCamera();
+        t.algorithms.drain();
+        check(t.startCamera(false),"retry from the existing scan page");
+        t.algorithms.drain();
+        check(!t.gate.decision(42,"",3600)&&t.gate.decision(42,"",3800),"camera interruption inherited previous round gate");
+        t.pauseCamera();
+        check(t.startCamera(false),"resume same round without a new request");
+        t.algorithms.drain();
+        check(!t.gate.decision(42,"",3900)&&!t.gate.decision(42,"",4100),"ordinary pause must not bypass same-round protection");
+        System.out.println("PASS: explicit continue, A-B-A, same visitor, delayed or rejected reset, and pending receipt protection");
     }
 }
 """

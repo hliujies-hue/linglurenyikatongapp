@@ -7,7 +7,9 @@ method=s[s.index('    @Override public void onBackPressed()'):s.index('    @Over
 source='''class BackBase {public void onBackPressed(){throw new AssertionError("unexpected app exit");}}
 public class DiagnosticBackTest extends BackBase {
  boolean diagnosticsPage=true,scanPage,resultPage,syncPage,maintenancePage,activationPage;
- Runnable diagnosticsReturn;String destination="";Runtime runtime=new Runtime();
+ boolean pageOpenedWithSession=true,accountPage;
+ void moveTaskToBack(boolean ignored){destination="background";}
+ Runnable diagnosticsReturn,pageBack;String destination="";Runtime runtime=new Runtime();
  static class Runtime {boolean session;boolean hasSession(){return session;}}
  void showLogin(){destination="login";}void showAccount(){destination="home";}void showMaintenance(){destination="maintenance";}
  __METHOD__
@@ -22,7 +24,12 @@ public class DiagnosticBackTest extends BackBase {
   t.diagnosticsReturn=null;t.onBackPressed();if(!t.destination.equals("home"))throw new AssertionError();
   t.diagnosticsPage=false;t.activationPage=true;t.onBackPressed();if(!t.destination.equals("home"))throw new AssertionError();
   t.runtime.session=false;t.onBackPressed();if(!t.destination.equals("login"))throw new AssertionError();
-  System.out.println("PASS diagnostic back: logged out, expired session, home/sync/maintenance return, fallback");
+  t.activationPage=false;t.pageBack=()->t.destination="source";
+  t.runtime.session=true;t.onBackPressed();if(!t.destination.equals("source"))throw new AssertionError("subpage return");
+  t.runtime.session=false;t.onBackPressed();if(!t.destination.equals("login"))throw new AssertionError("expired subpage return");
+  t.pageOpenedWithSession=false;t.onBackPressed();if(!t.destination.equals("source"))throw new AssertionError("public diagnostic return");
+  t.pageBack=null;t.accountPage=true;t.runtime.session=true;t.onBackPressed();if(!t.destination.equals("background"))throw new AssertionError("home should not open maintenance");
+  System.out.println("PASS diagnostic and subpage back: source, fallback, and expired session");
  }
 }'''.replace('__METHOD__',method)
 with tempfile.TemporaryDirectory() as d:

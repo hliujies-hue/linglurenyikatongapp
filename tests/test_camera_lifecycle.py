@@ -41,17 +41,21 @@ public class CameraLifecycleTest {
  static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
  public static void main(String[] args){
   TerminalRuntime runtime=new TerminalRuntime();String[] error={""};TerminalCamera camera=new TerminalCamera(new Activity(),runtime,new TextureView(),s->error[0]=s);
+  java.util.List<Boolean> running=new java.util.ArrayList<>();camera.setStateListener(running::add);
   check(camera.start(),"start");Camera old=Camera.last;Camera.ErrorCallback delayedError=old.error;Camera.PreviewCallback delayedFrame=old.preview;
+  old.preview.onPreviewFrame(null,old);old.preview.onPreviewFrame(new byte[0],old);
+  check(running.isEmpty()&&runtime.frames==0,"startPreview alone or an empty frame must leave the startup timeout active");
   old.failCleanup=true;camera.stop();check(old.released,"release attempted despite callback/stop failures");
   check(camera.start(),"restart after cleanup failure");Camera current=Camera.last;int pauses=runtime.pauses;
   delayedError.onError(100,old);delayedFrame.onPreviewFrame(new byte[1],old);
-  check(!current.released&&runtime.pauses==pauses&&runtime.frames==0,"stale callbacks must not stop or feed new camera");
-  current.preview.onPreviewFrame(new byte[1],current);check(runtime.frames==1,"current frames delivered");
+  check(!current.released&&runtime.pauses==pauses&&runtime.frames==0&&running.equals(java.util.Arrays.asList(false)),"stale callbacks must not stop, start or feed new camera");
+  current.preview.onPreviewFrame(new byte[1],current);current.preview.onPreviewFrame(new byte[1],current);
+  check(runtime.frames==2&&running.equals(java.util.Arrays.asList(false,true)),"report running exactly once, after the first current frame");
   current.error.onError(100,current);check(current.released&&error[0].contains("100"),"active error stops camera");
   Camera.count=0;check(!camera.start()&&error[0].contains("未检测到"),"no hardware feedback");Camera.count=1;
   Camera.deny=true;check(!camera.start()&&error[0].contains("权限"),"revoked permission feedback");Camera.deny=false;
   Camera.unsupported=true;check(!camera.start()&&Camera.last.released&&error[0].contains("NV21"),"unsupported format closes camera");Camera.unsupported=false;
-  check(camera.preview(),"preview");Camera.last.preview.onPreviewFrame(new byte[1],Camera.last);check(runtime.frames==1,"preview must not submit recognition frames");camera.stop();
+  check(camera.preview(),"preview");Camera.last.preview.onPreviewFrame(new byte[1],Camera.last);check(runtime.frames==2,"preview must not submit recognition frames");camera.stop();
   Camera.count=2;TerminalCamera dual=new TerminalCamera(new Activity(),runtime,new TextureView(),s->error[0]=s);
   check(dual.start()&&Camera.opened==1,"default rear even when camera zero is front");Camera rear=Camera.last;
   check(dual.selectOtherLens()&&rear.released,"switch releases rear before opening front");

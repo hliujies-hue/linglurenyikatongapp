@@ -2,7 +2,11 @@ package com.lingluren.yikatong.terminal;
 import android.content.Context;import android.graphics.*;import android.view.View;
 /** Small code-native icons, independent of device emoji/font substitution. */
 public final class TerminalIconView extends View {
- private final String name;private final int color;private final Paint p=new Paint(3);
+ private String name;private int color;private final Paint p=new Paint(3);
+ void setSymbol(String symbol,int tint){
+  if(name.equals(symbol)&&color==tint)return;
+  name=symbol;color=tint;invalidate();
+ }
  public TerminalIconView(Context c,String name,int color){super(c);this.name=name;this.color=color;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
  protected void onDraw(Canvas canvas){float s=Math.min(getWidth(),getHeight());canvas.save();canvas.translate((getWidth()-s)/2,(getHeight()-s)/2);canvas.scale(s/24,s/24);p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.9f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);Path q=new Path();
  switch(name){

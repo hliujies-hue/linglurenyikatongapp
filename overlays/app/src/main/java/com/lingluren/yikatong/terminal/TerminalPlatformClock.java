@@ -30,4 +30,14 @@ final class TerminalPlatformClock {
     long at(long elapsed){
         return serverMillis+Math.max(0,elapsed-receivedElapsed);
     }
+
+    static String day(long millis,int subtractDays){
+        java.util.TimeZone zone=java.util.TimeZone.getTimeZone("Asia/Shanghai");
+        java.util.Calendar date=java.util.Calendar.getInstance(zone,Locale.US);
+        date.setTimeInMillis(millis);
+        date.add(java.util.Calendar.DAY_OF_MONTH,-Math.max(0,subtractDays));
+        SimpleDateFormat format=new SimpleDateFormat("yyyy-MM-dd",Locale.US);
+        format.setTimeZone(zone);
+        return format.format(date.getTime());
+    }
 }

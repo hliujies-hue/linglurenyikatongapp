@@ -8,7 +8,7 @@ source = (terminal / "TerminalRuntime.java").read_text(encoding="utf-8")
 begin = source.index("    public synchronized void login(")
 end = source.index("    private void ensureSharedLibrary(", begin)
 login = source[begin:end]
-begin = source.index("    private void fetchAppConfig(")
+begin = source.index("    void probePlatform(")
 end = source.index("    private String terminalRateProof(", begin)
 probe = source[begin:end]
 activity = (terminal / "TerminalEntryActivity.java").read_text(encoding="utf-8")
@@ -26,11 +26,13 @@ import java.util.*;
 
 public class TerminalOnboardingTest {
     interface Done { void done(String error); }
+    interface Stats { void done(JSONObject config,String error); }
     interface Listener { void communication(String status); }
     private static final class JSONObject {
         private final Map<String,String> values = new HashMap<>();
         JSONObject put(String key,Object value){values.put(key,String.valueOf(value));return this;}
         boolean has(String key){return values.containsKey(key);}
+        long optLong(String key,long fallback){try{return Long.parseLong(values.get(key));}catch(Exception ignored){return fallback;}}
         String getString(String key){return values.get(key);}
         String optString(String key){return values.getOrDefault(key,"");}
     }
@@ -43,7 +45,6 @@ public class TerminalOnboardingTest {
         void execute(Runnable run){run.run();}
         void offer(Runnable run){}
     }
-    private static final class TerminalEndpointPolicy {static boolean samePlatform(String a,String b){return a.equals(b);}}
     private static final class TerminalProtocol {static final String VERSION="fixture";}
     private static final class Gate {void reset(){}}
     private static final class Home {
@@ -76,7 +77,9 @@ public class TerminalOnboardingTest {
         JSONObject bind(JSONObject candidate){calls.add("durable-session");return candidate;}
     }
     private final TerminalOnboardingTest context=this;
-    private final String configOrigin="https://fixture.invalid";
+    private String configOrigin="https://fixture.invalid";
+    private final Runner configWorker=new Runner();
+    void savePlatformOrigin(String candidate){if(hasSession)throw new IllegalStateException("session changed");configOrigin=candidate;}
     private final Runner actor=new Runner();
     private final Runner algorithms=new Runner();
     private final Store store=new Store();
@@ -115,7 +118,7 @@ public class TerminalOnboardingTest {
                 case "/api/terminal/login":
                     calls.add("staff-login");
                     if(!validAccount)throw new ApiException(401,"fixture-account-error");
-                    return new JSONObject().put("accessToken","fixture-login");
+                    return new JSONObject().put("accessToken","fixture-login").put("username","Staff");
                 case "/api/terminal/bind":
                     calls.add("device-bind");
                     check("fixture-login".equals(token)&&"fixture-device".equals(body.getString("fingerprint")),
@@ -143,6 +146,22 @@ public class TerminalOnboardingTest {
 
     static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
     public static void main(String[] args){
+        TerminalOnboardingTest settings=new TerminalOnboardingTest();
+        String original=settings.configOrigin,candidate="https://second.invalid";
+        settings.reachableConfig=false;
+        settings.probePlatform(candidate,(config,error)->check(config==null&&error!=null,"invalid response accepted"));
+        check(original.equals(settings.configOrigin)&&!settings.platformReachable(),"failed check replaced old origin");
+        settings.reachableConfig=true;
+        settings.probePlatform(candidate,(config,error)->{
+            check(error==null&&config!=null&&original.equals(settings.configOrigin),"probe committed early");
+            settings.hasSession=true;
+            try{settings.commitProbedPlatform(candidate,config);throw new AssertionError("bound host replaced");}catch(IllegalStateException expected){}
+            check(original.equals(settings.configOrigin),"active session lost its origin");
+            settings.hasSession=false;
+            settings.commitProbedPlatform(candidate,config);
+            check(candidate.equals(settings.configOrigin)&&settings.platformReachable(),"checked host unavailable on return to login");
+        });
+        check(settings.calls.equals(List.of("public-config","public-config")),"host probe sent account or device information");
         TerminalOnboardingTest test=new TerminalOnboardingTest();
         test.login();
         check(test.calls.isEmpty()&&test.outcome!=null,"unchecked address received staff authentication");
@@ -168,6 +187,7 @@ public class TerminalOnboardingTest {
         test.calls.clear();
         test.validLibrary=true;
         test.login();
+        check("Staff".equals(test.session.optString("username")),"canonical account name lost after login");
         check(test.calls.equals(List.of("staff-login","device-identity","device-bind","durable-session","login-complete","sdk-request","business-sync"))
             && test.outcome==null&&test.hasSession,"SDK held back successful login or business synchronization");
         check(TerminalMessages.recoveryGuidance("原设备会话不存在").contains("待确认记录"),
@@ -211,5 +231,6 @@ with tempfile.TemporaryDirectory(prefix="ykt-terminal-onboarding-") as temp:
     java.write_text(harness, encoding="utf-8")
     subprocess.run(["javac", "-encoding", "UTF-8", "-d", temp, str(java),
                     str(terminal / "TerminalActivationGate.java"),
+                    str(terminal / "TerminalEndpointPolicy.java"),
                     str(terminal / "TerminalMessages.java")], check=True)
     subprocess.run(["java", "-cp", temp, "com.lingluren.yikatong.terminal.TerminalOnboardingTest"], check=True, timeout=20)

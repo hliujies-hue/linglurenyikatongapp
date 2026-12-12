@@ -98,7 +98,25 @@ public final class TerminalFaceEngine {
         require();byte[] cached=store.faceFeature(user,hash);
         if(cached==null||cached.length!=TerminalSdkContract.FEATURE_BYTES)return false;
         // init restores native membership after process death; retries reuse only successful IDs.
-        check(indexLedger.restore(nativeIndex,store.faceId(user),cached),"缓存人员特征恢复");return true;
+        try{
+            check(indexLedger.restore(nativeIndex,store.faceId(user),cached),"缓存人员特征恢复");
+            return true;
+        }catch(RuntimeException|LinkageError failure){
+            invalidateLibrary();
+            throw failure;
+        }
+    }
+    private void saveTemplate(TerminalStore store,long user,String hash,byte[] template){
+        require();
+        try{
+            int id=store.saveFace(user,hash,template);
+            check(indexLedger.replace(nativeIndex,id,template),"人员特征入库");
+        }catch(RuntimeException|LinkageError failure){
+            // SQLite may already contain the new hash while the SDK still
+            // holds the old template at this ID. Reuse must wait for a rebuild.
+            invalidateLibrary();
+            throw failure;
+        }
     }
     public void upsert(TerminalStore store,long user,String hash,byte[] photo) throws Exception {
         require();BitmapFactory.Options dimensions=new BitmapFactory.Options();dimensions.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(photo,0,photo.length,dimensions);
@@ -116,13 +134,21 @@ public final class TerminalFaceEngine {
             if(face.bluriness>limits.getBlur())throw new PhotoRejectedException("人脸照片模糊，请重新拍摄");
             if(face.illum<limits.getIllumination())throw new PhotoRejectedException("人脸光照不足，请更换明亮照片");
             if(!quality(face))throw new PhotoRejectedException("人脸存在遮挡或质量检测未通过，请露出完整五官");
-            byte[] template=feature(image,faces[0]);int id=store.saveFace(user,hash,template);check(indexLedger.replace(nativeIndex,id,template),"人员特征入库");
+            saveTemplate(store,user,hash,feature(image,faces[0]));
         }finally{if(image!=null)image.destory();bitmap.recycle();}
     }
     public void delete(TerminalStore store,long user){
         require();int id=store.faceId(user);if(id==0)return;
         // Persist removal first: a process death cannot restore a revoked feature.
-        store.deleteFace(user);check(indexLedger.remove(nativeIndex,id),"人员特征删除");
+        try{
+            store.deleteFace(user);
+            check(indexLedger.remove(nativeIndex,id),"人员特征删除");
+        }catch(RuntimeException|LinkageError failure){
+            // A native exception can leave an indexed ID after its SQLite row
+            // was removed. Rebuild before an empty lookup can confirm deletion.
+            invalidateLibrary();
+            throw failure;
+        }
     }
     public static final class Match {
         public final boolean present;public final long user;public final String failure;

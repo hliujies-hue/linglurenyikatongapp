@@ -6,11 +6,15 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 runtime = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java"
 source = runtime.read_text(encoding="utf-8")
+assert "if(saved)scheduleAcknowledgementRetry(event,e,0);" in source
+assert "store.dashboard(" not in source[source.index("    public void localRecords("):source.index("    public void records(")]
 methods = (
     source[source.index("    private JSONArray confirmPeople("):source.index("    public void finishReview(")]
     + source[source.index("    public void finishReview("):source.index("    private void acknowledge(")]
     + source[source.index("    public boolean exitingSession("):source.index("    public void frame(")]
     + source[source.index("    private void acknowledge("):source.index("    private void heartbeat(")]
+    + source[source.index("    private final AtomicBoolean manualAckQueued"):source.index("    public JSONObject outcome(")]
+    + source[source.index("    private void cleanupConfirmedRecords("):source.index("    private volatile long eventRevision")]
     + source[source.index("    public void recordBackup("):source.index("    public void today(")]
 )
 harness = r'''
@@ -34,6 +38,7 @@ public class ReceiptRecoveryTest {
     }
     final Context context=new Context();
     static class SystemClock {static long now=5000;static long elapsedRealtime(){return now;}}
+    TerminalPlatformClock platformClock=TerminalPlatformClock.fromHeartbeat("2026-12-12T23:59:59+08:00",5000);
     static class Algorithms {boolean stalled(){return false;}}
     static class Engine {
         boolean loading(){return false;}
@@ -83,6 +88,7 @@ public class ReceiptRecoveryTest {
         static class ApiException extends Exception {
             static final int RECEIPT_MISMATCH=40982;
             final int status,code;
+            long retryAfterMillis;
             ApiException(int status){this(status,0,"HTTP "+status);}
             ApiException(int status,int code,String message){super(message);this.status=status;this.code=code;}
         }
@@ -93,8 +99,14 @@ public class ReceiptRecoveryTest {
         int releaseCalls, drainCalls, lookups, malformedThrough, recoveryStatus;
         long recoveryDelayMs;
         final List<Long> askedForAck=new ArrayList<>();
+        int summaryReads,recentReads;
+        JSONObject recentRecords(String from){
+            recentReads++;
+            return new JSONObject().put("day",from);
+        }
         void logout(){}
         JSONObject request(String path,JSONObject body)throws Exception {
+            if(path.endsWith("/today"))return new JSONObject().put("request",++summaryReads);
             check("original".equals(body.getString("sessionId")),"request switched session");
             if(path.endsWith("/release")){
                 releaseCalls++;
@@ -218,9 +230,17 @@ public class ReceiptRecoveryTest {
     String syncMode(){return "STANDARD";}
     void ensureSharedLibrary(){}
     int heartbeatCalls;
+    long networkEpoch;
+    Object networkIdentity=new Object();
+    boolean switchDuringHeartbeat;
     boolean mockHealthyHeartbeat;
     void heartbeat(boolean allow){
         if(!mockHealthyHeartbeat)throw new AssertionError("staff heartbeat should be deferred");
+        if(switchDuringHeartbeat){
+            switchDuringHeartbeat=false;heartbeatCalls++;
+            networkEpoch++;retry();
+            throw new IllegalStateException("old network failed after handover");
+        }
         heartbeatCalls++;ready=allow;platformSynced=true;lastHeartbeat=SystemClock.elapsedRealtime();
     }
     int prepareYields,cleanupPages;
@@ -273,6 +293,26 @@ public class ReceiptRecoveryTest {
         restarted.actor.submit(()->{}).get();
         check(!restarted.hasSession&&client.releaseCalls==1&&restarted.prepareCalls==1,"reviewed original session failed to exit without staff login/SDK");
         restarted.actor.shutdownNow();runtime.actor.shutdownNow();
+
+        // A transient ACK failure should not wait for the ordinary 15–20 second poll.
+        Store quickStore=new Store();PlatformClient quickClient=new PlatformClient();
+        ReceiptRecoveryTest quick=new ReceiptRecoveryTest(quickClient,quickStore);
+        try{
+            quickStore.saved=PlatformClient.response(quickStore.event,"original-receipt","PASS");
+            quick.latestOutcome=quickStore.saved;quick.pendingEvents=1;
+            quick.retrySavedAcknowledgement("wrong-session","original-event",3);
+            quick.retrySavedAcknowledgement("original","wrong-event",3);
+            quickStore.session.put("generation",2L);
+            quick.retrySavedAcknowledgement("original","original-event",3);
+            check(quickClient.eventAcks==0,"stale event/session retried");
+            quickStore.session.put("generation",0L);
+            quick.scheduleAcknowledgementRetry(quickStore.event,new PlatformClient.ApiException(503),0);
+            quick.actor.schedule(()->{},1000,TimeUnit.MILLISECONDS).get(3,TimeUnit.SECONDS);
+            check(quickStore.confirmed&&quickClient.eventAcks==1&&quickClient.uploads==0&&quick.latestOutcome.optBoolean("confirmed")
+                &&quick.pendingEvents==0&&!quick.hasReview(),"short retry did not confirm exactly one original ACK");
+            quick.retryPendingAcknowledgement("original-event");quick.actor.submit(()->{}).get();
+            check(quickClient.eventAcks==1,"delayed tap repeated an already confirmed ACK");
+        }finally{quick.actor.shutdownNow();}
 
         client=new PlatformClient();store=new Store();
         store.confirmed=true;store.state("original","PAUSING");store.session.put("resetDone",true);
@@ -374,6 +414,14 @@ public class ReceiptRecoveryTest {
         damaged.actor.shutdownNow();
 
         client=new PlatformClient();store=new Store();
+        ReceiptRecoveryTest archive=new ReceiptRecoveryTest(client,store);
+        store.event.put("localReceiptLookup",true).put("localArchivedReceipt",true).put("localReceiptResult","PASS");
+        archive.upload();
+        check(store.confirmed&&!archive.hasReview()&&client.lookups==1&&client.eventAcks==1&&client.uploads==0,
+            "an already confirmed archive turned into a new on-site admission or review");
+        archive.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();
         ReceiptRecoveryTest restoredPass=new ReceiptRecoveryTest(client,store);
         client.missingLookup=true;
         store.journal.put(1L,store.event.put("localReceiptLookup",true).put("localReceiptResult","PASS"));
@@ -403,7 +451,11 @@ public class ReceiptRecoveryTest {
             store.journal.put(seq,new JSONObject().put("sessionId","original").put("eventId","slow-"+seq).put("sequence",seq));
         }
         client.recoveryDelayMs=2000;
-        budgeted.upload();
+        budgeted.pendingEvents=3;
+        budgeted.authorized=true;
+        budgeted.tick();
+        check(budgeted.pendingEvents==2&&!budgeted.ready&&budgeted.heartbeatCalls==0&&budgeted.prepareCalls==0
+            &&budgeted.syncFailures==0,"slow journal work waited for background photos or heartbeat");
         check(client.askedForAck.equals(Collections.singletonList(1L))&&store.journal.size()==2,"slow upload monopolized the actor");
         client.recoveryStatus=429;
         try{budgeted.upload();throw new AssertionError("retryable overload was swallowed");}
@@ -413,6 +465,17 @@ public class ReceiptRecoveryTest {
         budgeted.upload();
         check(client.askedForAck.equals(Arrays.asList(1L,2L,3L))&&store.journal.isEmpty(),"budgeted round did not resume after overload");
         budgeted.actor.shutdownNow();
+
+        client=new PlatformClient();store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest handover=new ReceiptRecoveryTest(client,store);
+        try{
+            handover.mockHealthyHeartbeat=true;handover.switchDuringHeartbeat=true;
+            handover.retry();
+            handover.actor.submit(()->{}).get();
+            handover.actor.submit(()->{}).get();
+            check(handover.heartbeatCalls==2&&handover.syncFailures==0&&handover.platformSynced,
+                "second handover lost during old heartbeat");
+        }finally{handover.actor.shutdownNow();}
 
         client=new PlatformClient();store=new Store();store.confirmed=true;store.failCleanup=true;
         ReceiptRecoveryTest maintenance=new ReceiptRecoveryTest(client,store);
@@ -432,7 +495,25 @@ public class ReceiptRecoveryTest {
         check(unlicensed.platformSynced&&unlicensed.heartbeatCalls==1&&unlicensed.prepareCalls==0&&!unlicensed.ready,
             "unlicensed session could not sync its platform information, or requested native work");
         unlicensed.actor.shutdownNow();
-        System.out.println("PASS: original receipt recovery, damaged rows, expired-session restore, review barrier and heartbeat without SDK");
+        client=new PlatformClient();store=new Store();SystemClock.now=5000;
+        ReceiptRecoveryTest home=new ReceiptRecoveryTest(client,store);
+        check(home.platformDay().equals("2026-12-12")&&home.platformDay(6).equals("2026-12-06"),"report ignored platform day");
+        for(int i=0;i<50;i++){
+            home.todayCache.load(client,"original",false);
+            home.recentCache.load(client,"original",true);
+        }
+        check(client.summaryReads==1&&client.recentReads==1,"duplicate home refresh saturated reporting");
+        SystemClock.now+=1000;
+        check("2026-12-13".equals(home.recentCache.load(client,"original",true).optString("day")),"yesterday's list after midnight");
+        home.todayCache.load(client,"original",false);
+        home.eventRevision++;
+        home.todayCache.load(client,"original",false);home.recentCache.load(client,"original",true);
+        home.todayCache.load(client,"another",false);home.recentCache.load(client,"another",true);
+        SystemClock.now+=15000;
+        home.todayCache.load(client,"another",false);home.recentCache.load(client,"another",true);
+        check(client.summaryReads==5&&client.recentReads==5,"stale data across day, ACK, session or TTL");
+        home.actor.shutdownNow();
+        System.out.println("PASS: original receipt recovery, ACK retry, archived reviews, damaged rows, expired-session restore, platform day, report cache and heartbeat without SDK");
     }
 }
 '''
@@ -440,5 +521,5 @@ with tempfile.TemporaryDirectory() as work:
     java = Path(work) / "ReceiptRecoveryTest.java"
     java.write_text(harness.replace("__METHODS__", methods), encoding="utf-8")
     subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, str(java), str(runtime.with_name("TerminalDrainCoordinator.java")),
-                    str(runtime.with_name("TerminalMessages.java"))], check=True)
+                    str(runtime.with_name("TerminalMessages.java")),str(runtime.with_name("TerminalPlatformClock.java"))], check=True)
     subprocess.run(["java", "-cp", work, "com.lingluren.yikatong.terminal.ReceiptRecoveryTest"], check=True, timeout=20)

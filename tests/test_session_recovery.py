@@ -35,17 +35,19 @@ public class SessionRecoveryTest {
    return new JSONObject().put("username",returnedUser).put("accessToken",returnedToken);
   }
   void token(String token){credential=token;}
+  void logout(){credential="";}
  }
  static class Store {
   JSONObject current;boolean failSave;int writes;
-  void updateAccessToken(String id,String token){
+  void updateAccessToken(String id,String token,String account){
    if(failSave)throw new IllegalStateException("disk failure");
    if(current==null||!id.equals(current.getString("sessionId")))throw new IllegalStateException("changed");
-   writes++;current.put("accessToken",token);
+   writes++;current.put("accessToken",token).put("username",account);
   }
   JSONObject active(){return current;}
  }
  final ArrayDeque<Runnable> jobs=new ArrayDeque<>();final Executor actor=jobs::add;
+ final Executor configWorker=jobs::add;
  final Store store=new Store();JSONObject session;PlatformClient client=new PlatformClient("https://example.test");
  boolean signingIn,ready,platformSynced,loginExpired,paused;long nextTick=99;int syncFailures=3,ticks;
  String lastSyncError="expired",lastStatus="";String completion="not-called";boolean callbackBusy;
@@ -69,6 +71,9 @@ public class SessionRecoveryTest {
    check(r.session.getString("state").equals(state)&&r.session.getString("lastSequence").equals("7"),"state and sequence unchanged");
    check(r.store.writes==1&&r.client.credential.equals("new-token"),"saved token installed");
   }
+  SessionRecoveryTest legacy=fresh();legacy.session.put("username","STAFF");PlatformClient previous=legacy.client;
+  legacy.reauthenticate("original","password",legacy.callback());legacy.finish();
+  check(legacy.completion==null&&legacy.store.current.getString("username").equals("staff")&&previous.credential.isEmpty(),"normalize original account and retire only the old credential");
   SessionRecoveryTest migrated=fresh();
   migrated.session.put("origin","https://yktapi.qiliai.com").put("state","DRAINING");
   migrated.loginExpired=true;

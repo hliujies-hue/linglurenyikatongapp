@@ -40,7 +40,9 @@ public final class TerminalRuntime {
     private final TerminalAlgorithmQueue algorithms=new TerminalAlgorithmQueue();
     private final TerminalAttemptGate gate=new TerminalAttemptGate();
     private final ScheduledExecutorService actor=Executors.newSingleThreadScheduledExecutor();
-    private final java.util.concurrent.ExecutorService reads=Executors.newSingleThreadExecutor();
+    // A slow report must not enqueue unbounded work when the operator changes pages.
+    private final java.util.concurrent.ExecutorService reads=new java.util.concurrent.ThreadPoolExecutor(
+        1,1,0,TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<Runnable>(4));
     private final Handler main=new Handler(Looper.getMainLooper());
     private final AtomicBoolean frameQueued=new AtomicBoolean(),retryQueued=new AtomicBoolean();
     private volatile Listener listener;
@@ -61,6 +63,26 @@ public final class TerminalRuntime {
     private String syncMode(){return appConfig.optString("syncMode","STANDARD");}
     public String deviceName(){String name=uiProfile.optString("deviceName");if(name.isEmpty())name=presence.deviceName();return name.isEmpty()?"设备名称待登记，请使用景区子账号登录":name;}
     public void checkAppConfig(Done done){configWorker.execute(()->fetchAppConfig(done));}
+    // A candidate host gets a public request only. The UI commits the address after checking page ownership.
+    void probePlatform(String origin,Stats done){
+        final String candidate=TerminalEndpointPolicy.requestOrigin(origin);
+        configWorker.execute(()->{
+            try{
+                JSONObject config=new PlatformClient(candidate).request("/api/terminal/app-config",null);
+                if(config.optLong("revision",-1)<0)throw new IllegalStateException("该地址没有返回有效的核验端配置，请核对接口域名");
+                main.post(()->done.done(config,null));
+            }catch(Exception error){
+                String message=safe(error);
+                main.post(()->done.done(null,message));
+            }
+        });
+    }
+    synchronized void commitProbedPlatform(String candidate,JSONObject config){
+        if(config==null||config.optLong("revision",-1)<0)throw new IllegalStateException("平台配置无效，原地址已保留");
+        savePlatformOrigin(candidate);
+        reportPlatformReachability(candidate,"平台地址可访问");
+        acceptAppConfig(candidate,config,true);
+    }
     private void fetchAppConfig(Done done){
         String origin=configOrigin;if(origin.isEmpty()){if(done!=null)complete(done,"尚未设置平台地址");return;}
         try{
@@ -140,11 +162,16 @@ public final class TerminalRuntime {
             if(session==null||!session.getString("sessionId").equals(expectedSessionId))throw new IllegalStateException("账号会话已变更，请重新打开验证窗口");
             PlatformClient renewed=new PlatformClient(session.getString("origin"));
             JSONObject reply=renewed.request("/api/terminal/login",new JSONObject().put("username",session.getString("username")).put("password",password));
-            if(!session.getString("username").equals(reply.optString("username")))throw new IllegalStateException("平台返回的账号与当前账号不一致，原会话已保留");
+            String account=reply.optString("username"),original=session.getString("username");
+            if(account.isEmpty()||!(original.equals(account)||(original.matches("[ -~]+")&&account.matches("[ -~]+")&&original.equalsIgnoreCase(account))))
+                throw new IllegalStateException("平台返回的账号与当前账号不一致，原会话已保留");
             String token=reply.getString("accessToken");
             if(token.isEmpty())throw new IllegalStateException("平台未返回登录凭证");
-            store.updateAccessToken(session.getString("sessionId"),token);
+            PlatformClient previous=client;
+            boolean rotate=previous!=null&&!token.equals(session.optString("accessToken"));
+            store.updateAccessToken(session.getString("sessionId"),token,account);
             session=store.active();renewed.token(token);client=renewed;
+            if(rotate)configWorker.execute(previous::logout);
             loginExpired=false;lastSyncError="";platformSynced=false;nextTick=0;syncFailures=0;
             restored=true;
         }catch(Exception e){error=safe(e);}finally{signingIn=false;}
@@ -156,6 +183,7 @@ public final class TerminalRuntime {
     }
     private volatile String algorithmStallReason="";
     private volatile long viewEpoch;
+    private boolean newRoundPending;
     private volatile boolean rearmUnjournaledAttempt;
     private boolean modelFailed,restoreContinuationQueued;
     private boolean pendingPeople=true;
@@ -173,7 +201,7 @@ public final class TerminalRuntime {
     private long lastSyncRequestMs,lastPersonnelBatchMs,lastPersonnelAckMs;
     private void syncStep(String value){if(!value.equals(syncStep)){syncStep=value;syncStepSince=SystemClock.elapsedRealtime();}}
     private volatile long lastHeartbeat,lastHeartbeatWall,pendingEvents;
-    private TerminalPlatformClock platformClock;
+    private volatile TerminalPlatformClock platformClock;
     private volatile JSONObject reviewOutcome=new JSONObject();
     private long lastLoadNotice;
     private volatile String overview="平台信息：等待同步";
@@ -362,7 +390,13 @@ public final class TerminalRuntime {
     private volatile JSONObject uiProfile=new JSONObject();
     private volatile long loadedFaces,loadTotal,loadElapsed;
     public boolean accountRequiresExit(){return uiProfile.optBoolean("accountRequiresExit");}
-    public JSONObject uiProfile(){try{return new JSONObject(uiProfile.toString());}catch(Exception e){return new JSONObject();}}
+    public JSONObject uiProfile(){
+        try{
+            JSONObject profile=new JSONObject(uiProfile.toString());
+            if(hasSession&&session!=null)profile.put("pendingEvents",pendingEvents);
+            return profile;
+        }catch(Exception e){return new JSONObject();}
+    }
     public boolean libraryReady(){return authorized&&!libraryResetPending&&engine.ready()&&!algorithms.stalled();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
     public long loadedFaces(){return loadedFaces;} public long loadTotal(){return loadTotal;} public long loadElapsed(){return loadElapsed;}
 
@@ -383,14 +417,19 @@ public final class TerminalRuntime {
     public void authorize(){authorized=true;actor.execute(()->{nextTick=0;tick();});}
     public synchronized void pauseCamera(){scanning=false;viewEpoch++;}
     public synchronized boolean startCamera(boolean newRound){
+        // A camera interruption must not consume a requested verification round.
+        if(newRound)newRoundPending=true;
         refreshNetwork();
         if(!ready()||hasReview())return false;
         long epoch=++viewEpoch;
         scanning=true;
         if(!algorithms.offer(()->{
-            if(scanning&&epoch==viewEpoch){
-                if(newRound)gate.reset();
-                else gate.interruptFrames();
+            synchronized(this){
+                if(!scanning||epoch!=viewEpoch)return;
+                if(newRoundPending){
+                    gate.reset();
+                    newRoundPending=false;
+                }else gate.interruptFrames();
             }
         })){
             pauseCamera();
@@ -422,19 +461,22 @@ public final class TerminalRuntime {
             next=new PlatformClient(origin);
             JSONObject info=next.request("/api/terminal/login",new JSONObject().put("username",username).put("password",password));
             next.token(info.getString("accessToken"));
+            String canonical=info.optString("username");
+            if(canonical.isEmpty())throw new IllegalStateException("平台未返回登录账号，请检查平台版本");
+            if(session!=null&&!session.getString("username").equals(canonical))throw new IllegalStateException("平台账号与当前会话不一致，请重新验证原账号");
             String fingerprint=fingerprint();
             String sessionOrigin=session==null?next.origin():session.getString("origin");
             boolean changingPlatform=!store.libraryBelongsTo(sessionOrigin);
             String libraryId=store.libraryIdForBind(sessionOrigin);
             JSONObject binding=next.request("/api/terminal/bind",new JSONObject().put("protocolVersion",2).put("fingerprint",fingerprint).put("appVersion",TerminalProtocol.VERSION).put("libraryId",libraryId));
             if(!"SHARED".equals(binding.optString("libraryMode"))||!libraryId.equals(binding.optString("libraryId"))){throw new IllegalStateException("平台未确认共享人员库，请先更新平台");}
-            binding.put("origin",sessionOrigin).put("fingerprint",fingerprint).put("username",username).put("accessToken",info.getString("accessToken"));
+            binding.put("origin",sessionOrigin).put("fingerprint",fingerprint).put("username",canonical).put("accessToken",info.getString("accessToken"));
             session=store.bind(binding);
             if(changingPlatform)libraryResetPending=true;
             hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
             algorithms.offer(gate::reset);
             if(changingPlatform)reviewOutcome=new JSONObject();else refreshReview();
-            lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+username+"\n平台信息：等待同步";
+            lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+canonical+"\n平台信息：等待同步";
           }catch(Exception e){if(next!=null)next.logout();signingIn=false;String error=safe(e);emit(error);complete(done,error);return;}
           signingIn=false;presence.retry();emit("账号已登录、设备已登记，正在同步平台信息");complete(done,null);
           TerminalLicenseManager.get(context).startIfIdle();
@@ -520,14 +562,15 @@ public final class TerminalRuntime {
         }
         long batchStarted=SystemClock.elapsedRealtime();
         JSONArray receipts=new JSONArray();Exception failure=null;
+        PlatformClient.PhotoDeferredException deferred=null;
         java.util.Map<Long,java.io.IOException> photoFailures=new java.util.LinkedHashMap<>();
         for(int i=0;i<tasks.length()&&i<requestedLimit;i++){
             if(i>0&&SystemClock.elapsedRealtime()-batchStarted>TerminalSyncSchedule.batchBudgetMillis(mode))break;
-            emit("正在同步人员，本批第"+(i+1)+"项；本地已保存特征："+store.faces());
             JSONObject task=tasks.getJSONObject(i);
             String op=task.getString("operation");
             // An older platform may ignore cleanupOnly on the request.
-            if(cleanupOnly&&!"DELETE".equals(op)&&!"DISCARD".equals(op))continue;
+            if((cleanupOnly||(deferred!=null&&deferred.pauseDownloads))&&!"DELETE".equals(op)&&!"DISCARD".equals(op))continue;
+            emit("正在同步人员，本批第"+(i+1)+"项；本地已保存特征："+store.faces());
             JSONObject ack=TerminalProtocol.ref(session);
             long taskId=task.getLong("taskId");
             ack.put("taskId",taskId).put("receipt",task.getString("receipt")).put("targetHash",task.getString("targetHash")).put("grantGeneration",task.getLong("grantGeneration"));
@@ -542,6 +585,19 @@ public final class TerminalRuntime {
                     if(!algorithms.call(()->engine.reuse(store,user,hash))){
                         byte[] photo;
                         try {photo=client.photo(task.getString("photoUrl"));}
+                        catch(PlatformClient.PhotoFileUnavailableException e){
+                            // No successful UPSERT or local removal yet. The server schedules
+                            // this delivery's retries and issues a separate DELETE if needed.
+                            receipts.put(ack.put("applied",false).put("photoFailureProof",e.proof).put("error",safe(e)));
+                            continue;
+                        }
+                        catch(PlatformClient.PhotoDeferredException e){
+                            // A negative receipt spends a person's retry allowance. Leave the
+                            // delivery pending and give revocations a slice even after a timeout.
+                            deferred=e;
+                            if(e.pauseDownloads)batchStarted=SystemClock.elapsedRealtime();
+                            continue;
+                        }
                         catch(java.io.IOException e){
                             if(e instanceof PlatformClient.PhotoException&&((PlatformClient.PhotoException)e).rejected)throw e;
                             ack.put("applied",false).put("error",safe(e));
@@ -575,10 +631,16 @@ public final class TerminalRuntime {
                 if(results.length()!=receipts.length())throw new IllegalStateException("平台批量回执数量不一致，保留本地特征并重试");
                 for(int i=0;i<results.length();i++){
                     JSONObject result=results.getJSONObject(i);
-                    long taskId=receipts.getJSONObject(i).getLong("taskId");
+                    JSONObject receipt=receipts.getJSONObject(i);
+                    long taskId=receipt.getLong("taskId");
                     boolean matched=result.optLong("taskId")==taskId;
                     if(matched&&result.optBoolean("acknowledged")){
                         if(result.optBoolean("superseded"))photoFailures.remove(taskId);
+                    }else if(matched&&!receipt.optString("photoFailureProof").isEmpty()
+                        &&result.optBoolean("photoFailureRecorded")&&result.optBoolean("retryRequired")){
+                        // Still pending. A scheduled per-file retry must not pause healthy
+                        // downloads or imply the old template has been removed.
+                        pendingPeople=true;
                     }else if(failure==null){
                         String message=matched?result.optString("message").trim():"";
                         throw new IllegalStateException(message.isEmpty()?"人员任务回执尚未确认，将自动重试":message);
@@ -588,6 +650,7 @@ public final class TerminalRuntime {
         }
         if(failure!=null)throw failure;
         if(!photoFailures.isEmpty())throw photoFailures.values().iterator().next();
+        if(deferred!=null)throw deferred;
     }
     private JSONArray confirmPeople(JSONArray receipts) throws Exception {
         try {
@@ -621,7 +684,7 @@ public final class TerminalRuntime {
         actor.execute(()->{try{
             if(sessionId.equals(currentSessionId())&&eventId.equals(reviewOutcome.optString("eventId"))&&!reviewOutcome.optString("result").isEmpty()){
                 store.clearReview(sessionId,eventId);
-                if(!eventId.equals(latestOutcome.optString("eventId")))latestOutcome=reviewOutcome;
+                if(!eventId.equals(latestOutcome.optString("eventId"))||latestOutcome.optLong("sequence")<=0)latestOutcome=reviewOutcome;
                 refreshReview();
                 if(exitingSession())nextTick=0;
                 emit(lastStatus);
@@ -635,7 +698,14 @@ public final class TerminalRuntime {
     }
     private void acknowledge(JSONObject e,JSONObject response) throws Exception {
         JSONObject ack=TerminalProtocol.ref(e).put("eventId",e.getString("eventId")).put("sequence",e.getLong("sequence")).put("receipt",response.getString("receipt"));
-        if(!client.request("/api/terminal/recovery/events/ack",ack).optBoolean("acknowledged"))throw new IllegalStateException("核验回执尚未确认");store.confirmed(e);pendingEvents=store.pendingCount(session.getString("sessionId"));if(e.optString("eventId").equals(latestOutcome.optString("eventId"))){latestOutcome=new JSONObject(latestOutcome.toString()).put("confirmed",true);emit(lastStatus);}
+        if(!client.request("/api/terminal/recovery/events/ack",ack).optBoolean("acknowledged"))throw new IllegalStateException("核验回执尚未确认");
+        store.confirmed(e);
+        eventRevision++;
+        pendingEvents=store.pendingCount(session.getString("sessionId"));
+        if(e.optString("eventId").equals(latestOutcome.optString("eventId"))){
+            latestOutcome=new JSONObject(latestOutcome.toString()).put("confirmed",true);
+            emit(lastStatus);
+        }
     }
     private void upload() throws Exception {
         String id=currentSessionId();
@@ -674,12 +744,14 @@ public final class TerminalRuntime {
         event.remove("savedResponse");
         if(event.optBoolean("localReceiptUnreadable")||event.optBoolean("localReceiptLookup")){
             String resultCode=event.optString("localReceiptResult"),reason=event.optString("localReceiptReason");
+            boolean archived=event.optBoolean("localArchivedReceipt");
+            event.remove("localArchivedReceipt");
             event.remove("localReceiptUnreadable");
             event.remove("localReceiptLookup");
             event.remove("localReceiptResult");
             event.remove("localReceiptReason");
             result=readOriginalReceipt(event,resultCode,reason);
-            if("PASS".equals(result.optString("result"))&&!hasReview())store.requireReview(currentSessionId(),event.getString("eventId"));
+            if(!archived&&"PASS".equals(result.optString("result"))&&!hasReview())store.requireReview(currentSessionId(),event.getString("eventId"));
             store.receipt(event,result);
         }else if(result==null){
             result=client.request("/api/terminal/recovery/events",event);
@@ -793,6 +865,7 @@ public final class TerminalRuntime {
         String receiptProblem="";
         try {
             syncStep("上传并确认本机入园记录");
+            long beforeUpload=pendingEvents;
             try{upload();}
             catch(Exception error){
                 failed=true;ready=false;receiptProblem=TerminalMessages.recoveryGuidance(safe(error));
@@ -805,6 +878,13 @@ public final class TerminalRuntime {
                 return;
             }
             String state=session.getString("state");
+            if("ACTIVE".equals(state)&&!loginExpired&&pendingEvents>0&&pendingEvents<beforeUpload){
+                // Give a successful partial journal page another turn before
+                // background photos can put the whole session into backoff.
+                ready=false;
+                emit("正在确认入园记录，剩余 "+pendingEvents+" 条");
+                return;
+            }
             if("DRAINING".equals(state)){
                 if(sdkWork&&!hasReview()&&pendingEvents==0&&engine.loading()&&!modelFailed&&!algorithms.stalled()&&SystemClock.elapsedRealtime()<nextDrainReleaseProbe&&!prepare())return;
                 finishDrain();return;
@@ -831,7 +911,7 @@ public final class TerminalRuntime {
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
             if(syncWorkDue(SystemClock.elapsedRealtime())){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready))heartbeat(true);
-            try{store.cleanup(System.currentTimeMillis());lastSyncError="";}
+            try{cleanupConfirmedRecords();lastSyncError="";}
             catch(RuntimeException maintenanceError){
                 lastSyncError="本机历史记录整理未完成，原记录已保留："+safe(maintenanceError);
             }
@@ -853,7 +933,16 @@ public final class TerminalRuntime {
     public void retry(){
         if(retryQueued.compareAndSet(false,true)){
             emit(loginExpired?"正在恢复原会话的记录和退出进度":"正在检查平台变更与待确认记录；本地人员库保留");
-            actor.execute(()->{try{nextTick=0;pausedSyncProbeAt=0;tick();}finally{retryQueued.set(false);}});
+            actor.execute(()->{
+                long connection=networkEpoch;
+                try{nextTick=0;pausedSyncProbeAt=0;tick();}
+                finally{
+                    retryQueued.set(false);
+                    // A second handover can arrive while the first heartbeat
+                    // is in flight. Its new network must not inherit old backoff.
+                    if(connection!=networkEpoch&&networkIdentity!=null&&hasSession)retry();
+                }
+            });
         }
     }
     public void exit(Done done){
@@ -935,6 +1024,37 @@ public final class TerminalRuntime {
         algorithmStallReason="人脸识别超过15秒未返回，已暂停核验；请在系统应用信息中强行停止后重新打开，原账号和记录保留，不要卸载或清除数据";
         ready=false;pauseCamera();presence.sdk("AUTHORIZED","ERROR");emit(algorithmStallReason);
     }
+    // A delayed result belongs to the original visitor. A saved receipt may
+    // still be reviewed, but it must not announce a pass to the next visitor.
+    private static final long LIVE_RESULT_WINDOW_MS=6000;
+    private void watchDecision(long epoch,long matchedAt,String eventId){
+        main.postDelayed(()->{
+            Listener view=listener;
+            if(view!=null&&scanning&&epoch==viewEpoch&&eventId.equals(reviewOutcome.optString("eventId")))
+                view.diagnostics("正在等平台确认，请勿重复刷脸");
+        },1000);
+        main.postDelayed(()->{
+            Listener view=listener;
+            if(view!=null&&scanning&&epoch==viewEpoch&&eventId.equals(reviewOutcome.optString("eventId")))
+                view.result("平台响应较慢，请先核对本次结果","",false,"review");
+        },Math.max(0,LIVE_RESULT_WINDOW_MS-(SystemClock.elapsedRealtime()-matchedAt)));
+    }
+    private JSONObject verifyLive(long epoch,long connection,long matchedAt,JSONObject event) throws Exception {
+        try{return client.request("/api/terminal/verify",event);}
+        catch(PlatformClient.ApiException error){
+            // Retry only a proven queue refusal, never a lost response. Keep the
+            // journal actor serialized so recovery cannot overtake this attempt.
+            long delay=error.retryAfterMillis;
+            if(error.status!=503||!error.verificationNotStarted||delay!=1000
+                ||SystemClock.elapsedRealtime()-matchedAt>3000||epoch!=viewEpoch
+                ||!waitingForDecision()||!hasCurrentNetwork(connection))throw error;
+            TimeUnit.MILLISECONDS.sleep(delay+jitter.nextInt(251));
+            if(epoch!=viewEpoch||!waitingForDecision()||!hasCurrentNetwork(connection)
+                ||SystemClock.elapsedRealtime()-matchedAt>=LIVE_RESULT_WINDOW_MS
+                ||!event.optString("eventId").equals(reviewOutcome.optString("eventId")))throw error;
+            return client.request("/api/terminal/verify",event);
+        }
+    }
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
         boolean journaled=false;
         try{
@@ -954,7 +1074,9 @@ public final class TerminalRuntime {
             refreshReview();
             pendingEvents=store.pendingCount(session.getString("sessionId"));boolean saved=false;
             try{
-                JSONObject result=client.request(online?"/api/terminal/verify":"/api/terminal/recovery/events",event);
+                latestOutcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
+                watchDecision(epoch,matchedAt,event.getString("eventId"));
+                JSONObject result=online?verifyLive(epoch,connection,matchedAt,event):client.request("/api/terminal/recovery/events",event);
                 store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
                     .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
                 boolean currentConnection=hasCurrentNetwork(connection);
@@ -967,17 +1089,19 @@ public final class TerminalRuntime {
                 }
                 String display=result.optString("displayText",open?"核验成功，请通行":"暂不可通行");
                 if(!open)display=TerminalDecisionText.describe(match.user>0,result.optString("reason"),display);
-                showDecision(epoch,connection,event,result.optBoolean("duplicate")?"该记录已处理，可点击继续核验开启新一轮":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
+                showDecision(epoch,connection,event,matchedAt,result.optBoolean("duplicate")?"该记录已处理，可点击继续核验开启新一轮":display,result.optBoolean("duplicate")?"":result.optString("speechText"),open,TerminalResultType.of(result.optString("result"),result.optString("reason"),result.optBoolean("duplicate")));
                 acknowledge(event,result);
             }catch(Exception e){
                 if(!saved){
                     ready=false;
-                    JSONObject outcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
-                    latestOutcome=outcome;
+                    // A lost response must be reconciled through the original
+                    // session promptly, even just after a successful idle poll.
+                    nextTick=0;
                     showResult(epoch,"平台结果待核对，请先不要重复刷脸。联网后可查看本次结果。","",false,"review");
                 }
                 // A saved first response is never re-presented if only its ACK failed.
                 lastSyncError=safe(e);
+                if(saved)scheduleAcknowledgementRetry(event,e,0);
                 if(!markLoginExpired(e))emit("记录等待补传或确认："+safe(e));
             }
         }catch(Exception|LinkageError e){ready=false;localFeedback(epoch,"sdk","设备尚未就绪，请联系工作人员");failure(e);}
@@ -999,9 +1123,13 @@ public final class TerminalRuntime {
     private void localFeedback(long epoch,String key,String fallback){localFeedback(epoch,key,fallback,new JSONObject());}
     private void localFeedback(long epoch,String key,String fallback,JSONObject outcome){latestOutcome=outcome;JSONObject messages=feedback.optJSONObject("messages"),item=messages==null?null:messages.optJSONObject(key);showResult(epoch,item==null?fallback:item.optString("text",fallback),feedback.optBoolean("voiceEnabled",true)?(item==null?fallback:item.optString("speech")):"",false,key);}
     private void showResult(long epoch,String text,String speech,boolean open,String type){main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(readyNetworkEpoch)))l.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);});}
-    private void showDecision(long epoch,long connection,JSONObject event,String text,String speech,boolean open,String type){
+    private void showDecision(long epoch,long connection,JSONObject event,long matchedAt,String text,String speech,boolean open,String type){
         main.post(()->{
             Listener view=listener;
+            if(view!=null&&scanning&&epoch==viewEpoch&&SystemClock.elapsedRealtime()-matchedAt>=LIVE_RESULT_WINDOW_MS){
+                view.result("请核对本次结果","",false,"review");
+                return;
+            }
             boolean shown=view!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(connection))
                 &&view.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);
             if(shown)actor.execute(()->{try{
@@ -1012,11 +1140,95 @@ public final class TerminalRuntime {
         });
     }
     private volatile JSONObject latestOutcome=new JSONObject();
+    private final AtomicBoolean manualAckQueued=new AtomicBoolean();
+    private String lastFastAckEvent="";
+    private long lastFastAckAt;
+    private void scheduleAcknowledgementRetry(JSONObject event,Exception failure,int attempt){
+        if(attempt>=3)return; // Regular journal recovery stays responsible for longer outages.
+        if(failure instanceof PlatformClient.ApiException){
+            int status=((PlatformClient.ApiException)failure).status;
+            if(status>=400&&status<500&&status!=408)return; // Includes Retry-After and conflict reconciliation.
+        }
+        String sessionId=event.optString("sessionId"),eventId=event.optString("eventId");
+        long minimum=failure instanceof PlatformClient.ApiException?((PlatformClient.ApiException)failure).retryAfterMillis:0;
+        if(minimum>5000)return; // Longer outages stay with journal recovery.
+        long delay=Math.max(750L<<attempt,minimum);
+        actor.schedule(()->retrySavedAcknowledgement(sessionId,eventId,attempt+1),delay,TimeUnit.MILLISECONDS);
+    }
+    public void retryPendingAcknowledgement(String eventId){
+        String id=currentSessionId();
+        if(id.isEmpty()||eventId==null||eventId.isEmpty()||!manualAckQueued.compareAndSet(false,true))return;
+        actor.execute(()->{
+            try{retrySavedAcknowledgement(id,eventId,-1);}
+            finally{manualAckQueued.set(false);}
+        });
+    }
+    // Run on the journal actor. A delayed callback can race a regular tick, a new
+    // visitor, or a logout. Only the original, still-unconfirmed receipt may be sent.
+    private void retrySavedAcknowledgement(String sessionId,String eventId,int attempt){
+        JSONObject outcome=latestOutcome;
+        long sequence=outcome.optLong("sequence"),now=SystemClock.elapsedRealtime();
+        if(sequence<=0||!sessionId.equals(currentSessionId())||session==null
+                ||!eventId.equals(outcome.optString("eventId"))||outcome.optBoolean("confirmed"))return;
+        long remaining=600-(now-lastFastAckAt);
+        if(eventId.equals(lastFastAckEvent)&&remaining>0){
+            if(attempt>0)actor.schedule(()->retrySavedAcknowledgement(sessionId,eventId,attempt),remaining,TimeUnit.MILLISECONDS);
+            return;
+        }
+        try{
+            java.util.List<JSONObject> rows=store.pending(sessionId,sequence-1);
+            if(rows.isEmpty())return;
+            JSONObject event=rows.get(0),response=event.optJSONObject("savedResponse");
+            if(response==null||sequence!=event.optLong("sequence")||!eventId.equals(event.optString("eventId"))
+                    ||!sessionId.equals(event.optString("sessionId"))
+                    ||!session.optString("sessionToken").equals(event.optString("sessionToken"))
+                    ||session.optLong("generation")!=event.optLong("generation"))return;
+            TerminalProtocol.validateReceipt(event,response);
+            lastFastAckEvent=eventId;lastFastAckAt=now;
+            try{acknowledge(event,response);}
+            catch(Exception error){
+                if(attempt>0)scheduleAcknowledgementRetry(event,error,attempt);
+                if(!markLoginExpired(error))emit("记录已保存，正在重试确认，请勿重复核验");
+                return;
+            }
+            if(!ready)nextTick=0;
+            if(hasReview())refreshReview();
+            emit("本次记录已确认");
+        }catch(Exception error){
+            lastSyncError=safe(error);
+            emit("本机记录待核对："+lastSyncError);
+        }
+    }
     public JSONObject outcome(){try{return new JSONObject(latestOutcome.toString());}catch(Exception e){return new JSONObject();}}
     public boolean voiceAllowed(){return feedback.optBoolean("voiceEnabled",true);}
-    private JSONObject todayCache;
-    private String todayCacheSession="",todayCacheDay="";
-    private long todayCachedAt,todayCacheRevision;
+    private void cleanupConfirmedRecords(){
+        TerminalPlatformClock clock=platformClock;
+        if(clock!=null)store.cleanup(clock.at(SystemClock.elapsedRealtime()));
+    }
+    public String platformDay(){return platformDay(0);}
+    public String platformDay(int subtractDays){
+        TerminalPlatformClock clock=platformClock;
+        long now=clock==null?System.currentTimeMillis():clock.at(SystemClock.elapsedRealtime());
+        return TerminalPlatformClock.day(now,subtractDays);
+    }
+    // Only touched on the serial reporting worker. Queued duplicate reads share a
+    // short-lived snapshot, never across identities, platform days or new receipts.
+    private final class HomeCache {
+        String sessionId="",day="",payload;
+        long revision,loadedAt;
+        JSONObject load(PlatformClient connection,String id,boolean recent) throws Exception {
+            long now=SystemClock.elapsedRealtime(),currentRevision=eventRevision;
+            String currentDay=platformDay();
+            if(payload==null||!id.equals(sessionId)||!currentDay.equals(day)||currentRevision!=revision||now-loadedAt>=15000){
+                JSONObject result=recent?connection.recentRecords(currentDay):connection.request("/api/terminal/today",null);
+                payload=result.toString();
+                sessionId=id;day=currentDay;revision=currentRevision;loadedAt=now;
+                return result;
+            }
+            return new JSONObject(payload);
+        }
+    }
+    private final HomeCache todayCache=new HomeCache(),recentCache=new HomeCache();
     private volatile long eventRevision;
     public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,RecordBackupDone done){
         pauseCamera();actor.execute(()->{int incomplete=0;try{
@@ -1051,17 +1263,7 @@ public final class TerminalRuntime {
         }catch(Exception e){main.post(()->done.done(safe(e),0));}finally{java.util.Arrays.fill(password,'\0');}});
     }
     public void today(Stats done){
-        readPlatform(done,(connection,id)->{
-            java.text.SimpleDateFormat fmt=new java.text.SimpleDateFormat("yyyy-MM-dd",java.util.Locale.US);
-            fmt.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
-            String day=fmt.format(new java.util.Date());
-            long revision=eventRevision;
-            if(todayCache==null||!id.equals(todayCacheSession)||!day.equals(todayCacheDay)||revision!=todayCacheRevision||SystemClock.elapsedRealtime()-todayCachedAt>15000){
-                todayCache=connection.request("/api/terminal/today",null);
-                todayCacheSession=id;todayCacheDay=day;todayCachedAt=SystemClock.elapsedRealtime();todayCacheRevision=revision;
-            }
-            return new JSONObject(todayCache.toString());
-        });
+        readPlatform(done,(connection,id)->todayCache.load(connection,id,false));
     }
     private interface Read {JSONObject load(PlatformClient client,String sessionId) throws Exception;}
     private PlatformClient readClient;
@@ -1074,13 +1276,14 @@ public final class TerminalRuntime {
         JSONObject current=session;
         if(current==null){main.post(()->done.done(null,"请先登录"));return;}
         String id=current.optString("sessionId"),origin=current.optString("origin"),token=current.optString("accessToken");
-        reads.execute(()->{
+        Runnable request=()->{
             JSONObject result=null;String error=null;
             try{
                 if(!sameLogin(id,token))throw new IllegalStateException("登录状态已变化，请重新查询");
                 if(readClient==null||!origin.equals(readClientOrigin)||!token.equals(readClientToken)){
                     readClient=new PlatformClient(origin);readClient.token(token);
-                    readClientOrigin=origin;readClientToken=token;todayCache=null;
+                    readClientOrigin=origin;readClientToken=token;
+                    todayCache.payload=null;recentCache.payload=null;
                 }
                 result=read.load(readClient,id);
             }catch(Exception e){
@@ -1091,18 +1294,32 @@ public final class TerminalRuntime {
             }
             JSONObject data=result;String message=error;
             main.post(()->{if(sameLogin(id,token))done.done(data,message);else done.done(null,"登录状态已变化，请重新查询");});
-        });
+        };
+        try{reads.execute(request);}
+        catch(java.util.concurrent.RejectedExecutionException busy){
+            main.post(()->done.done(null,"查询较多，请稍后重试"));
+        }
     }
     public void localRecords(Stats done){actor.execute(()->{try{
         if(session==null)throw new IllegalStateException("请先登录");
-        JSONObject result=store.dashboard(session.getString("sessionId"));
+        // Maintenance and uninstall checks need counters only. Do not decrypt
+        // every event on the same actor that confirms a visitor's receipt.
+        JSONObject result=new JSONObject().put("pending",store.pendingCount(session.getString("sessionId"))).put("localFaces",store.faces());
         result.put("libraryMode",session.optString("libraryMode")).put("sdkReady",engine.ready()).put("appVersion",TerminalProtocol.VERSION);
         main.post(()->done.done(result,null));
     }catch(Exception e){main.post(()->done.done(null,safe(e)));}});}
-    public void records(String from,String to,String result,String receipt,String search,long scenic,int page,Stats done){
-        readPlatform(done,(connection,id)->connection.records(from,to,result,receipt,search,scenic,page));
+    String recordScope(){
+        JSONObject current=session;
+        if(current==null||loginExpired)return "";
+        return current.optString("origin")+"\n"+current.optString("sessionId")+"\n"+current.optLong("generation")
+            +"\n"+uiProfile.optLong("scenicId")+"\n"+platformDay()+"\n"+eventRevision+"\n"+networkEpoch;
     }
-    public void recentRecords(Stats done){java.text.SimpleDateFormat format=new java.text.SimpleDateFormat("yyyy-MM-dd",java.util.Locale.US);format.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Shanghai"));String day=format.format(new java.util.Date());records(day,day,"","","",0,1,done);}
+    public void records(String from,String to,String result,String receipt,String search,long scenic,int page,String summaryKey,Stats done){
+        readPlatform(done,(connection,id)->connection.records(from,to,result,receipt,search,scenic,page,summaryKey));
+    }
+    public void recentRecords(Stats done){
+        readPlatform(done,(connection,id)->recentCache.load(connection,id,true));
+    }
     public void statistics(String from,String to,Stats done){
         readPlatform(done,(connection,id)->connection.statistics(from,to));
     }
