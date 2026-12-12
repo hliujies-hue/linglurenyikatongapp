@@ -17,6 +17,7 @@ public final class PlatformClient {
     private final ConcurrentHashMap<String,Long> busyUntilByRoute=new ConcurrentHashMap<>();
     public static final class ApiException extends TerminalDrainCoordinator.ResponseException {
         static final int RECEIPT_MISMATCH=40982;
+        static final int LOCAL_BUSY=-1;
         final int code;
         ApiException(int status,String message){this(status,0,message);}
         final long retryAfterMillis;
@@ -74,7 +75,7 @@ public final class PlatformClient {
         if(wait>0)throw new ApiException(429,"平台限流保护中，请等待"+((wait+999)/1000)+"秒后重试；本机记录保留");
         Long busyUntil=busyUntilByRoute.get(route);
         long busyNanos=busyUntil==null?0:busyUntil-System.nanoTime();
-        if(busyNanos>0)throw new ApiException(503,0,"平台繁忙，稍后自动重试",(busyNanos+999999L)/1000000L,false);
+        if(busyNanos>0)throw new ApiException(503,ApiException.LOCAL_BUSY,"平台繁忙，稍后自动重试",(busyNanos+999999L)/1000000L,false);
         HttpsURLConnection connection=(HttpsURLConnection)new URL(origin+path).openConnection();configure(connection);
         if("/api/terminal/verify".equals(route)||"/api/terminal/recovery/events/ack".equals(route)){
             connection.setConnectTimeout(3000);

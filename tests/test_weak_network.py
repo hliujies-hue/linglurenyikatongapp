@@ -25,7 +25,8 @@ class WeakNetworkTest {
     record JSONObject(String id){String optString(String key){return id;}}
     static class PlatformClient {
         static class ApiException extends Exception {
-            int status=503;
+            static final int LOCAL_BUSY=-1;
+            int status=503,code=0;
             long retryAfterMillis=1000;
             boolean verificationNotStarted=true;
         }
@@ -90,6 +91,24 @@ class WeakNetworkTest {
     }
     public static void main(String[] args)throws Exception{
         for(int i=0;i<=11;i++)attempt(i);
+        PlatformClient.ApiException error=new PlatformClient.ApiException();
+        check("TERMINAL_BUSY".equals(verificationFailure(error)),"explicit queue refusal");
+        error.verificationNotStarted=false;
+        check(verificationFailure(error).isEmpty(),"unknown gateway outcome");
+        error.code=PlatformClient.ApiException.LOCAL_BUSY;
+        check("TERMINAL_BUSY".equals(verificationFailure(error)),"local cooldown");
+        error.code=0;error.status=429;
+        check("TERMINAL_RATE_LIMIT".equals(verificationFailure(error)),"request throttled");
+        error.status=401;
+        check("TERMINAL_LOGIN_EXPIRED".equals(verificationFailure(error)),"login expired");
+        for(int status:new int[]{400,403,409}){
+            error.status=status;error.code=0;
+            check(verificationFailure(error).isEmpty(),"unparsed gateway error");
+            error.code=status*100+1;
+            check("TERMINAL_VERIFY_REJECTED".equals(verificationFailure(error)),"explicit rejection");
+        }
+        check(verificationFailure(new SocketTimeoutException()).isEmpty(),"lost response");
+        check(verificationFailure(new IllegalStateException()).isEmpty(),"local receipt failure");
         for(int i=0;i<3;i++){
             WeakNetworkTest t=new WeakNetworkTest();SystemClock.now=800;
             t.watchDecision(1,0,"one");

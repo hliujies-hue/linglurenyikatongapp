@@ -158,23 +158,34 @@ public final class TerminalRuntime {
         if(signingIn){complete(done,"上一笔登录仍在处理中");return;}
         if(password==null||password.isEmpty()){complete(done,"请输入当前账号密码");return;}
         signingIn=true;pauseCamera();ready=false;platformSynced=false;
-        actor.execute(()->{String error=null;boolean restored=false;try{
+        actor.execute(()->{String error=null;boolean restored=false;PlatformClient unused=null;try{
             if(session==null||!session.getString("sessionId").equals(expectedSessionId))throw new IllegalStateException("账号会话已变更，请重新打开验证窗口");
             PlatformClient renewed=new PlatformClient(session.getString("origin"));
-            JSONObject reply=renewed.request("/api/terminal/login",new JSONObject().put("username",session.getString("username")).put("password",password));
+            JSONObject reply=renewed.request("/api/terminal/login",new JSONObject().put("username",session.getString("username"))
+                .put("password",password).put("originalSession",TerminalProtocol.ref(session)));
+            String token=reply.getString("accessToken");
+            if(token.isEmpty())throw new IllegalStateException("平台未返回登录凭证");
+            renewed.token(token);
+            if(!token.equals(session.optString("accessToken")))unused=renewed;
+            // A removed account's username may have been reassigned. Require
+            // the server's verification against the original immutable account.
+            if(!expectedSessionId.equals(reply.optString("verifiedSessionId"))||session.getLong("generation")!=reply.optLong("verifiedGeneration"))
+                throw new IllegalStateException("平台未确认原设备会话，请更新配套平台或完成原账号同步退出");
             String account=reply.optString("username"),original=session.getString("username");
             if(account.isEmpty()||!(original.equals(account)||(original.matches("[ -~]+")&&account.matches("[ -~]+")&&original.equalsIgnoreCase(account))))
                 throw new IllegalStateException("平台返回的账号与当前账号不一致，原会话已保留");
-            String token=reply.getString("accessToken");
-            if(token.isEmpty())throw new IllegalStateException("平台未返回登录凭证");
             PlatformClient previous=client;
-            boolean rotate=previous!=null&&!token.equals(session.optString("accessToken"));
+            boolean rotate=previous!=null&&unused!=null;
             store.updateAccessToken(session.getString("sessionId"),token,account);
-            session=store.active();renewed.token(token);client=renewed;
+            unused=null;
+            session=store.active();client=renewed;
             if(rotate)configWorker.execute(previous::logout);
             loginExpired=false;lastSyncError="";platformSynced=false;nextTick=0;syncFailures=0;
             restored=true;
-        }catch(Exception e){error=safe(e);}finally{signingIn=false;}
+        }catch(Exception e){error=safe(e);}finally{
+            signingIn=false;
+            if(unused!=null)configWorker.execute(unused::logout);
+        }
             // Release the login gate before notifying the UI or attempting synchronization.
             complete(done,error);
             if(restored){emit("账号验证成功，正在恢复平台同步；本地人员和记录保留");tick();}
@@ -1059,6 +1070,18 @@ public final class TerminalRuntime {
             return client.request("/api/terminal/verify",event);
         }
     }
+    // Only a definite refusal can refine the pre-request fallback. A timeout,
+    // broken response or unmarked gateway error still needs reconciliation.
+    private static String verificationFailure(Exception failure){
+        if(!(failure instanceof PlatformClient.ApiException))return "";
+        PlatformClient.ApiException error=(PlatformClient.ApiException)failure;
+        if(error.status==401)return "TERMINAL_LOGIN_EXPIRED";
+        if(error.status==429)return "TERMINAL_RATE_LIMIT";
+        if(error.status==503&&(error.verificationNotStarted||error.code==PlatformClient.ApiException.LOCAL_BUSY))return "TERMINAL_BUSY";
+        if((error.status==409&&error.code==40901)||(error.status==403&&error.code==40301)
+            ||(error.status==400&&error.code==40001))return "TERMINAL_VERIFY_REJECTED";
+        return "";
+    }
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
         boolean journaled=false;
         try{
@@ -1101,6 +1124,15 @@ public final class TerminalRuntime {
                     // A lost response must be reconciled through the original
                     // session promptly, even just after a successful idle poll.
                     nextTick=0;
+                    String reason=online?verificationFailure(e):"";
+                    if(!reason.isEmpty()){
+                        try{store.recordVerificationFailure(event,reason);}
+                        catch(Exception storageError){
+                            markLoginExpired(e);
+                            failure(storageError);
+                            return;
+                        }
+                    }
                     showResult(epoch,"平台结果待核对，请先不要重复刷脸。联网后可查看本次结果。","",false,"review");
                 }
                 // A saved first response is never re-presented if only its ACK failed.

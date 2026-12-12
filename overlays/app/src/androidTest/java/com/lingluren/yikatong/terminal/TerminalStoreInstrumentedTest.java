@@ -66,6 +66,29 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   try{store.updateAccessToken(id,"","Staff");fail("saved empty token");}catch(IllegalArgumentException expected){}
   assertEquals("renewed-DRAINING",store.active().getString("accessToken"));assertEquals(pending,store.pending(id).get(0).toString());
  }
+ public void testVerificationRefusalSurvivesRecoveryWithoutOverwritingReceipt() throws Exception {
+  String id=repeat("a",48),origin="https://example.test",phone="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  JSONObject event=store.eventForPresentation(42,"PLATFORM_TIMEOUT",1700000000000L);
+  JSONObject before=store.backupRecords(origin,phone);
+  store.recordVerificationFailure(event,"TERMINAL_BUSY");
+  store.close();store=new TerminalStore(context,name);
+  assertEquals(0,store.restoreRecords(before,origin,phone));
+  JSONObject pending=store.pending(id).get(0);
+  assertEquals("TERMINAL_BUSY",pending.getString("verifyFailure"));
+  assertEquals("PLATFORM_TIMEOUT",pending.getString("failure"));
+  assertEquals(event.getString("eventId"),pending.getString("eventId"));
+  assertEquals(event.getLong("sequence"),pending.getLong("sequence"));
+  assertEquals(event.getString("occurredAt"),pending.getString("occurredAt"));
+  assertEquals(1L,store.pendingCount(id));
+  store.receipt(pending,receipt(pending).put("duplicate",true).put("open",false));
+  try{store.recordVerificationFailure(pending,"TERMINAL_RATE_LIMIT");fail("overwrote original receipt");}
+  catch(IllegalStateException expected){}
+  assertEquals("PASS",store.review(id).getString("result"));
+  assertFalse(TerminalProtocol.canOpen(store.pending(id).get(0).getJSONObject("savedResponse")));
+  store.confirmed(pending);
+  assertEquals(0L,store.pendingCount(id));
+ }
  public void testUnpresentedDecisionSurvivesRestartAndKeepsOriginalReceipt() throws Exception {
   String id=repeat("a",48);store.bind(session(id));
   JSONObject event=store.event(42,"PLATFORM_TIMEOUT",0);

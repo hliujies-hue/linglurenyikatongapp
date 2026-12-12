@@ -1031,3 +1031,13 @@ a80fde4 真机编译成功，但 native self-query 进程 SIGSEGV。用户 crash
 - `tests/test_home_receipts.py` 执行实际首页刷新逻辑，模拟 30 次快速恢复前台、统计不变时本机确认、其他设备确认、迟到响应、账号和网络切换。待确认时连续恢复仅触发 1 次列表读取，全部确认后连续 7 轮不再读列表。扩展 `tests/test_receipt_recovery.py` 验证弱网重复丢失 20 次确认响应，只补传 1 次原事件，成功确认后立即使缓存失效。19 项 Python、16 项 Java 主机检查通过，包括原会话重试和离线暂停核验。未测真机请求耗时及响应字节。
 - `overlays/app/build.gradle` 和 `TerminalProtocol.java` 同步为 187 / `0.7.68-home-receipts`。本地原签名离线 release 共 90,236,876 字节，SHA-256 `7894c5158b47e08d2d2b5fdf8efa957234939f80ee9a2d3b4685d93ca4b58324`。v1/v2 通过，证书与 186 一致，最低 API 21，包含 arm64-v8a 和 armeabi-v7a，未请求 READ_PHONE_STATE。58 个 overlay 与实际构建目录逐一核对一致。Lint 0 错误、424 项警告，验签 22 条 META-INF 提示，Gradle 单元测试无测试源。
 - 本轮仅改 APP。本地构建时尚未提交、发布或安装，未改签名、SDK 授权和未确认记录。待原机覆盖升级后实测弱网断线、恢复补传、共享设备回执刷新和退出切换。
+
+## YKT-134 原会话恢复、同步退出与核验拒绝原因（2026-12-13）
+
+- Android 基线 `42aa21b1bd56ac133b8947ded4b15da371050b0a`，配套平台基线 `9474c07cb7142fc338ebbfad3b4378b5573ff927`。先更新平台，再发布原签名 APP。平台未确认原会话时保留旧凭据和待确认记录。无需卸载、清除数据或重新生成签名。
+- 01、02 由配套平台处理。`TerminalRuntime.prepare` 确认共享人员库前已经请求退出时，平台允许同一代次在退出中补交或重试确认。仍须完成原人员任务、核验补传和真实回执，退出期间暂停核验。重装恢复在原业务心跳外检查当前会话最近 90 秒的新记录、人员投递及首次确认时间。仅通信上报和单纯重读旧回执不延长业务就绪时间。
+- 07 `TerminalRuntime.reauthenticate` 使用 `TerminalProtocol.ref` 提交原设备会话。平台在登录事务内核对原账号 ID、景区、设备及代次。手机确认响应中的会话和代次后才更新凭据。同名新账号、旧平台缺少确认、会话已更换或已退出时不能接管原记录。
+- 08 `PlatformClient`、`TerminalRuntime`、`TerminalStore` 在原待确认事件上保存明确的登录失效、限流、服务繁忙或平台拒绝原因。重试沿用事件编号、序号、发生时间和原会话。超时或响应丢失仍核对原结果，平台已有回执优先，补传不能触发放行。保留原失败字段以兼容旧平台，不修改已收到的回执。
+- 16 项 Java、19 项 Python 主机检查通过，包含 `test_session_recovery.py`、`test_platform_client_rate_limit.py`、`test_weak_network.py` 和 `test_terminal_retention.py`。主机内存 SQLite 的 20 万条合成记录中，单笔拒绝原因的查询与更新均命中索引，合计 0.051 ms。657 批清理保留待确认、待核对和待查回执。该耗时不含 Android 磁盘、加密或网络开销。仪器测试 `TerminalStoreInstrumentedTest` 新增重启、旧备份和已保存回执保护用例，已离线编译，未在手机执行。
+- `overlays/app/build.gradle`、`TerminalProtocol.java` 的版本为 188 / `0.7.69-session-recovery`。本地原签名离线 release 共 90,237,907 字节，SHA-256 `f4fcafad3e2d9335b29c678f6dc7bd821d034dccc1f9dd4bee74d94fabc5e96e`。v1/v2 通过，证书与 187 一致。最低 API 21，包含 arm64-v8a 和 armeabi-v7a，无 READ_PHONE_STATE。58 个 overlay 与构建目录一致。Lint 0 错误、424 项警告，验签 22 条 META-INF 提示。Gradle 单元测试无测试源。
+- 构建时未提交、发布或安装。待原机覆盖升级后检查 SDK 授权、原会话记录和回执保留，实测首次加载中退出、同名账号重建、弱网断线补传、明确拒绝后的报表和重装恢复保护。

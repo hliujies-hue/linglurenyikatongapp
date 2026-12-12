@@ -215,6 +215,25 @@ public final class TerminalStore extends SQLiteOpenHelper {
             db.setTransactionSuccessful();return out;
         }finally{db.endTransaction();}
     }
+    // The original request must survive an interruption at any point. Keep
+    // its identity and fallback intact, and never rewrite a settled receipt.
+    void recordVerificationFailure(JSONObject event,String reason) throws Exception {
+        if(!"PLATFORM_TIMEOUT".equals(event.optString("failure"))||reason.isEmpty())throw new IllegalArgumentException("核验拒绝原因无效");
+        String[] key={event.getString("sessionId"),event.getString("sequence"),event.getString("eventId")};
+        String where="session_id=? AND sequence=? AND event_id=? AND confirmed_at IS NULL AND response IS NULL AND response_result IS NULL AND recovery_lookup=0";
+        SQLiteDatabase db=getWritableDatabase();
+        db.beginTransaction();
+        try{
+            try(Cursor row=db.rawQuery("SELECT payload FROM events WHERE "+where,key)){
+                if(!row.moveToFirst()||!event.toString().equals(crypto.open(row.getString(0),"payload")))
+                    throw new IllegalStateException("原核验记录已变更，未覆盖原记录");
+            }
+            JSONObject updated=new JSONObject(event.toString()).put("verifyFailure",reason);
+            ContentValues values=new ContentValues();values.put("payload",seal(updated.toString(),"payload"));
+            if(db.update("events",values,where,key)!=1)throw new IllegalStateException("核验拒绝原因保存失败，原记录保留");
+            db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+    }
     void requireReview(String sessionId,String eventId){
         String key="event_review:"+sessionId;
         ContentValues row=new ContentValues();row.put("name",key);row.put("value",seal(eventId,"metadata:"+key));
@@ -380,6 +399,13 @@ public final class TerminalStore extends SQLiteOpenHelper {
             return plain;
         }catch(IllegalStateException|org.json.JSONException unreadable){return null;}
     }
+    private static boolean matchesBackup(String original,String payload) throws Exception {
+        if(original.equals(payload))return true;
+        JSONObject current=new JSONObject(original);
+        // An archive taken before the refusal has the exact original request.
+        // Keep the newer fact in the journal, rejecting every other difference.
+        return current.remove("verifyFailure")!=null&&current.toString().equals(payload);
+    }
     public int restoreRecords(JSONObject archive,String origin,String fingerprint)throws Exception {
         JSONObject active=active();
         if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
@@ -412,13 +438,13 @@ public final class TerminalStore extends SQLiteOpenHelper {
                 try(Cursor existing=db.rawQuery("SELECT event_id,payload,response,response_result,response_reason,confirmed_at,recovery_lookup FROM events WHERE session_id=? AND sequence=?",rowKey)){
                     if(existing.moveToFirst()){
                         String original=readEventJSON(existing.getString(1),"payload");
-                        if(!eventId.equals(existing.getString(0))||(original!=null&&!payload.equals(original)))
+                        if(!eventId.equals(existing.getString(0))||(original!=null&&!matchesBackup(original,payload)))
                             throw new IllegalStateException("备份与现有记录冲突，未覆盖原记录");
                         boolean hadReceipt=!existing.isNull(2)||!existing.isNull(5)||(!existing.isNull(3)&&!existing.getString(3).isEmpty());
                         if(original!=null&&(existing.getInt(6)!=0||!hadReceipt||storedReceipt(event,existing.getString(2))!=null))continue;
                         archiveDamagedRecord(db,existing,id,seq,eventId);
                         ContentValues repair=new ContentValues();
-                        repair.put("payload",seal(payload,"payload"));
+                        repair.put("payload",seal(original!=null?original:payload,"payload"));
                         repair.putNull("response");repair.putNull("confirmed_at");
                         String priorResult=existing.isNull(3)?"":existing.getString(3);
                         String priorReason=existing.isNull(4)?"":existing.getString(4);

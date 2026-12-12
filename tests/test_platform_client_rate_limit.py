@@ -96,7 +96,7 @@ public final class PlatformClientRateLimitTest {
             for(int call=0;call<2;call++){
                 try{live.request("/api/terminal/verify",new org.json.JSONObject());throw new AssertionError("unexpected success");}
                 catch(PlatformClient.ApiException error){
-                    if(error.status!=503||error.retryAfterMillis<=0
+                    if(error.status!=503||error.retryAfterMillis<=0||(call==1)!=(error.code==PlatformClient.ApiException.LOCAL_BUSY)
                         ||error.verificationNotStarted!=(call==0&&host.equals("queued.test")))throw new AssertionError("wrong refusal signal");
                 }
             }

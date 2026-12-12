@@ -20,11 +20,19 @@ public class SessionRecoveryTest {
  interface Done { void done(String error); }
  static class JSONObject {
   final Map<String,String> data=new HashMap<>();
+  JSONObject reference;
+  JSONObject put(String k,JSONObject value){check("originalSession".equals(k),"wrong reference key");reference=value;return this;}
+  long getLong(String key){return Long.parseLong(getString(key));}
+  long optLong(String key){return data.containsKey(key)?getLong(key):0;}
   JSONObject put(String k,String v){data.put(k,v);return this;}
   String optString(String k){return data.getOrDefault(k,"");}
   String getString(String k){if(!data.containsKey(k))throw new IllegalStateException(k);return data.get(k);}
  }
+ static class TerminalProtocol {
+  static JSONObject ref(JSONObject s){return new JSONObject().put("sessionId",s.getString("sessionId")).put("generation",s.getString("generation"));}
+ }
  static class PlatformClient {
+  static String verifiedId,verifiedGeneration;static int retired;
   static Exception failure; static String returnedUser="staff",returnedToken="new-token";static int requests;
   String credential="old-token";
   final String origin;
@@ -32,10 +40,13 @@ public class SessionRecoveryTest {
   static class ApiException extends Exception {int status;ApiException(int s){super("HTTP "+s);status=s;}}
   JSONObject request(String path,JSONObject body)throws Exception {
    requests++;if(failure!=null)throw failure;
-   return new JSONObject().put("username",returnedUser).put("accessToken",returnedToken);
+   check(body.reference!=null&&"original".equals(body.reference.getString("sessionId"))&&body.reference.getLong("generation")==3,"missing original reference");
+   JSONObject reply=new JSONObject().put("username",returnedUser).put("accessToken",returnedToken);
+   if(verifiedId!=null)reply.put("verifiedSessionId",verifiedId).put("verifiedGeneration",verifiedGeneration);
+   return reply;
   }
   void token(String token){credential=token;}
-  void logout(){credential="";}
+  void logout(){credential="";retired++;}
  }
  static class Store {
   JSONObject current;boolean failSave;int writes;
@@ -51,7 +62,7 @@ public class SessionRecoveryTest {
  final Store store=new Store();JSONObject session;PlatformClient client=new PlatformClient("https://example.test");
  boolean signingIn,ready,platformSynced,loginExpired,paused;long nextTick=99;int syncFailures=3,ticks;
  String lastSyncError="expired",lastStatus="";String completion="not-called";boolean callbackBusy;
- SessionRecoveryTest(){session=new JSONObject().put("sessionId","original").put("username","staff").put("origin","https://example.test").put("accessToken","old-token").put("state","ACTIVE").put("lastSequence","7");store.current=session;}
+ SessionRecoveryTest(){session=new JSONObject().put("sessionId","original").put("generation","3").put("username","staff").put("origin","https://example.test").put("accessToken","old-token").put("state","ACTIVE").put("lastSequence","7");store.current=session;}
  void pauseCamera(){paused=true;}void emit(String s){lastStatus=s;}
  void complete(Done done,String error){if(done!=null)done.done(error);}
  String safe(Throwable e){return e.getMessage();}
@@ -61,7 +72,7 @@ public class SessionRecoveryTest {
  // PRODUCTION METHODS
  __METHODS__
  static void check(boolean condition,String reason){if(!condition)throw new AssertionError(reason);}
- static SessionRecoveryTest fresh(){PlatformClient.failure=null;PlatformClient.requests=0;PlatformClient.returnedUser="staff";PlatformClient.returnedToken="new-token";return new SessionRecoveryTest();}
+ static SessionRecoveryTest fresh(){PlatformClient.failure=null;PlatformClient.requests=0;PlatformClient.returnedUser="staff";PlatformClient.returnedToken="new-token";PlatformClient.verifiedId="original";PlatformClient.verifiedGeneration="3";PlatformClient.retired=0;return new SessionRecoveryTest();}
  public static void main(String[] args)throws Exception {
   for(String state:new String[]{"ACTIVE","PAUSING","DRAINING"}){
    SessionRecoveryTest r=fresh();r.session.put("state",state);r.loginExpired=true;
@@ -81,11 +92,21 @@ public class SessionRecoveryTest {
   check(migrated.completion==null&&TerminalEndpointPolicy.PRODUCTION_ORIGIN.equals(migrated.client.origin),"old draining session did not reauthenticate at the new host");
   check("https://yktapi.qiliai.com".equals(migrated.session.getString("origin"))&&"DRAINING".equals(migrated.session.getString("state"))
     &&"7".equals(migrated.session.getString("lastSequence")),"migration rewrote the original session fence");
-  for(int status:new int[]{401,403,429,503}){
+  for(int status:new int[]{401,403,409,429,503}){
    SessionRecoveryTest r=fresh();r.loginExpired=true;PlatformClient.failure=new PlatformClient.ApiException(status);
    r.reauthenticate("original","wrong",r.callback());r.finish();
    check(r.completion!=null&&!r.callbackBusy&&r.loginExpired,"failed login stays expired");
    check(r.store.writes==0&&r.client.credential.equals("old-token")&&r.ticks==0,"failed login preserves credential");
+  }
+  for(int scenario=0;scenario<4;scenario++){
+   SessionRecoveryTest r=fresh();r.loginExpired=true;
+   if(scenario==0)PlatformClient.verifiedId=null;
+   if(scenario==1)PlatformClient.verifiedId="different";
+   if(scenario==2)PlatformClient.verifiedGeneration="4";
+   if(scenario==3){PlatformClient.verifiedId=null;PlatformClient.returnedToken="old-token";}
+   r.reauthenticate("original","password",r.callback());r.finish();
+   check(r.store.writes==0&&r.client.credential.equals("old-token")&&r.ticks==0&&r.completion!=null&&r.loginExpired,"same name cannot replace original identity");
+   check(PlatformClient.retired==(scenario==3?0:1),"only retire an unused new credential");
   }
   SessionRecoveryTest r=fresh();r.reauthenticate("original","one",r.callback());r.reauthenticate("original","two",e->check(e!=null,"parallel login rejected"));r.finish();check(PlatformClient.requests==1,"one network request");
   r=fresh();r.reauthenticate("original","password",r.callback());r.session=new JSONObject().put("sessionId","replacement");r.finish();check(PlatformClient.requests==0&&r.store.writes==0,"queued recovery cannot target replacement session");
