@@ -11,6 +11,36 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
  private JSONObject sharedSession(String id,String origin,String library) throws Exception {return session(id).put("origin",origin).put("libraryMode","SHARED").put("libraryId",library);}
  private static String repeat(String s,int n){StringBuilder b=new StringBuilder();while(n-->0)b.append(s);return b.toString();}
  private JSONObject receipt(JSONObject event) throws Exception{return new JSONObject().put("persisted",true).put("eventId",event.getString("eventId")).put("sequence",event.getLong("sequence")).put("receipt",repeat("c",48)).put("result","PASS").put("open",true).put("duplicate",false);}
+ private JSONObject backupRecords(String origin,String fp)throws Exception {
+  java.util.ArrayList<JSONObject> pages=new java.util.ArrayList<>();
+  store.backupPages(origin,fp,store.active().getString("sessionId"),false,pages::add);
+  assertEquals(1,pages.size());return pages.get(0);
+ }
+ public void testBoundedBackupIncludesUnpresentedReceiptAndPendingOnly() throws Exception {
+  String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  JSONObject first=store.eventForPresentation(42,"",System.currentTimeMillis());
+  store.receipt(first,receipt(first));store.confirmed(first);
+  JSONObject second=store.event(43,"");store.receipt(second,receipt(second));store.confirmed(second);
+  for(int i=0;i<65;i++)store.event(44+i,"");
+  java.util.HashSet<Long> ids=new java.util.HashSet<>();
+  store.backupPages(origin,fp,id,true,page->{
+   org.json.JSONArray rows=page.getJSONArray("events");
+   assertTrue(rows.length()<=32);
+   for(int i=0;i<rows.length();i++)assertTrue(ids.add(rows.getJSONObject(i).getLong("sequence")));
+  });
+  assertEquals(66,ids.size());assertTrue(ids.contains(1L));assertFalse(ids.contains(2L));
+  char[] password="example-test-only".toCharArray();
+  java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();
+  assertEquals(0,store.backupTo(out,password,origin,fp,id,false));
+  byte[] data=out.toByteArray();
+  try{
+   store.restoreFrom(new java.io.ByteArrayInputStream(data,0,data.length-20),password,origin,fp,id,context.getCacheDir());
+   fail("missing end marker");
+  }catch(java.io.IOException expected){}
+  assertEquals(65L,store.pendingCount(id));
+  assertEquals(0,store.restoreFrom(new java.io.ByteArrayInputStream(data),password,origin,fp,id,context.getCacheDir())[0]);
+ }
  public void testUnpresentedLocalDenialIsDurableAndBlocksOnlyUntilDisplay() throws Exception {
   String id=repeat("a",48);store.bind(session(id));
   JSONObject event=store.eventForPresentation(0,"NO_MATCH",1700000000000L);
@@ -70,7 +100,7 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   String id=repeat("a",48),origin="https://example.test",phone="journal-test-phone-1";
   store.bind(session(id).put("origin",origin));
   JSONObject event=store.eventForPresentation(42,"PLATFORM_TIMEOUT",1700000000000L);
-  JSONObject before=store.backupRecords(origin,phone);
+  JSONObject before=backupRecords(origin,phone);
   store.recordVerificationFailure(event,"TERMINAL_BUSY");
   store.close();store=new TerminalStore(context,name);
   assertEquals(0,store.restoreRecords(before,origin,phone));
@@ -247,7 +277,7 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   store.bind(session(id).put("origin",origin));
   JSONObject first=store.eventForPresentation(42,"",System.currentTimeMillis()),second=store.event(43,"");
   store.receipt(first,receipt(first));store.confirmed(first);store.receipt(second,receipt(second));
-  JSONObject backup=store.backupRecords(origin,fp);
+  JSONObject backup=backupRecords(origin,fp);
   String eventId=first.getString("eventId");
   store.getWritableDatabase().execSQL("UPDATE events SET response=(SELECT response FROM events WHERE event_id=?) WHERE event_id=?",
       new Object[]{second.getString("eventId"),eventId});
@@ -267,11 +297,11 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
  public void testRecordArchiveMergeAndScope()throws Exception {
   String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
   store.bind(session(id).put("origin",origin));JSONObject e=store.event(42,"NO_MATCH");store.receipt(e,receipt(e));store.confirmed(e);
-  JSONObject archive=store.backupRecords(origin,fp);assertEquals(0,store.restoreRecords(archive,origin,fp));
+  JSONObject archive=backupRecords(origin,fp);assertEquals(0,store.restoreRecords(archive,origin,fp));
   try{store.restoreRecords(archive,origin,"other-device");fail("cross-device restore");}catch(IllegalStateException expected){}
   store.getWritableDatabase().delete("events","session_id=?",new String[]{id});assertEquals(1,store.restoreRecords(archive,origin,fp));assertEquals(1,store.pendingCount(id));assertEquals(0,store.restoreRecords(archive,origin,fp));
   assertTrue(store.pending(id).get(0).optBoolean("localArchivedReceipt"));
-  JSONObject repeated=store.backupRecords(origin,fp);
+  JSONObject repeated=backupRecords(origin,fp);
   assertTrue(repeated.getJSONArray("events").getJSONObject(0).optBoolean("archivedConfirmed"));
   assertEquals(2,store.event(43,"NO_MATCH").getLong("sequence"));
  }
@@ -281,12 +311,12 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   JSONObject first=store.event(42,"PLATFORM_TIMEOUT");
   store.receipt(first,receipt(first));
   store.event(43,"NO_MATCH");
-  JSONObject original=store.backupRecords(origin,fp);
+  JSONObject original=backupRecords(origin,fp);
   String eventId=first.getString("eventId");
   android.content.ContentValues corrupted=new android.content.ContentValues();
   corrupted.put("payload","enc1:corrupt");
   store.getWritableDatabase().update("events",corrupted,"event_id=?",new String[]{eventId});
-  JSONObject partial=store.backupRecords(origin,fp);
+  JSONObject partial=backupRecords(origin,fp);
   assertEquals(1,partial.getInt("incompleteRecords"));
   assertEquals(1,partial.getJSONArray("events").length());
   assertEquals(1,store.restoreRecords(original,origin,fp));

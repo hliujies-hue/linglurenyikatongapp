@@ -363,34 +363,94 @@ public final class TerminalStore extends SQLiteOpenHelper {
         int id=faceId(user);if(id==0){long next=getWritableDatabase().insertOrThrow("faces",null,v);if(next>Integer.MAX_VALUE)throw new IllegalStateException("本地人脸编号达到上限");return (int)next;}
         getWritableDatabase().update("faces",v,"local_id=?",new String[]{Integer.toString(id)});return id;
     }
-    public JSONObject backupRecords(String origin,String fingerprint)throws Exception {
+    private static final String BACKUP_QUERY="SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=?";
+    interface BackupPage { void accept(JSONObject page)throws Exception; }
+    int backupPages(String origin,String fingerprint,String expectedSession,boolean pendingOnly,BackupPage consumer)throws Exception {
         JSONObject active=active();
-        if(active==null)throw new IllegalStateException("请先登录原账号后备份记录");
+        if(active==null||!expectedSession.equals(active.optString("sessionId")))throw new IllegalStateException("请先登录原账号后备份记录");
         if(!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
-        org.json.JSONArray rows=new org.json.JSONArray();
-        String pendingReview=metadata("event_review:"+active.getString("sessionId"),"");
-        int incomplete=0;
-        long bytes=0;
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=? ORDER BY sequence",new String[]{active.getString("sessionId")})){
-            while(c.moveToNext()){
-                String payload=readEventJSON(c.getString(2),"payload");
-                if(payload==null){incomplete++;continue;}
-                String response=c.isNull(3)?null:readEventJSON(c.getString(3),"response");
-                if(!c.isNull(3)&&response==null)incomplete++;
-                JSONObject row=new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("payload",payload)
-                    .put("response",response==null?JSONObject.NULL:response).put("confirmedAt",c.isNull(4)?JSONObject.NULL:c.getLong(4))
-                    .put("createdAt",c.getLong(5)).put("hadReceipt",!c.isNull(3)||c.getInt(6)!=0)
-                    .put("receiptResult",c.getString(7)).put("receiptReason",c.getString(8));
-                if(c.getInt(6)==LOOKUP_ARCHIVE)row.put("archivedConfirmed",true);
-                if(c.getString(1).equals(pendingReview))row.put("reviewPending",true);
-                bytes+=row.toString().getBytes("UTF-8").length;
-                if(bytes>24L*1024*1024)throw new IllegalStateException("记录超过备份容量，请联系管理员归档");
-                rows.put(row);
+        final long limit=active.getLong("lastSequence"),created=System.currentTimeMillis();
+        String pendingReview=metadata("event_review:"+expectedSession,"");
+        // Read an unpresented result by its unique ID, even if already acknowledged.
+        boolean reviewOnly=pendingOnly&&!pendingReview.isEmpty();
+        long after=0;
+        int totalIncomplete=0,totalRows=0;
+        do{
+            int incomplete=0,scanned=0;
+            org.json.JSONArray rows=new org.json.JSONArray();
+            String sql=reviewOnly?BACKUP_QUERY+" AND event_id=? AND sequence<=? LIMIT 1":
+                BACKUP_QUERY+(pendingOnly?" AND confirmed_at IS NULL AND event_id<>?":"")+" AND sequence>? AND sequence<=? ORDER BY sequence LIMIT 32";
+            String[] args=reviewOnly?new String[]{expectedSession,pendingReview,Long.toString(limit)}:
+                pendingOnly?new String[]{expectedSession,pendingReview,Long.toString(after),Long.toString(limit)}:
+                new String[]{expectedSession,Long.toString(after),Long.toString(limit)};
+            try(Cursor c=getReadableDatabase().rawQuery(sql,args)){
+                while(c.moveToNext()){
+                    scanned++;
+                    if(!reviewOnly)after=c.getLong(0);
+                    String payload=readEventJSON(c.getString(2),"payload");
+                    if(payload==null){incomplete++;continue;}
+                    String response=c.isNull(3)?null:readEventJSON(c.getString(3),"response");
+                    if(!c.isNull(3)&&response==null)incomplete++;
+                    JSONObject row=new JSONObject().put("sequence",c.getLong(0)).put("eventId",c.getString(1)).put("payload",payload)
+                        .put("response",response==null?JSONObject.NULL:response).put("confirmedAt",c.isNull(4)?JSONObject.NULL:c.getLong(4))
+                        .put("createdAt",c.getLong(5)).put("hadReceipt",!c.isNull(3)||c.getInt(6)!=0)
+                        .put("receiptResult",c.getString(7)).put("receiptReason",c.getString(8));
+                    if(c.getInt(6)==LOOKUP_ARCHIVE)row.put("archivedConfirmed",true);
+                    if(c.getString(1).equals(pendingReview))row.put("reviewPending",true);
+                    rows.put(row);
+                }
             }
-        }
-        if(rows.length()==0&&incomplete>0)throw new IllegalStateException("当前会话没有可导出的记录，请保留本机数据并联系管理员");
-        return new JSONObject().put("format",1).put("origin",active.getString("origin")).put("fingerprint",fingerprint).put("sessionId",active.getString("sessionId"))
-            .put("createdAt",System.currentTimeMillis()).put("events",rows).put("incompleteRecords",incomplete);
+            totalRows+=rows.length();totalIncomplete+=incomplete;
+            if(scanned>0||(after==0&&!reviewOnly)){
+                consumer.accept(new JSONObject().put("format",1).put("origin",active.getString("origin")).put("fingerprint",fingerprint)
+                    .put("sessionId",expectedSession).put("createdAt",created).put("events",rows).put("incompleteRecords",incomplete));
+            }
+            if(!reviewOnly&&scanned<32)break;
+            reviewOnly=false;
+        }while(after<limit);
+        if(totalRows==0&&totalIncomplete>0)throw new IllegalStateException("当前会话没有可导出的记录，请保留本机数据并联系管理员");
+        JSONObject current=active();
+        if(current==null||!expectedSession.equals(current.optString("sessionId")))throw new IllegalStateException("会话已变更，请重新备份");
+        return totalIncomplete;
+    }
+    int backupTo(java.io.OutputStream out,char[] password,String origin,String fingerprint,String session,boolean pendingOnly)throws Exception {
+        TerminalBackupCrypto.Writer writer=new TerminalBackupCrypto.Writer(out,password);
+        int incomplete=backupPages(origin,fingerprint,session,pendingOnly,page->writer.write(page.toString().getBytes("UTF-8")));
+        writer.finish();
+        return incomplete;
+    }
+    // Validate through the authenticated end marker before applying any record. Only ciphertext
+    // is staged in private cache. Keep write locks short and allow idempotent retries on interruption.
+    int[] restoreFrom(java.io.InputStream source,char[] password,String origin,String fingerprint,String session,java.io.File cache)throws Exception {
+        java.io.File copy=java.io.File.createTempFile("ykt-records-",".tmp",cache);
+        int[] counts={0,0};
+        try{
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(copy)){
+                byte[] buffer=new byte[32768];int n;
+                while((n=source.read(buffer))!=-1){
+                    if(copy.getUsableSpace()<64L*1024*1024)throw new java.io.IOException("手机剩余空间不足，无法验证备份");
+                    out.write(buffer,0,n);
+                }
+            }
+            try(java.io.FileInputStream in=new java.io.FileInputStream(copy)){
+                TerminalBackupCrypto.read(in,password,plain->{
+                    JSONObject page=new JSONObject(new String(plain,"UTF-8"));
+                    if(!session.equals(page.optString("sessionId")))throw new IllegalStateException("请使用原会话的备份");
+                    page.getJSONArray("events");
+                });
+            }
+            try(java.io.FileInputStream in=new java.io.FileInputStream(copy)){
+                TerminalBackupCrypto.read(in,password,plain->{
+                    JSONObject page=new JSONObject(new String(plain,"UTF-8"));
+                    counts[0]+=restoreRecords(page,origin,fingerprint);
+                    counts[1]+=page.optInt("incompleteRecords",0);
+                });
+            }
+            return counts;
+        }catch(Exception e){
+            if(counts[0]>0)throw new IllegalStateException("已合并 "+counts[0]+" 条记录，其余记录未完成。请保留备份，核对后重试",e);
+            throw e;
+        }finally{if(!copy.delete())copy.deleteOnExit();}
     }
     private String readEventJSON(String sealed,String field){
         try{
@@ -407,17 +467,17 @@ public final class TerminalStore extends SQLiteOpenHelper {
         return current.remove("verifyFailure")!=null&&current.toString().equals(payload);
     }
     public int restoreRecords(JSONObject archive,String origin,String fingerprint)throws Exception {
-        JSONObject active=active();
-        if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
-        String id=active.getString("sessionId");
-        if(archive.optInt("format")!=1||!TerminalEndpointPolicy.samePlatform(origin,archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||
-            !id.equals(archive.optString("sessionId"))||!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))
-            throw new IllegalStateException("备份必须属于本设备、本平台及当前会话");
-        org.json.JSONArray rows=archive.getJSONArray("events");
         SQLiteDatabase db=getWritableDatabase();
         db.beginTransaction();
-        int restored=0;
         try{
+            JSONObject active=active();
+            if(active==null)throw new IllegalStateException("请先登录原账号；本功能不恢复卸载后丢失的会话");
+            String id=active.getString("sessionId");
+            if(archive.optInt("format")!=1||!TerminalEndpointPolicy.samePlatform(origin,archive.optString("origin"))||!fingerprint.equals(archive.optString("fingerprint"))||
+                !id.equals(archive.optString("sessionId"))||!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))
+                throw new IllegalStateException("备份必须属于本设备、本平台及当前会话");
+            org.json.JSONArray rows=archive.getJSONArray("events");
+            int restored=0;
             for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.getJSONObject(i);
                 String payload=row.getString("payload"),eventId=row.getString("eventId");

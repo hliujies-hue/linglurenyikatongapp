@@ -980,6 +980,7 @@ public final class TerminalRuntime {
     }
     private void finishDrain() throws Exception {
         ready=false;
+        if(restoringRecords){emit("正在恢复原会话记录，完成核对后再退出");return;}
         refreshReview();
         if(hasReview()||pendingEvents>0){
             if(authorized&&!settingsOpen&&prepare())syncPeople(true);
@@ -1268,38 +1269,50 @@ public final class TerminalRuntime {
     }
     private final HomeCache todayCache=new HomeCache(),recentCache=new HomeCache();
     private volatile long eventRevision;
-    public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,RecordBackupDone done){
-        pauseCamera();actor.execute(()->{int incomplete=0;try{
-            if(restore){
-                int count;
-                try(java.io.InputStream in=context.getContentResolver().openInputStream(uri)){
-                    if(in==null)throw new IllegalStateException("无法读取备份文件");
-                    byte[] plain=TerminalBackupCrypto.decrypt(in,password);
-                    try{
-                        JSONObject archive=new JSONObject(new String(plain,"UTF-8"));
-                        incomplete=archive.optInt("incompleteRecords",0);
-                        count=store.restoreRecords(archive,origin,fingerprint);
+    public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,boolean pendingOnly,RecordBackupDone done){
+        String sessionId=currentSessionId();
+        if(restore)pauseCamera();
+        actor.execute(()->{
+            if(backupRunning||sessionId.isEmpty()||!sessionId.equals(currentSessionId())){
+                java.util.Arrays.fill(password,'\0');
+                main.post(()->done.done("备份任务进行中或会话已变更，请稍后重试",0));return;
+            }
+            backupRunning=true;restoringRecords=restore;
+            new Thread(()->{
+                int[] counts={0,0};String error=null;
+                try{
+                    if(restore){
+                        try(java.io.InputStream in=context.getContentResolver().openInputStream(uri)){
+                            if(in==null)throw new IllegalStateException("无法读取备份文件");
+                            counts=store.restoreFrom(in,password,origin,fingerprint,sessionId,context.getCacheDir());
+                        }
+                    }else{
+                        try(java.io.OutputStream out=context.getContentResolver().openOutputStream(uri,"wt")){
+                            if(out==null)throw new IllegalStateException("无法写入备份文件");
+                            counts[1]=store.backupTo(out,password,origin,fingerprint,sessionId,pendingOnly);
+                        }
                     }
-                    finally{java.util.Arrays.fill(plain,(byte)0);}
-                }
-                ready=false;nextTick=0;uploadCursor=0;eventRevision++;
-                pendingEvents=store.pendingCount(currentSessionId());refreshReview();
-                emit("已合并恢复"+count+"条记录，正在核对平台回执");
-            }
-            else {
-                JSONObject backup=store.backupRecords(origin,fingerprint);
-                incomplete=backup.optInt("incompleteRecords",0);
-                byte[] plain=backup.toString().getBytes("UTF-8");
-                try(java.io.OutputStream out=context.getContentResolver().openOutputStream(uri,"wt")){
-                    if(out==null)throw new IllegalStateException("无法写入备份文件");
-                    TerminalBackupCrypto.encrypt(plain,password,out);
-                }finally{java.util.Arrays.fill(plain,(byte)0);}
-            }
-            int skipped=incomplete;
-            main.post(()->done.done(null,skipped));
-            if(restore)tick();
-        }catch(Exception e){main.post(()->done.done(safe(e),0));}finally{java.util.Arrays.fill(password,'\0');}});
+                }catch(Exception e){error=safe(e);}
+                finally{java.util.Arrays.fill(password,'\0');}
+                String failure=error;
+                int count=counts[0],skipped=counts[1];
+                actor.execute(()->{
+                    backupRunning=false;restoringRecords=false;
+                    boolean reconcile=restore&&sessionId.equals(currentSessionId());
+                    try{
+                        if(reconcile){
+                            ready=false;nextTick=0;uploadCursor=0;eventRevision++;
+                            pendingEvents=store.pendingCount(sessionId);refreshReview();
+                            if(failure==null)emit("已合并恢复"+count+"条记录，正在核对平台回执");
+                        }
+                        main.post(()->done.done(failure,skipped));
+                    }catch(Exception e){main.post(()->done.done(safe(e),0));}
+                    if(reconcile)tick();
+                });
+            },"terminal-backup").start();
+        });
     }
+    private boolean backupRunning,restoringRecords;
     public void today(Stats done){
         readPlatform(done,(connection,id)->todayCache.load(connection,id,false));
     }

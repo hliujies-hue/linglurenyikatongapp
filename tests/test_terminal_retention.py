@@ -27,6 +27,31 @@ plan = db.execute("EXPLAIN QUERY PLAN " + pending_sql, ("s",)).fetchall()
 assert any("event_pending" in row[3] for row in plan), plan
 pending = db.execute(pending_sql, ("s",)).fetchone()[0]
 assert pending == size // 101
+base_query = re.search(r'BACKUP_QUERY="(.*?)"', store).group(1)
+filter_pending = re.search(r'pendingOnly\?["]([^"]+confirmed_at IS NULL[^"]*)"', store).group(1)
+suffix = re.search(r'"( AND sequence>\? AND sequence<=\? ORDER BY sequence LIMIT 32)"', store).group(1)
+for only_pending in (False, True):
+    query = base_query + (filter_pending if only_pending else "") + suffix
+    args = ("s", "5") if only_pending else ("s",)
+    plan = db.execute("EXPLAIN QUERY PLAN " + query, (*args, 0, size)).fetchall()
+    assert len(plan) == 1 and "USING INDEX" in plan[0][3], plan
+    if only_pending:
+        assert "event_pending" in plan[0][3], plan
+    start = perf_counter()
+    after = batches = processed = 0
+    step = 101 if only_pending else 1
+    while after < size:
+        rows = db.execute(query, (*args, after, size)).fetchall()
+        batches += 1
+        assert len(rows) <= 32
+        for row in rows:
+            after += step
+            assert row[0] == after
+            processed += 1
+        if len(rows) < 32:
+            break
+    assert processed == (pending if only_pending else size)
+    print(f"PASS: {processed} backup rows, {batches} indexed local reads, 32 rows max, {(perf_counter()-start)*1000:.2f} ms")
 # Extract the actual guard for the one-row encrypted journal update. The
 # host simulates ciphertext, while Android tests exercise real encryption.
 method = store[store.index("    void recordVerificationFailure("):store.index("    void requireReview(")]

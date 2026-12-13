@@ -332,7 +332,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 final String feedback=message;main.post(()->{if(!destroyed)Toast.makeText(this,feedback,Toast.LENGTH_LONG).show();});
             });return;
         }
-        if((request==301||request==302)&&result==RESULT_OK&&data!=null&&data.getData()!=null){backupPassword(data.getData(),request==302);return;}
+        if((request==301||request==302||request==304)&&result==RESULT_OK&&data!=null&&data.getData()!=null){backupPassword(data.getData(),request==302,request==304);return;}
         if(request==401||request==402){initSpeech();return;}
         if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();}
     }
@@ -1419,24 +1419,26 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void showBackup(){showBackup(this::showMaintenance);}
     private void showBackup(Runnable parent){
         LinearLayout root=page("记录备份与恢复");pageBack=parent;status.setText("");
-        LinearLayout info=card(root);label(info,"本机会话记录");TextView help=text("备份范围\n当前会话的核验记录及回执。\n\n恢复条件\n原设备、原平台、原会话；可合并缺失记录并修复编号一致的损坏记录，恢复后由平台重新确认。\n\n不包含人员特征、算法授权及设置，不用于卸载后恢复或设备迁移。",14,MUTED);help.setLineSpacing(dp(5),1);info.addView(help);
-        action(root,"导出加密记录备份",()->chooseBackup(false),true);action(root,"选择备份并恢复记录",()->chooseBackup(true),false);
+        LinearLayout info=card(root);label(info,"本机会话记录");TextView help=text("备份范围\n完整备份包含当前会话的核验记录和回执。只导出待处理记录时，保留未确认记录及待查看的结果。\n\n恢复条件\n原设备、原平台、原会话；可合并缺失记录并修复编号一致的损坏记录，恢复后由平台重新确认。\n\n不包含人员特征、算法授权及设置，不用于卸载后恢复或设备迁移。",14,MUTED);help.setLineSpacing(dp(5),1);info.addView(help);
+        action(root,"导出完整加密备份",()->chooseBackup(false,false),true);
+        action(root,"只导出待处理记录",()->chooseBackup(false,true),false);
+        action(root,"选择备份并恢复记录",()->chooseBackup(true,false),false);
         TextView note=text("恢复后自动核对平台回执，不重新放行。密码至少12位；忘记密码无法解密。",13,MUTED);note.setPadding(dp(4),dp(12),dp(4),dp(12));root.addView(note);
     }
-    private void chooseBackup(boolean restore){
+    private void chooseBackup(boolean restore,boolean pendingOnly){
         if(!runtime.hasSession()){status.setText("请先登录原账号后操作");return;}
         if(busy.get()){Toast.makeText(this,"正在处理，请稍候",Toast.LENGTH_SHORT).show();return;}
         Intent picker=new Intent(restore?Intent.ACTION_OPEN_DOCUMENT:Intent.ACTION_CREATE_DOCUMENT);picker.addCategory(Intent.CATEGORY_OPENABLE);picker.setType("application/octet-stream");
-        if(!restore)picker.putExtra(Intent.EXTRA_TITLE,"yikatong-records-"+System.currentTimeMillis()+".yktbackup");
-        try{startActivityForResult(picker,restore?302:301);}catch(android.content.ActivityNotFoundException e){status.setText("系统文件选择器不可用，请检查系统文件应用");}
+        if(!restore)picker.putExtra(Intent.EXTRA_TITLE,(pendingOnly?"yikatong-pending-":"yikatong-records-")+System.currentTimeMillis()+".yktbackup");
+        try{startActivityForResult(picker,restore?302:pendingOnly?304:301);}catch(android.content.ActivityNotFoundException e){status.setText("系统文件选择器不可用，请检查系统文件应用");}
     }
-    private void backupPassword(android.net.Uri uri,boolean restore){
+    private void backupPassword(android.net.Uri uri,boolean restore,boolean pendingOnly){
         LinearLayout form=new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);form.setPadding(dp(20),dp(8),dp(20),0);
         EditText secret=new EditText(this);secret.setHint("请输入至少12位备份密码");secret.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);form.addView(secret);
         EditText confirm=new EditText(this);confirm.setHint("再次输入备份密码");confirm.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);if(!restore)form.addView(confirm);
         android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(restore?"恢复核验记录":"加密备份记录").setView(form).setPositiveButton(restore?"校验并恢复":"开始备份",null).setNegativeButton("取消",null).create();
         dialog.setOnShowListener(d->dialog.getButton(-1).setOnClickListener(v->{String value=secret.getText().toString();if(value.length()<12){secret.setError("密码至少12位");return;}if(!restore&&!value.equals(confirm.getText().toString())){confirm.setError("两次密码不一致");return;}if(!busy.compareAndSet(false,true))return;
-            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,runtime.platformOrigin(),fingerprint(),(error,incomplete)->{busy.set(false);if(destroyed)return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).show();status.setText(result);});
+            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,runtime.platformOrigin(),fingerprint(),pendingOnly,(error,incomplete)->{busy.set(false);if(destroyed)return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).show();status.setText(result);});
         }));dialog.show();
     }
     private int dialogTheme(){int theme=getResources().getIdentifier("YktDialogTheme","style",getPackageName());return theme==0?android.R.style.Theme_Material_Light_Dialog_Alert:theme;}

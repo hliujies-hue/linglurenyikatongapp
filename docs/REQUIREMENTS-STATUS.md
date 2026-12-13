@@ -1041,3 +1041,12 @@ a80fde4 真机编译成功，但 native self-query 进程 SIGSEGV。用户 crash
 - 16 项 Java、19 项 Python 主机检查通过，包含 `test_session_recovery.py`、`test_platform_client_rate_limit.py`、`test_weak_network.py` 和 `test_terminal_retention.py`。主机内存 SQLite 的 20 万条合成记录中，单笔拒绝原因的查询与更新均命中索引，合计 0.051 ms。657 批清理保留待确认、待核对和待查回执。该耗时不含 Android 磁盘、加密或网络开销。仪器测试 `TerminalStoreInstrumentedTest` 新增重启、旧备份和已保存回执保护用例，已离线编译，未在手机执行。
 - `overlays/app/build.gradle`、`TerminalProtocol.java` 的版本为 188 / `0.7.69-session-recovery`。本地原签名离线 release 共 90,237,907 字节，SHA-256 `f4fcafad3e2d9335b29c678f6dc7bd821d034dccc1f9dd4bee74d94fabc5e96e`。v1/v2 通过，证书与 187 一致。最低 API 21，包含 arm64-v8a 和 armeabi-v7a，无 READ_PHONE_STATE。58 个 overlay 与构建目录一致。Lint 0 错误、424 项警告，验签 22 条 META-INF 提示。Gradle 单元测试无测试源。
 - 构建时未提交、发布或安装。待原机覆盖升级后检查 SDK 授权、原会话记录和回执保留，实测首次加载中退出、同名账号重建、弱网断线补传、明确拒绝后的报表和重装恢复保护。
+
+## YKT-135 弱网核验记录与大容量加密备份（2026-12-13）
+
+- 基于 7487275，版本 189 / `0.7.70-backup-recovery`，提交依据为本条与同批代码。01 平台按原会话识别重复补传、查回执及重复确认。03 按姓名查记录时采用平台重新计算的摘要，终端沿用同一响应协议。平台验证见对应台账。
+- 02 `TerminalEntryActivity` 支持完整备份及只导出待处理记录。后者包括已确认但未查看的结果。`TerminalStore.backupPages` 限定原设备、平台、会话及开始时的最大序号，每次按索引读取至多 32 条。`TerminalRuntime.recordBackup` 在独立线程执行，恢复期间禁止完成会话切换。保留原会话、未确认记录和算法授权。
+- `TerminalBackupCrypto` 新增 YKT2 分段加密，验证顺序、长度及完整结束标记，兼容读取旧 YKT1。旧文件仍按原上限一次解密。恢复先在应用私有缓存暂存密文并校验完整性，至少预留 64 MiB，随后按段事务合并，业务冲突或中断可保留已成功的部分，按原会话重试。备份不用于重装迁移。旧客户端不能读取新备份。
+- 16 项 Java 和 19 项 Python 主机检查通过。`TerminalBackupCryptoTest` 检查 51,325,048 字节、6250 个分段，兼容、错密、篡改、截断和追加数据。`test_terminal_retention.py` 在 20 万条内存 SQLite 模拟记录上，全量备份遍历 6250 次索引读取共 1042.49 ms，待处理 1980 条 62 次共 6.94 ms，每批上限 32 条。该测试不含 Android 磁盘、网络和加密。`test_receipt_recovery.py` 验证异步恢复后唤醒原会话补传和确认。
+- 原签名离线 release 90,241,139 字节，SHA-256 `c8237b3137f37885574b9806e7d282ecd299ee67bbf3b5b3f7d44568e19d1d33`，v1/v2 通过，证书与上一版相同。验签 22 条 META-INF 提示。Lint 0 错误、425 项警告，新增 UsableSpace 提示涉及保守预留可用空间。Gradle 单元测试无源。`TerminalStoreInstrumentedTest` 编译通过，未在设备执行。
+- 构建阶段未发布、安装或操作正式数据。待真机覆盖升级检查算法授权、旧会话和未确认记录，实测大文件导出、私有缓存空间不足、待查看记录、断网重试、恢复中断与平台回执核对。

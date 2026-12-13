@@ -32,7 +32,7 @@ public class ReceiptRecoveryTest {
         java.io.InputStream openInputStream(android.net.Uri uri){return new java.io.ByteArrayInputStream(new byte[0]);}
         java.io.OutputStream openOutputStream(android.net.Uri uri,String mode){return new java.io.ByteArrayOutputStream();}
     }
-    static class Context {Resolver getContentResolver(){return new Resolver();}}
+    static class Context {java.io.File getCacheDir(){return null;}Resolver getContentResolver(){return new Resolver();}}
     static class TerminalBackupCrypto {
         static byte[] decrypt(java.io.InputStream in,char[] pw){return "fixture".getBytes(java.nio.charset.StandardCharsets.UTF_8);}
         static void encrypt(byte[] b,char[] pw,java.io.OutputStream out){}
@@ -174,11 +174,11 @@ public class ReceiptRecoveryTest {
             return data;
         }
         final TreeMap<Long,JSONObject> journal=new TreeMap<>();
-        int restoreRecords(JSONObject archive,String origin,String fingerprint){
+        int[] restoreFrom(java.io.InputStream source,char[] password,String origin,String fingerprint,String id,java.io.File cache){
             confirmed=false;
-            return 1;
+            return new int[]{1,0};
         }
-        JSONObject backupRecords(String origin,String fingerprint){return new JSONObject();}
+        int backupTo(java.io.OutputStream out,char[] password,String origin,String fingerprint,String id,boolean pending){return 0;}
         List<JSONObject> pending(String id,long afterSequence){
             if(!journal.isEmpty()){
                 List<JSONObject> page=new ArrayList<>();
@@ -341,7 +341,11 @@ public class ReceiptRecoveryTest {
         client=new PlatformClient();store=new Store();store.confirmed=true;
         ReceiptRecoveryTest restored=new ReceiptRecoveryTest(client,store);
         restored.loginExpired=true;
-        restored.recordBackup(new android.net.Uri(),new char[]{'p'},true,"https://fixture.test","fixture",(e,incomplete)->check(e==null&&incomplete==0,"restore failed"));
+        java.util.concurrent.CountDownLatch merged=new java.util.concurrent.CountDownLatch(1);
+        restored.recordBackup(new android.net.Uri(),new char[]{'p'},true,"https://fixture.test","fixture",false,(e,incomplete)->{
+            check(e==null&&incomplete==0,"restore failed");merged.countDown();
+        });
+        check(merged.await(5,java.util.concurrent.TimeUnit.SECONDS),"restore timed out");
         restored.actor.submit(()->{}).get();
         check(store.confirmed&&client.uploads==1&&client.eventAcks==1&&restored.pendingEvents==0,"restore did not wake expired-login recovery");
         restored.actor.shutdownNow();
