@@ -35,7 +35,7 @@ public class OnlineOnlyTest {
     final Connectivity connectivity=new Connectivity();
     final Algorithms algorithms=new Algorithms();
     Object networkIdentity;
-    boolean ready,loginExpired,platformSynced=true,settingsOpen,scanning;
+    boolean ready,loginExpired,platformSynced=true,settingsOpen,scanning,restoringRecords;
     long networkEpoch,readyNetworkEpoch,pendingEvents,lastHeartbeat=999;
     int stops;
     boolean hasSession,library=true;
@@ -52,6 +52,9 @@ public class OnlineOnlyTest {
         check(!r.ready(),"online without an approved heartbeat");
         r.readyNetworkEpoch=r.networkEpoch;r.ready=true;r.scanning=true;
         check(r.ready(),"valid heartbeat should allow online admission");
+        r.restoringRecords=true;
+        check(!r.ready(),"old ready heartbeat allowed admission during recovery");
+        r.restoringRecords=false;
         r.library=false;check(!r.ready(),"an unlicensed SDK could open recognition with an old ready heartbeat");r.library=true;
         long oldEpoch=r.networkEpoch;
         r.connectivity.active=null;r.refreshNetwork();

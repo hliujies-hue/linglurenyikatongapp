@@ -53,13 +53,14 @@ class PolicyDeliveryTest {
     static class Handler {void post(Runnable action){action.run();}}
     static class Platform {
         long deletes,receipts;
+        boolean allow;
         String sdkStatus="";
         String origin(){return "https://fixture.test";}
         JSONObject request(String endpoint,JSONObject body){
             if(!endpoint.equals("/api/terminal/heartbeat"))throw new AssertionError("fixture only offers heartbeat");
             sdkStatus=body.optString("sdkStatus");
             return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
-                .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",false)
+                .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",allow)
                 .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
                 .put("appBlockedReason","此设备需要更新至 0.7.35").put("appConfig",new JSONObject().put("revision",2).put("forcedUpdateVersion","0.7.35"));
         }
@@ -71,7 +72,7 @@ class PolicyDeliveryTest {
     JSONObject uiProfile=new JSONObject(),feedback=new JSONObject(),appConfig=new JSONObject().put("revision",1);
     final Context context=new Context();
     final String configOrigin="https://fixture.test";
-    boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true;
+    boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true,restoringRecords;
     int pauses,retries;
     void pauseCamera(){pauses++;}
     void retry(){retries++;}
@@ -90,6 +91,12 @@ class PolicyDeliveryTest {
     void emit(String stage){lastStatus=stage;}
     __HEARTBEAT__
     public static void main(String[] args)throws Exception{
+        PolicyDeliveryTest restoring=new PolicyDeliveryTest();
+        restoring.appConfig=new JSONObject().put("revision",3);restoring.client.allow=true;
+        restoring.restoringRecords=true;restoring.heartbeat(true);
+        if(restoring.ready)throw new AssertionError("late ready heartbeat bypassed restore");
+        restoring.restoringRecords=false;restoring.heartbeat(true);
+        if(!restoring.ready)throw new AssertionError("fresh heartbeat after restore did not enable admission");
         PolicyDeliveryTest r=new PolicyDeliveryTest();r.heartbeat(true);
         PolicyDeliveryTest unlicensed=new PolicyDeliveryTest();unlicensed.authorized=false;unlicensed.heartbeat(true);
         if(unlicensed.ready||!unlicensed.platformSynced||!unlicensed.client.sdkStatus.equals("UNAUTHORIZED")||!unlicensed.uiProfile.optBoolean("platformSynced"))

@@ -14,6 +14,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /** Private, durable session journal. UI exposes current-session outcomes only, without identities or photographs. */
 public final class TerminalStore extends SQLiteOpenHelper {
@@ -308,7 +309,15 @@ public final class TerminalStore extends SQLiteOpenHelper {
         ContentValues v=new ContentValues();v.put("confirmed_at",System.currentTimeMillis());
         if(getWritableDatabase().update("events",v,"session_id=? AND sequence=? AND event_id=? AND recovery_lookup=0 AND response IS NOT NULL",new String[]{event.getString("sessionId"),event.getString("sequence"),event.getString("eventId")})!=1)throw new IllegalStateException("确认回执保存失败");
     }
+    // This lock coordinates retention with exports only. Never hold a SQLite
+    // transaction across file I/O or wait on an export from the journal actor.
+    private final ReentrantReadWriteLock retention=new ReentrantReadWriteLock();
     public void cleanup(long now) {
+        if(!retention.writeLock().tryLock())return;
+        try{cleanupBatch(now);}
+        finally{retention.writeLock().unlock();}
+    }
+    private void cleanupBatch(long now) {
         long last;
         try{last=Long.parseLong(metadata("last_cleanup","0"));}
         catch(IllegalStateException|NumberFormatException unreadable){last=-1;}
@@ -366,14 +375,23 @@ public final class TerminalStore extends SQLiteOpenHelper {
     private static final String BACKUP_QUERY="SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=?";
     interface BackupPage { void accept(JSONObject page)throws Exception; }
     int backupPages(String origin,String fingerprint,String expectedSession,boolean pendingOnly,BackupPage consumer)throws Exception {
+        retention.readLock().lock();
+        try{return exportPages(origin,fingerprint,expectedSession,pendingOnly,consumer);}
+        finally{retention.readLock().unlock();}
+    }
+    private int exportPages(String origin,String fingerprint,String expectedSession,boolean pendingOnly,BackupPage consumer)throws Exception {
         JSONObject active=active();
         if(active==null||!expectedSession.equals(active.optString("sessionId")))throw new IllegalStateException("请先登录原账号后备份记录");
         if(!TerminalEndpointPolicy.samePlatform(origin,active.optString("origin"))||!fingerprint.equals(active.optString("fingerprint")))throw new IllegalStateException("设备或平台不一致");
         final long limit=active.getLong("lastSequence"),created=System.currentTimeMillis();
+        // Old retention passes can leave gaps. Count actual rows, not sequence
+        // numbers. Pending-only exports intentionally follow live acknowledgements.
+        long expectedRows=pendingOnly?0:DatabaseUtils.longForQuery(getReadableDatabase(),
+            "SELECT COUNT(*) FROM events WHERE session_id=? AND sequence<=?",new String[]{expectedSession,Long.toString(limit)});
         String pendingReview=metadata("event_review:"+expectedSession,"");
         // Read an unpresented result by its unique ID, even if already acknowledged.
         boolean reviewOnly=pendingOnly&&!pendingReview.isEmpty();
-        long after=0;
+        long after=0,scannedRows=0;
         int totalIncomplete=0,totalRows=0;
         do{
             int incomplete=0,scanned=0;
@@ -400,6 +418,7 @@ public final class TerminalStore extends SQLiteOpenHelper {
                     rows.put(row);
                 }
             }
+            scannedRows+=scanned;
             totalRows+=rows.length();totalIncomplete+=incomplete;
             if(scanned>0||(after==0&&!reviewOnly)){
                 consumer.accept(new JSONObject().put("format",1).put("origin",active.getString("origin")).put("fingerprint",fingerprint)
@@ -408,9 +427,13 @@ public final class TerminalStore extends SQLiteOpenHelper {
             if(!reviewOnly&&scanned<32)break;
             reviewOnly=false;
         }while(after<limit);
+        if(!pendingOnly&&scannedRows!=expectedRows)throw new IllegalStateException("备份期间记录数量已变更，请保留本机记录并重新备份");
         if(totalRows==0&&totalIncomplete>0)throw new IllegalStateException("当前会话没有可导出的记录，请保留本机数据并联系管理员");
         JSONObject current=active();
-        if(current==null||!expectedSession.equals(current.optString("sessionId")))throw new IllegalStateException("会话已变更，请重新备份");
+        if(current==null||!expectedSession.equals(current.optString("sessionId"))||current.getLong("lastSequence")<limit
+            ||active.getLong("generation")!=current.getLong("generation")||!active.getString("sessionToken").equals(current.optString("sessionToken"))
+            ||!fingerprint.equals(current.optString("fingerprint"))||!TerminalEndpointPolicy.samePlatform(origin,current.optString("origin")))
+            throw new IllegalStateException("会话已变更，请重新备份");
         return totalIncomplete;
     }
     int backupTo(java.io.OutputStream out,char[] password,String origin,String fingerprint,String session,boolean pendingOnly)throws Exception {

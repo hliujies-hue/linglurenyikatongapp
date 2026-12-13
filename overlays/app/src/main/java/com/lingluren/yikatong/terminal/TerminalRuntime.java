@@ -155,6 +155,7 @@ public final class TerminalRuntime {
         emit(lastSyncError);return true;
     }
     public synchronized void reauthenticate(String expectedSessionId,String password,Done done){
+        if(restoringRecords){complete(done,"正在恢复原会话记录，请稍后再验证账号");return;}
         if(signingIn){complete(done,"上一笔登录仍在处理中");return;}
         if(password==null||password.isEmpty()){complete(done,"请输入当前账号密码");return;}
         signingIn=true;pauseCamera();ready=false;platformSynced=false;
@@ -388,10 +389,10 @@ public final class TerminalRuntime {
         if(active==null)emit("网络已断开，核验已暂停；待确认记录保留");
         else {emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");if(hasSession)retry();}
     }
-    public boolean ready(){return libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
+    public boolean ready(){return !restoringRecords&&libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     public boolean waitingForDecision(){
-        return scanning&&frameQueued.get()&&pendingEvents>0&&ready&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
+        return !restoringRecords&&scanning&&frameQueued.get()&&pendingEvents>0&&ready&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
             &&!loginExpired&&!settingsOpen&&!algorithms.stalled()&&appBlockedReason().isEmpty();
     }
     public void foreground(){
@@ -457,6 +458,7 @@ public final class TerminalRuntime {
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
     public synchronized void login(String origin,String username,String password,Done done){
+        if(restoringRecords){complete(done,"正在恢复原会话记录，请稍后再登录");return;}
         String restoring=sessionRestoreBlock;
         if(!restoring.isEmpty()){complete(done,restoring);return;}
         if(signingIn){complete(done,"正在登录，请等待当前结果");return;}
@@ -844,7 +846,7 @@ public final class TerminalRuntime {
         pendingPeople=result.optLong("pendingSync")>0;
         boolean currentConnection=hasCurrentNetwork(connection);
         readyNetworkEpoch=connection;
-        ready=allowReady&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
+        ready=allowReady&&!restoringRecords&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
         if(!currentConnection&&canValidateRecognitionNetwork())main.post(this::refreshNetwork);
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
@@ -879,6 +881,17 @@ public final class TerminalRuntime {
         boolean failed=false;
         String receiptProblem="";
         try {
+            if(restoringRecords){
+                if(backupRunning){
+                    // Do not upload partially merged pages or advance logout.
+                    // Revocations and personnel receipts still need servicing.
+                    if(sdkWork&&session.optBoolean("resetDone")&&prepare())syncPeople(true);
+                    emit("正在恢复原会话记录，核对完成前暂停核验");
+                    return;
+                }
+                syncStep("重新读取已恢复的记录和回执");
+                reloadRestoredJournal();
+            }
             syncStep("上传并确认本机入园记录");
             long beforeUpload=pendingEvents;
             try{upload();}
@@ -963,6 +976,7 @@ public final class TerminalRuntime {
     public void exit(Done done){
         pauseCamera();ready=false;
         actor.execute(()->{try{
+            if(restoringRecords){complete(done,"正在恢复原会话记录，完成核对后再退出");return;}
             if(session==null){complete(done,null);return;}
             if(!exitingSession()){
                 store.state(session.getString("sessionId"),"PAUSING");
@@ -1056,6 +1070,7 @@ public final class TerminalRuntime {
         },Math.max(0,LIVE_RESULT_WINDOW_MS-(SystemClock.elapsedRealtime()-matchedAt)));
     }
     private JSONObject verifyLive(long epoch,long connection,long matchedAt,JSONObject event) throws Exception {
+        if(restoringRecords)throw new IllegalStateException("正在恢复原会话记录，已暂停核验");
         try{return client.request("/api/terminal/verify",event);}
         catch(PlatformClient.ApiException error){
             // Retry only a proven queue refusal, never a lost response. Keep the
@@ -1095,12 +1110,15 @@ public final class TerminalRuntime {
             }
             boolean online=match.failure.isEmpty();
             String failure=online?"PLATFORM_TIMEOUT":match.failure;
-            if(hasReview())return;
+            if(hasReview()||!ready()||epoch!=viewEpoch)return;
             JSONObject event=store.eventForPresentation(match.user,failure,platformClock.at(matchedAt));
             journaled=true;
             reviewOutcome=new JSONObject().put("eventId",event.getString("eventId"));
             refreshReview();
             pendingEvents=store.pendingCount(session.getString("sessionId"));boolean saved=false;
+            // A restore may have been requested during the durable write. Let
+            // original-session recovery reconcile this row without a live grant.
+            if(restoringRecords)return;
             try{
                 latestOutcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
                 watchDecision(epoch,matchedAt,event.getString("eventId"));
@@ -1271,13 +1289,28 @@ public final class TerminalRuntime {
     private volatile long eventRevision;
     public void recordBackup(android.net.Uri uri,char[] password,boolean restore,String origin,String fingerprint,boolean pendingOnly,RecordBackupDone done){
         String sessionId=currentSessionId();
-        if(restore)pauseCamera();
-        actor.execute(()->{
-            if(backupRunning||sessionId.isEmpty()||!sessionId.equals(currentSessionId())){
+        // Reserve before queuing work. startCamera/login use the same monitor,
+        // so leaving maintenance cannot reuse the previous ready heartbeat.
+        synchronized(this){
+            if(backupRunning||restoringRecords||signingIn||sessionId.isEmpty()||!sessionId.equals(currentSessionId())){
                 java.util.Arrays.fill(password,'\0');
-                main.post(()->done.done("备份任务进行中或会话已变更，请稍后重试",0));return;
+                main.post(()->done.done("备份、恢复或登录进行中，或会话已变更，请稍后重试",0));return;
             }
-            backupRunning=true;restoringRecords=restore;
+            backupRunning=true;
+            if(restore){
+                restoringRecords=true;
+                ready=false;
+                pauseCamera();
+                emit("正在恢复原会话记录，核对完成前暂停核验");
+            }
+        }
+        actor.execute(()->{
+            if(!sessionId.equals(currentSessionId())){
+                restoringRecords=false;
+                backupRunning=false;
+                java.util.Arrays.fill(password,'\0');
+                main.post(()->done.done("会话已变更，请稍后重试",0));return;
+            }
             new Thread(()->{
                 int[] counts={0,0};String error=null;
                 try{
@@ -1297,22 +1330,33 @@ public final class TerminalRuntime {
                 String failure=error;
                 int count=counts[0],skipped=counts[1];
                 actor.execute(()->{
-                    backupRunning=false;restoringRecords=false;
                     boolean reconcile=restore&&sessionId.equals(currentSessionId());
+                    if(!reconcile)restoringRecords=false;
+                    backupRunning=false;
                     try{
                         if(reconcile){
-                            ready=false;nextTick=0;uploadCursor=0;eventRevision++;
-                            pendingEvents=store.pendingCount(sessionId);refreshReview();
+                            // A later page can fail after earlier transactions
+                            // committed. Always restart at the oldest pending row.
+                            ready=false;platformSynced=false;nextTick=0;uploadCursor=0;eventRevision++;
+                            reloadRestoredJournal();
                             if(failure==null)emit("已合并恢复"+count+"条记录，正在核对平台回执");
+                            else emit("恢复未完成，正在核对原会话记录："+failure);
                         }
                         main.post(()->done.done(failure,skipped));
-                    }catch(Exception e){main.post(()->done.done(safe(e),0));}
+                    }catch(Exception e){main.post(()->done.done((failure==null?"":failure+"。")+"本机记录等待读取，请重试同步："+safe(e),skipped));}
                     if(reconcile)tick();
                 });
             },"terminal-backup").start();
         });
     }
-    private boolean backupRunning,restoringRecords;
+    private volatile boolean backupRunning,restoringRecords;
+    private void reloadRestoredJournal() throws Exception {
+        pendingEvents=store.pendingCount(currentSessionId());
+        refreshReview();
+        // A failed read keeps admission and account switching fenced. The
+        // next actor tick retries it before any upload, release or heartbeat.
+        restoringRecords=false;
+    }
     public void today(Stats done){
         readPlatform(done,(connection,id)->todayCache.load(connection,id,false));
     }

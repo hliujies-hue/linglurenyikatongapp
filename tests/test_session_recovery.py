@@ -60,7 +60,7 @@ public class SessionRecoveryTest {
  final ArrayDeque<Runnable> jobs=new ArrayDeque<>();final Executor actor=jobs::add;
  final Executor configWorker=jobs::add;
  final Store store=new Store();JSONObject session;PlatformClient client=new PlatformClient("https://example.test");
- boolean signingIn,ready,platformSynced,loginExpired,paused;long nextTick=99;int syncFailures=3,ticks;
+ boolean signingIn,ready,platformSynced,loginExpired,paused,restoringRecords;long nextTick=99;int syncFailures=3,ticks;
  String lastSyncError="expired",lastStatus="";String completion="not-called";boolean callbackBusy;
  SessionRecoveryTest(){session=new JSONObject().put("sessionId","original").put("generation","3").put("username","staff").put("origin","https://example.test").put("accessToken","old-token").put("state","ACTIVE").put("lastSequence","7");store.current=session;}
  void pauseCamera(){paused=true;}void emit(String s){lastStatus=s;}
@@ -74,6 +74,9 @@ public class SessionRecoveryTest {
  static void check(boolean condition,String reason){if(!condition)throw new AssertionError(reason);}
  static SessionRecoveryTest fresh(){PlatformClient.failure=null;PlatformClient.requests=0;PlatformClient.returnedUser="staff";PlatformClient.returnedToken="new-token";PlatformClient.verifiedId="original";PlatformClient.verifiedGeneration="3";PlatformClient.retired=0;return new SessionRecoveryTest();}
  public static void main(String[] args)throws Exception {
+  SessionRecoveryTest restoring=fresh();restoring.restoringRecords=true;
+  restoring.reauthenticate("original","password",restoring.callback());restoring.finish();
+  check(restoring.completion.contains("恢复")&&!restoring.signingIn&&restoring.store.writes==0&&PlatformClient.requests==0,"reauthentication ran during merge");
   for(String state:new String[]{"ACTIVE","PAUSING","DRAINING"}){
    SessionRecoveryTest r=fresh();r.session.put("state",state);r.loginExpired=true;
    r.reauthenticate("original","password",r.callback());check(r.signingIn&&r.paused,"synchronous login gate");r.finish();

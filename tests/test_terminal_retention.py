@@ -28,6 +28,12 @@ assert any("event_pending" in row[3] for row in plan), plan
 pending = db.execute(pending_sql, ("s",)).fetchone()[0]
 assert pending == size // 101
 base_query = re.search(r'BACKUP_QUERY="(.*?)"', store).group(1)
+count_query = re.search(r'"(SELECT COUNT\(\*\) FROM events WHERE session_id=\? AND sequence<=\?)"', store).group(1)
+count_plan = db.execute("EXPLAIN QUERY PLAN " + count_query, ("s", size)).fetchall()
+assert len(count_plan) == 1 and "USING COVERING INDEX" in count_plan[0][3], count_plan
+start = perf_counter()
+assert db.execute(count_query, ("s", size)).fetchone()[0] == size
+print(f"PASS: 1 indexed count for {size} rows in {(perf_counter()-start)*1000:.2f} ms, {count_plan[0][3]}")
 filter_pending = re.search(r'pendingOnly\?["]([^"]+confirmed_at IS NULL[^"]*)"', store).group(1)
 suffix = re.search(r'"( AND sequence>\? AND sequence<=\? ORDER BY sequence LIMIT 32)"', store).group(1)
 for only_pending in (False, True):
@@ -38,10 +44,11 @@ for only_pending in (False, True):
     if only_pending:
         assert "event_pending" in plan[0][3], plan
     start = perf_counter()
-    after = batches = processed = 0
+    after = batches = processed = payload_bytes = 0
     step = 101 if only_pending else 1
     while after < size:
         rows = db.execute(query, (*args, after, size)).fetchall()
+        payload_bytes += sum(len(row[2]) for row in rows)
         batches += 1
         assert len(rows) <= 32
         for row in rows:
@@ -51,7 +58,7 @@ for only_pending in (False, True):
         if len(rows) < 32:
             break
     assert processed == (pending if only_pending else size)
-    print(f"PASS: {processed} backup rows, {batches} indexed local reads, 32 rows max, {(perf_counter()-start)*1000:.2f} ms")
+    print(f"PASS: {processed} backup rows, {batches} indexed local reads, {payload_bytes} synthetic payload bytes, 32 rows max, {(perf_counter()-start)*1000:.2f} ms")
 # Extract the actual guard for the one-row encrypted journal update. The
 # host simulates ciphertext, while Android tests exercise real encryption.
 method = store[store.index("    void recordVerificationFailure("):store.index("    void requireReview(")]

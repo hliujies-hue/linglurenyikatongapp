@@ -16,6 +16,8 @@ methods = (
     + source[source.index("    private final AtomicBoolean manualAckQueued"):source.index("    public JSONObject outcome(")]
     + source[source.index("    private void cleanupConfirmedRecords("):source.index("    private volatile long eventRevision")]
     + source[source.index("    public void recordBackup("):source.index("    public void today(")]
+    + source[source.index("    public boolean ready()"):source.index("    public String overview()")]
+    + source[source.index("    public synchronized void pauseCamera()"):source.index("    public void nextAttempt(")]
     + source[source.index("    String recordScope()"):source.index("    public void records(")]
 )
 harness = r'''
@@ -40,7 +42,18 @@ public class ReceiptRecoveryTest {
     final Context context=new Context();
     static class SystemClock {static long now=5000;static long elapsedRealtime(){return now;}}
     TerminalPlatformClock platformClock=TerminalPlatformClock.fromHeartbeat("2026-12-12T23:59:59+08:00",5000);
-    static class Algorithms {boolean stalled(){return false;}}
+    static class Algorithms {
+        boolean stalled(){return false;}
+        boolean offer(Runnable r){r.run();return true;}
+    }
+    static class Gate {void reset(){}void interruptFrames(){}}
+    final Gate gate=new Gate();
+    long viewEpoch,readyNetworkEpoch;
+    boolean newRoundPending;
+    boolean canValidateRecognitionNetwork(){return true;}
+    boolean libraryReady(){return authorized;}
+    void refreshNetwork(){}
+    String appBlockedReason(){return "";}
     static class Engine {
         boolean loading(){return false;}
         boolean ready(){return true;}
@@ -174,8 +187,16 @@ public class ReceiptRecoveryTest {
             return data;
         }
         final TreeMap<Long,JSONObject> journal=new TreeMap<>();
+        final CountDownLatch merging=new CountDownLatch(1);
+        CountDownLatch proceed=new CountDownLatch(0);
+        boolean interruptAfterCommit,failRead;
+        int reads;
         int[] restoreFrom(java.io.InputStream source,char[] password,String origin,String fingerprint,String id,java.io.File cache){
             confirmed=false;
+            merging.countDown();
+            try{if(!proceed.await(5,TimeUnit.SECONDS))throw new AssertionError("merge timeout");}
+            catch(InterruptedException e){throw new AssertionError(e);}
+            if(interruptAfterCommit)throw new IllegalStateException("partial merge");
             return new int[]{1,0};
         }
         int backupTo(java.io.OutputStream out,char[] password,String origin,String fingerprint,String id,boolean pending){return 0;}
@@ -202,7 +223,11 @@ public class ReceiptRecoveryTest {
             if(journal.remove(e.getLong("sequence"))!=null)return;
             check(saved!=null,"confirmed without durable response");confirmed=true;
         }
-        long pendingCount(String id){return !journal.isEmpty()?journal.size():confirmed?0:1;}
+        long pendingCount(String id){
+            reads++;
+            if(failRead)throw new IllegalStateException("unavailable journal");
+            return !journal.isEmpty()?journal.size():confirmed?0:1;
+        }
     }
     final PlatformClient client;
     final Store store;
@@ -226,7 +251,6 @@ public class ReceiptRecoveryTest {
     ReceiptRecoveryTest(PlatformClient client,Store store){this.client=client;this.store=store;session=store.active();}
     void emit(String value){lastStatus=value;}
     void syncStep(String value){syncStep=value;}
-    void pauseCamera(){scanning=false;}
     void complete(Done done,String error){done.done(error);}
     boolean markLoginExpired(Throwable error){return false;}
     String safe(Throwable error){return error.getMessage();}
@@ -256,7 +280,63 @@ public class ReceiptRecoveryTest {
     void syncPeople(boolean cleanupOnly){if(cleanupOnly)cleanupPages++;}
     __METHODS__
     static void check(boolean good,String message){if(!good)throw new AssertionError(message);}
+    static void mergingWhileOnline(boolean failedRead)throws Exception {
+        Store store=new Store();PlatformClient client=new PlatformClient();
+        ReceiptRecoveryTest r=new ReceiptRecoveryTest(client,store);
+        CountDownLatch holdActor=new CountDownLatch(1),completed=new CountDownLatch(1);
+        store.proceed=new CountDownLatch(1);store.confirmed=true;store.interruptAfterCommit=true;
+        store.session.put("resetDone",true);store.failRead=failedRead;
+        r.mockHealthyHeartbeat=true;r.authorized=r.platformSynced=r.ready=true;
+        r.lastHeartbeat=SystemClock.elapsedRealtime();r.uploadSessionId="original";r.uploadCursor=99;
+        client.loseAck=true;
+        char[] password={'p'};
+        try{
+            check(r.startCamera(true),"fixture not ready before restore");
+            r.actor.submit(()->holdActor.await(5,TimeUnit.SECONDS));
+            r.recordBackup(new android.net.Uri(),password,true,"https://fixture.test","fixture",false,(error,skipped)->{
+                check(error!=null&&error.contains("partial merge"),"partial failure hidden");
+                completed.countDown();
+            });
+            check(r.restoringRecords&&!r.ready()&&!r.scanning&&!r.startCamera(true),"home reopened while restore queued");
+            holdActor.countDown();
+            check(store.merging.await(5,TimeUnit.SECONDS),"worker did not begin merge");
+            char[] duplicate={'x'};
+            r.recordBackup(new android.net.Uri(),duplicate,true,"https://fixture.test","fixture",false,
+                (error,skipped)->check(error!=null,"overlapping restore admitted"));
+            check(duplicate[0]==0&&r.restoringRecords,"duplicate released active guard");
+            r.actor.submit(()->{
+                r.ready=true; // Old heartbeat, after the user returned home.
+                check(!r.ready()&&!r.startCamera(false),"late heartbeat reopened camera");
+                r.tick();
+                check(r.cleanupPages==1&&client.uploads==0,"merge interfered with revocation or uploaded partial rows");
+            }).get(5,TimeUnit.SECONDS);
+            CompletableFuture<String> exit=new CompletableFuture<>();
+            r.exit(exit::complete);
+            check(exit.get(5,TimeUnit.SECONDS)!=null&&client.releaseCalls==0&&client.drainCalls==0
+                &&"ACTIVE".equals(store.session.getString("state")),"exit changed original account during merge");
+            store.proceed.countDown();
+            check(completed.await(5,TimeUnit.SECONDS),"missing partial restore callback");
+            r.actor.submit(()->{}).get();
+            check(password[0]==0&&!r.ready()&&!r.startCamera(true)&&store.reads>0,"partial merge skipped protected reread");
+            if(failedRead){
+                check(r.restoringRecords&&client.uploads==0&&r.heartbeatCalls==0,"failed read allowed stale readiness");
+                store.failRead=false;r.retry();r.actor.submit(()->{}).get();
+            }
+            check(!r.restoringRecords&&r.pendingEvents==1&&client.uploads==1&&client.eventAcks==1
+                &&store.saved!=null&&!store.confirmed&&!r.ready(),"lost ACK failed to retain original pending event");
+            client.loseAck=false;r.networkEpoch++;r.readyNetworkEpoch=r.networkEpoch;
+            r.retry();r.actor.submit(()->{}).get();
+            check(store.confirmed&&r.pendingEvents==0&&client.uploads==1&&client.eventAcks==2&&r.heartbeatCalls>0,
+                "reconnect did not confirm the original receipt exactly once");
+            check(r.hasReview()&&!r.startCamera(true),"unreviewed PASS allowed a new visitor");
+            r.finishReview("original-event",error->check(error==null,"cannot finish restored review"));
+            r.actor.submit(()->{}).get();
+            check(r.ready()&&!r.scanning&&r.startCamera(true),"did not require manual restart after reconciliation");
+        }finally{holdActor.countDown();store.proceed.countDown();r.actor.shutdownNow();}
+    }
     public static void main(String[] args)throws Exception {
+        mergingWhileOnline(false);
+        mergingWhileOnline(true);
         PlatformClient client=new PlatformClient();
         Store store=new Store();
         ReceiptRecoveryTest runtime=new ReceiptRecoveryTest(client,store);
@@ -558,5 +638,6 @@ with tempfile.TemporaryDirectory() as work:
     java = Path(work) / "ReceiptRecoveryTest.java"
     java.write_text(harness.replace("__METHODS__", methods), encoding="utf-8")
     subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, str(java), str(runtime.with_name("TerminalDrainCoordinator.java")),
-                    str(runtime.with_name("TerminalMessages.java")),str(runtime.with_name("TerminalPlatformClock.java"))], check=True)
+                    str(runtime.with_name("TerminalMessages.java")),str(runtime.with_name("TerminalPlatformClock.java")),
+                    str(runtime.with_name("TerminalSdkContract.java"))], check=True)
     subprocess.run(["java", "-cp", work, "com.lingluren.yikatong.terminal.ReceiptRecoveryTest"], check=True, timeout=20)

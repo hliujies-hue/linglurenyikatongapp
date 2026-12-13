@@ -130,6 +130,7 @@ public class TerminalOnboardingTest {
         }
     }
     String sessionRestoreBlock="";
+    boolean restoringRecords;
     String fingerprint(){calls.add("device-identity");return "fixture-device";}
     String terminalRateProof(String ignored){return "";}
     void acceptAppConfig(String origin,JSONObject config,boolean isPublic){}
@@ -146,6 +147,9 @@ public class TerminalOnboardingTest {
 
     static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
     public static void main(String[] args){
+        TerminalOnboardingTest merging=new TerminalOnboardingTest();
+        merging.restoringRecords=true;merging.login();
+        check(merging.outcome.contains("恢复")&&merging.calls.isEmpty(),"login ran while restoring");
         TerminalOnboardingTest settings=new TerminalOnboardingTest();
         String original=settings.configOrigin,candidate="https://second.invalid";
         settings.reachableConfig=false;

@@ -41,6 +41,78 @@ public final class TerminalStoreInstrumentedTest extends InstrumentationTestCase
   assertEquals(65L,store.pendingCount(id));
   assertEquals(0,store.restoreFrom(new java.io.ByteArrayInputStream(data),password,origin,fp,id,context.getCacheDir())[0]);
  }
+ public void testFullBackupDefersRetentionWithoutBlockingNewEventsOrAcks() throws Exception {
+  String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  for(int i=1;i<=65;i++){
+   JSONObject event=store.event(i,"");
+   store.receipt(event,receipt(event));store.confirmed(event);
+  }
+  store.getWritableDatabase().delete("events","sequence=2",null); // Earlier retention left a gap.
+  JSONObject pending=store.event(66,"");
+  long future=System.currentTimeMillis()+8L*86400000;
+  java.util.List<Long> seen=new java.util.ArrayList<>();
+  java.util.concurrent.ExecutorService actor=java.util.concurrent.Executors.newSingleThreadExecutor();
+  try{
+   assertEquals(0,store.backupPages(origin,fp,id,false,page->{
+    org.json.JSONArray rows=page.getJSONArray("events");
+    assertTrue(rows.length()<=32);
+    for(int i=0;i<rows.length();i++)seen.add(rows.getJSONObject(i).getLong("sequence"));
+    if(seen.size()==32){
+     actor.submit(()->{
+      store.cleanup(future);
+      store.receipt(pending,receipt(pending));store.confirmed(pending);
+      store.event(67,"");
+      return null;
+     }).get(10,java.util.concurrent.TimeUnit.SECONDS);
+    }
+   }));
+  }finally{actor.shutdownNow();}
+  assertEquals(65,seen.size());
+  for(int i=0;i<seen.size();i++)assertEquals(i==0?1L:i+2L,seen.get(i).longValue());
+  assertEquals("",store.metadata("last_cleanup",""));
+  store.cleanup(future);
+  assertEquals(1L,android.database.DatabaseUtils.queryNumEntries(store.getReadableDatabase(),"events"));
+  assertEquals(67L,store.pending(id).get(0).getLong("sequence"));
+ }
+ public void testMissingUnexportedRowRejectsBackupAndReleasesRetention() throws Exception {
+  String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  for(int i=1;i<=33;i++){
+   JSONObject event=store.event(i,"");
+   store.receipt(event,receipt(event));store.confirmed(event);
+  }
+  try{
+   store.backupPages(origin,fp,id,false,page->{
+    assertEquals(1,store.getWritableDatabase().delete("events","sequence=33",null));
+   });
+   fail("missing last row was accepted");
+  }catch(IllegalStateException changed){assertTrue(changed.getMessage().contains("数量已变更"));}
+  store.cleanup(System.currentTimeMillis()+8L*86400000);
+  assertEquals(0L,android.database.DatabaseUtils.queryNumEntries(store.getReadableDatabase(),"events"));
+ }
+ public void testInterruptedMergeKeepsCommittedPagePendingForOriginalSession() throws Exception {
+  String id=repeat("a",48),origin="https://example.com",fp="journal-test-phone-1";
+  store.bind(session(id).put("origin",origin));
+  for(int i=1;i<=33;i++)store.event(i,"NO_MATCH");
+  char[] password="example-test-only".toCharArray();
+  java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();
+  store.backupTo(out,password,origin,fp,id,false);
+  store.getWritableDatabase().delete("events","sequence<=32",null);
+  store.getWritableDatabase().execSQL("UPDATE events SET event_id='conflicting-event' WHERE sequence=33");
+  for(int retry=0;retry<2;retry++){
+   try{
+    store.restoreFrom(new java.io.ByteArrayInputStream(out.toByteArray()),password,origin,fp,id,context.getCacheDir());
+    fail("conflict accepted");
+   }catch(IllegalStateException conflict){
+    assertTrue(conflict.getMessage().contains(retry==0?"已合并 32 条":"冲突"));
+   }
+   assertEquals(33L,store.pendingCount(id));
+   assertEquals(1L,store.pending(id).get(0).getLong("sequence"));
+   assertEquals(33L,store.active().getLong("lastSequence"));
+   assertEquals(id,store.active().getString("sessionId"));
+  }
+ }
  public void testUnpresentedLocalDenialIsDurableAndBlocksOnlyUntilDisplay() throws Exception {
   String id=repeat("a",48);store.bind(session(id));
   JSONObject event=store.eventForPresentation(0,"NO_MATCH",1700000000000L);

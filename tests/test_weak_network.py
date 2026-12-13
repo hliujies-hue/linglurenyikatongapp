@@ -5,6 +5,7 @@ import tempfile
 
 source = (Path(__file__).resolve().parents[1] / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java").read_text(encoding="utf-8")
 methods = source[source.index("    private static final long LIVE_RESULT_WINDOW_MS"):source.index("    private void acceptMatch(")]
+methods += source[source.index("    public boolean waitingForDecision("):source.index("    public void foreground(")]
 harness = r"""
 import java.util.*;
 import java.net.SocketTimeoutException;
@@ -60,9 +61,14 @@ class WeakNetworkTest {
     final Random jitter=new Random(67);
     JSONObject reviewOutcome=new JSONObject("one");
     long viewEpoch=1;
-    boolean scanning=true,connected=true;
+    boolean scanning=true,connected=true,restoringRecords,ready=true,loginExpired,settingsOpen;
+    long pendingEvents=1,networkEpoch=1,readyNetworkEpoch=1;
+    final Object networkIdentity=new Object();
+    final java.util.concurrent.atomic.AtomicBoolean frameQueued=new java.util.concurrent.atomic.AtomicBoolean(true);
+    static class Queue {boolean stalled(){return false;}}
+    final Queue algorithms=new Queue();
+    String appBlockedReason(){return "";}
     boolean hasCurrentNetwork(long id){return connected&&id==1;}
-    boolean waitingForDecision(){return scanning;}
     __METHODS__
     static void attempt(int scenario)throws Exception{
         WeakNetworkTest t=new WeakNetworkTest();
@@ -82,6 +88,7 @@ class WeakNetworkTest {
         case 9:TimeUnit.afterDelay=()->t.reviewOutcome=new JSONObject("next");break;
         case 10:t.client.alwaysBusy=true;break;
         case 11:TimeUnit.afterDelay=()->SystemClock.now=6000;break;
+        case 12:TimeUnit.afterDelay=()->t.restoringRecords=true;break;
         }
         try{
             JSONObject response=t.verifyLive(1,1,0,event);
@@ -90,7 +97,10 @@ class WeakNetworkTest {
         check(t.client.calls==((scenario==0||scenario==10)?2:1),"attempt count "+scenario);
     }
     public static void main(String[] args)throws Exception{
-        for(int i=0;i<=11;i++)attempt(i);
+        for(int i=0;i<=12;i++)attempt(i);
+        WeakNetworkTest restoring=new WeakNetworkTest();restoring.restoringRecords=true;
+        try{restoring.verifyLive(1,1,0,restoring.reviewOutcome);throw new AssertionError("live call during restore");}
+        catch(IllegalStateException expected){check(restoring.client.calls==0,"submitted event after restore reservation");}
         PlatformClient.ApiException error=new PlatformClient.ApiException();
         check("TERMINAL_BUSY".equals(verificationFailure(error)),"explicit queue refusal");
         error.verificationNotStarted=false;
