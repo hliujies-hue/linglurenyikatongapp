@@ -40,6 +40,8 @@ final class TerminalPresence {
         final String normalized=TerminalEndpointPolicy.requestOrigin(origin);
         worker.execute(()->{
             if(!this.origin.equals(normalized)||!this.fingerprint.equals(fingerprint)){
+                // Never carry an unacknowledged serial to another platform.
+                if(!this.origin.isEmpty())license="";
                 lastAttempt=0;lastSuccess=0;consecutiveFailures=0;failureKind="";
                 publish(fingerprint.isEmpty()?"平台通信：等待本机标识":"平台通信：正在核对设备登记");
             }
@@ -80,6 +82,8 @@ final class TerminalPresence {
             if(proof!=null)body.put("sessionId",proof.getString("sessionId")).put("sessionToken",proof.getString("sessionToken")).put("generation",proof.getLong("generation"));
             JSONObject result=new PlatformClient(origin).request("/api/terminal/presence",body);
             if(!result.optBoolean("connected"))throw new IllegalStateException("平台尚未确认设备通信");
+            // Retain the serial for retries only up to the platform receipt.
+            if(result.optBoolean("licenseBackedUp"))license="";
             deviceName=result.optString("deviceName");prefs.edit().putString("deviceName:"+origin,deviceName).apply();
             lastSuccess=System.currentTimeMillis();consecutiveFailures=0;failureKind="";
             publish("平台通信：在线 · "+result.optString("deviceName")+("DISABLED".equals(result.optString("deviceStatus"))?"（后台已停用核验）":""));

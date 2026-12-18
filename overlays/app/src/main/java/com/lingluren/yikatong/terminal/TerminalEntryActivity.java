@@ -337,7 +337,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();}
     }
     private TextView status,communication,maintenanceConnection,maintenanceAuthorization,loginConnection;
-    private Button activate,manualActivation,activationContinue,syncAuthorization,loginButton;
+    private Button activate,manualActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
+    private TextView licenseBackup;
     private TerminalLicenseManager license;
     private boolean activationPage,loginPage,loginSubmitted;
     private volatile boolean authorized;
@@ -521,7 +522,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics=null;}
         resumeRecordQuery=null;
         resetBrandImages();if(scanStartupTimeout!=null){main.removeCallbacks(scanStartupTimeout);scanStartupTimeout=null;}scanState=ScanState.PAUSED;startButton=null;
-        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;maintenanceAuthorization=null;loginConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;manualActivation=null;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;syncAuthorization=null;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeIcons=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
+        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;maintenanceAuthorization=null;loginConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;manualActivation=null;licenseRecovery=null;licenseBackup=null;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;syncAuthorization=null;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeIcons=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.WHITE);if(android.os.Build.VERSION.SDK_INT>=28){WindowManager.LayoutParams windowParams=getWindow().getAttributes();windowParams.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;getWindow().setAttributes(windowParams);}
         getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(!home?android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR:0)|(android.os.Build.VERSION.SDK_INT>=26?android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
         LinearLayout shell=new LinearLayout(this);shell.setOrientation(LinearLayout.VERTICAL);shell.setBackgroundColor(Color.TRANSPARENT);
@@ -738,7 +739,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private void showActivation(Runnable parent) {
         LinearLayout root=page("算法授权");activationPage=true;pageBack=parent;deviceNameView=row(root,"设备名称",runtime.deviceName());
-        root.addView(text("APP 会自动校验本机现有授权。算法授权通过后，人员特征才可处理，并与平台核验条件一起决定能否开始人脸核验。",14,MUTED));
+        LinearLayout archive=card(root);
+        label(archive,"授权码备份");
+        licenseBackup=text("",15,INK);licenseBackup.setLineSpacing(dp(4),1);archive.addView(licenseBackup);
+        licenseRecovery=action(root,"找回原授权",()->{
+            if(license.state().authorized())license.retryBackup();else license.findOriginal();
+            renderActivation(license.state());
+        },false);
         activate=action(root,"重试算法授权",()->{license.tryAutomatic();renderActivation(license.state());},false);
         manualActivation=action(root,"输入授权码",this::showManualActivation,true);
         activationContinue=action(root,"返回工作页",this::showAccount,true);
@@ -764,8 +771,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }));
         dialog.show();
     }
+    private void updateLicenseBackup(){
+        if(licenseBackup==null)return;
+        String summary=license.backupStatus();
+        if(summary.isEmpty())summary=license.lookingUp()?"正在查找本机原授权…":license.recoveryMessage();
+        if(summary.isEmpty())summary="首次激活成功后自动备份。重装时登录原景区账号，系统会尝试找回原码。";
+        licenseBackup.setText(summary);
+    }
     private void renderActivation(TerminalActivationGate.State state){
         if(!activationPage)return;
+        updateLicenseBackup();
+        boolean retry=state.authorized()&&license.canRetryBackup();
+        licenseRecovery.setText(state.authorized()?"重试备份":"找回原授权");
+        licenseRecovery.setEnabled(!state.busy()&&runtime.hasSession());
+        licenseRecovery.setVisibility(retry||!state.authorized()&&!state.busy()?android.view.View.VISIBLE:android.view.View.GONE);
         activationContinue.setVisibility(state.authorized()?android.view.View.VISIBLE:android.view.View.GONE);
         activate.setEnabled(!state.busy());
         activate.setVisibility(state.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
@@ -773,11 +792,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         manualActivation.setVisibility(state.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
         String message;
         switch(state.phase){
-            case "PREPARING":message="正在初始化算法设备指纹（尝试 "+state.attempts+" / "+TerminalActivationGate.MAX_FINGERPRINT_ATTEMPTS+"），请稍候";break;
+            case "PREPARING":message=license.lookingUp()?"正在核对本机授权…":"正在初始化算法设备指纹（尝试 "+state.attempts+" / "+TerminalActivationGate.MAX_FINGERPRINT_ATTEMPTS+"），请稍候";break;
             case "VERIFYING":message="正在校验算法授权…";break;
             case "SLOW":message="算法授权超过60秒尚未回调，后台仍在等待；为避免重复激活，暂不再次提交。可导出诊断；仍无响应时在系统应用信息中强行停止再重开，不要清除数据。";break;
-            case "FAILED":message="算法授权未就绪。"+TerminalActivationGate.describe(state.error);break;
-            case "AUTHORIZED":message="算法授权已通过"+(license.persistenceWarning().isEmpty()?"":"\n"+license.persistenceWarning());break;
+            case "FAILED":message=state.error==1005&&!license.recoveryMessage().isEmpty()?"请核对本机授权":TerminalActivationGate.describe(state.error);break;
+            case "AUTHORIZED":message=("找回原授权".equals(license.authorizationSource())?"原授权已找回，算法校验通过":"算法授权已通过")+(license.persistenceWarning().isEmpty()?"":"\n"+license.persistenceWarning());break;
             default:message="算法授权未就绪";
         }
         status.setText(message);
@@ -805,7 +824,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
     }
     @Override public void changed(TerminalActivationGate.State state){
-        if(destroyed)return;authorized=state.authorized();renderActivation(state);
+        if(destroyed)return;authorized=state.authorized();updateLicenseBackup();renderActivation(state);
         refreshAlgorithmStatus(state);
         if(syncPage)updateSync();
         if(accountPage){homeStatus(lastState);if(startButton!=null)startButton.setText(homeAction());}
@@ -1411,6 +1430,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             long pending=data.optLong("pending");
             report.setText("待确认记录："+pending+" 条\n账号状态："+(runtime.hasSession()?"尚未退出":"已退出")+"\n\n"+(pending>0?"请先同步并确认全部记录。":runtime.hasSession()?"请返回设备维护，点击“同步后退出账号”。":"记录已确认，账号已退出。")+"\n\n卸载会删除本地人员特征与设置，重装后需重新登录并同步。");
         });
+        LinearLayout authCard=card(root);label(authCard,"授权码备份");
+        licenseBackup=text("",15,INK);licenseBackup.setLineSpacing(dp(4),1);authCard.addView(licenseBackup);
+        updateLicenseBackup();
+        action(root,"查看算法授权",()->showActivation(this::showUninstallCheck),false);
         action(root,"查看同步进度",()->showSyncPage(this::showUninstallCheck),true);
         action(root,"记录备份与恢复",()->showBackup(this::showUninstallCheck),false);
         action(root,"返回设备维护",this::showMaintenance,false);
@@ -1419,7 +1442,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void showBackup(){showBackup(this::showMaintenance);}
     private void showBackup(Runnable parent){
         LinearLayout root=page("记录备份与恢复");pageBack=parent;status.setText("");
-        LinearLayout info=card(root);label(info,"本机会话记录");TextView help=text("备份范围\n完整备份包含当前会话的核验记录和回执。只导出待处理记录时，保留未确认记录及待查看的结果。\n\n恢复条件\n原设备、原平台、原会话；可合并缺失记录并修复编号一致的损坏记录，恢复后由平台重新确认。\n\n不包含人员特征、算法授权及设置，不用于卸载后恢复或设备迁移。",14,MUTED);help.setLineSpacing(dp(5),1);info.addView(help);
+        LinearLayout info=card(root);label(info,"本机会话记录");TextView help=text("备份范围\n完整备份包含当前会话的核验记录和回执。只导出待处理记录时，保留未确认记录及待查看的结果。\n\n恢复条件\n原设备、原平台、原会话。恢复后由平台重新确认。\n\n记录备份不含人员特征和设置。授权码请在「算法授权」中单独检查。",14,MUTED);help.setLineSpacing(dp(5),1);info.addView(help);
         action(root,"导出完整加密备份",()->chooseBackup(false,false),true);
         action(root,"只导出待处理记录",()->chooseBackup(false,true),false);
         action(root,"选择备份并恢复记录",()->chooseBackup(true,false),false);

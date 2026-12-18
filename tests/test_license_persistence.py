@@ -74,7 +74,8 @@ import android.content.Context;
 import com.baidu.idl.main.facesdk.callback.Callback;
 public class BdFaceAuth {public static volatile Callback callback;public static volatile String submitted,mode;
 public static volatile int fingerprintReads;
-public String getDeviceId(Context c){fingerprintReads++;return "real-vendor-interface-test-double";}
+public static volatile String id="real-vendor-interface-test-double";
+public String getDeviceId(Context c){fingerprintReads++;return id;}
 public void initLicenseOnLine(Context c,String code,Callback cb){mode="online";submitted=code;callback=cb;}
 public void initLicenseBatchLine(Context c,String code,Callback cb){mode="batch";submitted=code;callback=cb;}
 public void initLicenseOffLine(Context c,Callback cb){mode="offline";submitted="";callback=cb;}
@@ -85,7 +86,24 @@ import android.content.Context;
 public class TerminalRuntime {public static final TerminalRuntime instance=new TerminalRuntime();public volatile int authorized;public volatile String backedUp="";
 public static TerminalRuntime get(Context c){return instance;}public void sdkAuthorization(String status,String code){if(code!=null&&!code.isEmpty()){if(!status.equals("AUTHORIZED"))throw new AssertionError("unverified code uploaded");backedUp=code;}}
 public void sdkAuthorization(String status){}
-public void authorize(){authorized++;}}
+public void authorize(){authorized++;}
+volatile String owner="",locator="",envelope="",checksum="";
+volatile int archives,finds;volatile boolean corrupt,switchOwner,conflict;
+String licenseOwner(){return owner;}
+TerminalLicensePacket.Reply licenseExchange(String user,String sum,String loc,String box){
+ if(user.isEmpty()||!user.equals(owner))throw new AssertionError("wrong owner");
+ if(!sum.isEmpty()){
+   if(++archives==1)return new TerminalLicensePacket.Reply("WAITING","","","");
+   if(box.length()!=94||loc.length()!=64||sum.length()!=64||box.contains(backedUp)||loc.contains(com.example.authlibrary.BdFaceAuth.id))throw new AssertionError("invalid backup");
+   if(envelope.isEmpty()){locator=loc;envelope=box;checksum=sum;}
+ }else{
+   finds++;
+   if(!locator.equals(loc))return new TerminalLicensePacket.Reply("NOT_FOUND","","","");
+   if(switchOwner)owner="switched";
+   if(conflict)return new TerminalLicensePacket.Reply("CHECK","","","");
+ }
+ return new TerminalLicensePacket.Reply("READY","SQ00000001",corrupt?(envelope.charAt(0)=='0'?"a":"0")+envelope.substring(1):envelope,checksum);
+}}
 ''',
 "com/lingluren/yikatong/terminal/LicensePersistenceTest.java": '''package com.lingluren.yikatong.terminal;
 import android.content.Context;import com.example.authlibrary.BdFaceAuth;import com.baidu.idl.main.facesdk.utils.PreferencesUtil;import com.baidu.idl.main.facesdk.callback.Callback;
@@ -179,6 +197,49 @@ public class LicensePersistenceTest {
   AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;nativeAfterResume.refreshConfirmedAuthorization();
   waitFor(()->TerminalRuntime.instance.authorized==9);
   check(nativeAfterResume.state().authorized(),"foreground check ignored SDK success");
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  PreferencesUtil.value="";FaceAuth.info.licenseKey="";
+  TerminalRuntime rt=TerminalRuntime.instance;rt.owner="current";rt.backedUp="";
+  TerminalLicenseManager brandNew=fresh(new Context());BdFaceAuth.callback=null;
+  check(brandNew.tryAutomatic(),"fresh login");waitFor(()->!brandNew.state().busy());
+  check(BdFaceAuth.callback==null&&rt.finds==1&&brandNew.recoveryMessage().contains("首次使用"),"first activation shouldn't borrow another phone's license");
+  Callback entered=begin(brandNew,good);check(rt.archives==0,"unverified key archived");
+  entered.onResponse(0,"");waitFor(()->brandNew.backupStatus().contains("可自动找回"));
+  check(rt.archives==2&&brandNew.backupStatus().contains("SQ00000001")&&!brandNew.backupStatus().contains(good),"lost receipt or wrong number");
+  TerminalLicensePacket packet=new TerminalLicensePacket(clean.getPackageName(),BdFaceAuth.id);
+  check(packet.open(rt.envelope,rt.checksum).equals(good),"sealed box");
+  check(!rt.envelope.equals(packet.seal(good)),"reused encryption nonce");
+  try{new TerminalLicensePacket(clean.getPackageName(),"different-device-id").open(rt.envelope,rt.checksum);throw new AssertionError("foreign device decrypted");}catch(java.security.GeneralSecurityException expected){}
+  try{packet.open(rt.envelope,TerminalLicensePacket.checksum(bad));throw new AssertionError("bad checksum");}catch(java.security.GeneralSecurityException expected){}
+  rt.owner="new-registration";PreferencesUtil.value="";rt.backedUp="";
+  TerminalLicenseManager recovered=fresh(new Context());Callback again=begin(recovered,null);
+  check(!recovered.state().authorized()&&rt.backedUp.isEmpty()&&BdFaceAuth.submitted.equals(good)&&BdFaceAuth.mode.equals("online"),"recovery bypassed SDK");
+  again.onResponse(1009,"");waitFor(()->!recovered.state().busy());
+  check(!recovered.state().authorized()&&rt.backedUp.isEmpty()&&rt.archives==2,"remote backup authorized a rejected callback");
+  BdFaceAuth.callback=null;check(recovered.findOriginal(),"find retry");waitFor(()->BdFaceAuth.callback!=null);
+  BdFaceAuth.callback.onResponse(0,"");waitFor(()->recovered.backupStatus().contains("可自动找回"));
+  check(rt.archives==3&&recovered.state().authorized()&&recovered.authorizationSource().equals("找回原授权")&&recovered.backupStatus().contains("SQ00000001"),"new registration didn't retain original");
+  PreferencesUtil.value="";rt.backedUp="";
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;
+  TerminalLicenseManager retained=fresh(new Context());BdFaceAuth.callback=null;
+  check(retained.tryAutomatic(),"native check");
+  waitFor(()->retained.backupStatus().contains("已核对原机备份"));
+  check(retained.state().authorized()&&rt.archives==3&&rt.backedUp.isEmpty()&&BdFaceAuth.callback==null,"existing license should not reactivate or report a candidate");
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  TerminalLicenseManager interrupted=fresh(new Context());
+  Callback interruptedCallback=begin(interrupted,good);
+  rt.owner="replacement-session";
+  interruptedCallback.onResponse(0,"");waitFor(()->interrupted.backupStatus().contains("账号已变更"));
+  check(rt.archives==3&&rt.backedUp.isEmpty(),"late callback shared the activation with another account");
+  PreferencesUtil.value="";
+  for(int scenario=0;scenario<4;scenario++){
+    rt.owner="other-"+scenario;rt.corrupt=scenario==0;rt.switchOwner=scenario==1;rt.conflict=scenario==2;
+    if(scenario==3)BdFaceAuth.id="another-id-on-the-same-model";
+    TerminalLicenseManager rejected=fresh(new Context());BdFaceAuth.callback=null;
+    check(rejected.tryAutomatic(),"guard starts");waitFor(()->!rejected.state().busy());
+    check(!rejected.state().authorized()&&BdFaceAuth.callback==null&&rt.backedUp.isEmpty()&&!rejected.recoveryMessage().isEmpty(),"identity, tamper or ownership guard failed "+scenario);
+  }
+  System.out.println("PASS: first backup, delayed receipt, same-device reinstall, original serial, real callback gate, wrong-device and tamper rejection");
   for(int error:new int[]{1005,1007,1006,1009,1011,1010,290004,290009,290002,290003,290008,11,290006,7,8,9,14,12,13,-2001,-2002,-2003,999}){
    String text=TerminalActivationGate.describe(error);check(!text.contains("百度")&&!text.contains("SDK"),"product terms in errors");}
   System.out.println("PASS: SDK-local automatic modes, first-time input, code retention, stale callbacks, save failure and per-device-only reporting");
@@ -197,6 +258,6 @@ with tempfile.TemporaryDirectory(prefix="ykt-license-") as directory:
     production = Path(__file__).resolve().parents[1] / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
     compiler = ["javac"] if shutil.which("javac") else ["java", "com.sun.tools.javac.Main"]
     subprocess.run([*compiler, "-encoding", "UTF-8", "-d", str(root), *files,
-                    str(production / "TerminalActivationGate.java"), str(production / "TerminalLicenseManager.java")], check=True)
+                    str(production / "TerminalActivationGate.java"), str(production / "TerminalLicensePacket.java"), str(production / "TerminalLicenseManager.java")], check=True)
     subprocess.run(["java", f"-Dykt.test.storage={root / 'storage'}", "-cp", str(root),
                     "com.lingluren.yikatong.terminal.LicensePersistenceTest"], check=True, timeout=20)

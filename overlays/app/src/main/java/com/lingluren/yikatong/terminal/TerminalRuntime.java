@@ -222,7 +222,7 @@ public final class TerminalRuntime {
     private volatile String lastStatus="正在恢复设备状态";
     private volatile JSONObject session;
     private volatile JSONObject feedback=new JSONObject();
-    private PlatformClient client;
+    private volatile PlatformClient client;
     private volatile boolean signingIn;
     private volatile boolean libraryResetPending;
     public boolean signingIn(){return signingIn;}
@@ -334,6 +334,25 @@ public final class TerminalRuntime {
     }
     public void sdkAuthorization(String state){presence.sdk(state,"AUTHORIZED".equals(state)?"MODEL_LOADING":"UNAUTHORIZED");}
     public void sdkAuthorization(String state,String validLocalCode){presence.sdk(state,"MODEL_LOADING",validLocalCode);}
+    // Executed on the dedicated authorization worker. A response can only
+    // be consumed by the login and terminal session that sent the request.
+    String licenseOwner(){
+        JSONObject current=session;
+        if(current==null||!hasSession||loginExpired||signingIn||restoringRecords||exitingSession())return "";
+        return current.optString("sessionId");
+    }
+    TerminalLicensePacket.Reply licenseExchange(String owner,String checksum,String locator,String envelope)throws Exception{
+        JSONObject current=session;
+        PlatformClient connection=client;
+        if(owner.isEmpty()||connection==null||current==null||!owner.equals(current.optString("sessionId"))||!owner.equals(licenseOwner()))
+            throw new IllegalStateException("请先登录景区子账号");
+        JSONObject body=TerminalProtocol.ref(current).put("locator",locator);
+        boolean backup=!checksum.isEmpty();
+        if(backup)body.put("checksum",checksum).put("envelope",envelope);
+        JSONObject result=connection.request(backup?"/api/terminal/license/archive":"/api/terminal/license/find",body);
+        if(connection!=client||!owner.equals(licenseOwner()))throw new IllegalStateException("账号已切换，请重试");
+        return new TerminalLicensePacket.Reply(result.getString("state"),result.optString("number"),result.optString("envelope"),result.optString("checksum"));
+    }
     public String communicationStatus(){return presence.status();}
     public void retryConnection(){
         if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}

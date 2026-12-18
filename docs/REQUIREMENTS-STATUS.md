@@ -1051,6 +1051,13 @@ a80fde4 真机编译成功，但 native self-query 进程 SIGSEGV。用户 crash
 - 原签名离线 release 90,241,139 字节，SHA-256 `c8237b3137f37885574b9806e7d282ecd299ee67bbf3b5b3f7d44568e19d1d33`，v1/v2 通过，证书与上一版相同。验签 22 条 META-INF 提示。Lint 0 错误、425 项警告，新增 UsableSpace 提示涉及保守预留可用空间。Gradle 单元测试无源。`TerminalStoreInstrumentedTest` 编译通过，未在设备执行。
 - 构建阶段未发布、安装或操作正式数据。待真机覆盖升级检查算法授权、旧会话和未确认记录，实测大文件导出、私有缓存空间不足、待查看记录、断网重试、恢复中断与平台回执核对。
 
+## YKT-137　新核验端授权备份和原机找回（2026-12-18）
+
+- 配套平台 YKT-OPS-038。仅上线新流程，保留历史设备、正式签名、算法授权文件和原会话。当前设备有本地授权时优先用本机 SDK 校验，首次单机码校验成功后按授权编号备份。重装后登录原景区子账号，按算法设备标识找回原码，无审批，仍须 SDK 实际校验。不得靠型号、设备名称或换账号取得他机授权。原会话人员任务、入园记录和回执的处理要求不变。
+- 基线 `63cc911`，本提交 191 / 0.7.72-license-recovery。TerminalRuntime、TerminalPresence、TerminalLicenseManager 与 TerminalLicensePacket 在本机验证成功、登录并上报后备份，按当前会话识别原机，验证返回的密文和校验值。已有 SDK 本地授权优先，找不到或冲突可按编号查原码。TerminalEntryActivity 在设备维护、算法授权及卸载前检查展示状态、编号、重试和手动入口，无审批流。授权备份不含人员、照片或核验记录，不改变补传和入园判定。
+- 主机运行 20 套 Python 回归和 16 项 Java 检查通过，包括首次备份、上报晚到、换机拒绝、损坏密文、存储失败、重装恢复、SDK 回调与账号切换。SDK 与网络采用替身。PowerShell 7 Build-Demo 生成正式签名 APK，核对覆盖源码与 DEX 接口，APK SHA256 `088c8ce43d53e41fc3ac387dc9a5f5b34184b5df37663fc83e8f8d099115ea0a`，证书与 190 相同。Android lint 0 错误、425 条警告，签名检查 22 条 META-INF 警告，Gradle testReleaseUnitTest 无用例，未计通过。
+- 发布以平台 YKT-OPS-038 回执为准。ADB 无已连接设备，未执行真机安装、实际激活、同机重装、刷脸入园及弱网补传。先在原账号确认显示「已备份，重装后登录原景区账号可自动找回」和授权编号，核验记录同步并退出后再验证重装。
+
 ## YKT-136 恢复期间暂停核验和完整备份防漏行（2026-12-13）
 
 - 以 `a4e8af7722ab05530ce3d1636b509f7853ef06b8`（189）为基线，提交依据为本条与同批代码。`overlays/app/build.gradle` 与 `TerminalProtocol.java` 同步为 190 / `0.7.71-recovery-guard`。
