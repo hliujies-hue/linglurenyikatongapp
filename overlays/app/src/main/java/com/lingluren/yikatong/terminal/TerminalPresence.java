@@ -19,6 +19,11 @@ final class TerminalPresence {
     private final Handler main=new Handler(Looper.getMainLooper());
     private final Listener listener;
     private String origin="",fingerprint="",license="",authorization="UNAUTHORIZED",sdkStatus="UNAUTHORIZED";
+    private String hardwareFingerprintSummary = "";
+    void hardwareFingerprintSummary(String summary) {
+        worker.execute(() -> hardwareFingerprintSummary = summary);
+    }
+
     private final java.util.concurrent.atomic.AtomicBoolean retryQueued=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile long lastAttempt,lastSuccess;
     private volatile int consecutiveFailures;
@@ -77,6 +82,9 @@ final class TerminalPresence {
                 .put("deviceInfo",new JSONObject().put("brand",android.os.Build.MANUFACTURER).put("model",android.os.Build.MODEL).put("androidVersion",android.os.Build.VERSION.RELEASE).put("androidApi",android.os.Build.VERSION.SDK_INT))
                 .put("sdkVersion","8.5").put("sdkStatus",sdkStatus).put("authorizationStatus",authorization);
             if(!license.isEmpty())body.put("license",license);
+            if (!hardwareFingerprintSummary.isEmpty()) {
+                body.put("hardwareFingerprintSummary", hardwareFingerprintSummary);
+            }
             // Original session survives logout in the journal, enabling automatic legacy upgrades.
             JSONObject proof=store.presenceProof(origin);
             if(proof!=null)body.put("sessionId",proof.getString("sessionId")).put("sessionToken",proof.getString("sessionToken")).put("generation",proof.getLong("generation"));

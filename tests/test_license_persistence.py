@@ -87,6 +87,8 @@ public class TerminalRuntime {public static final TerminalRuntime instance=new T
 public static TerminalRuntime get(Context c){return instance;}public void sdkAuthorization(String status,String code){if(code!=null&&!code.isEmpty()){if(!status.equals("AUTHORIZED"))throw new AssertionError("unverified code uploaded");backedUp=code;}}
 public void sdkAuthorization(String status){}
 public void authorize(){authorized++;}
+volatile String fingerprintSummary="";
+void reportHardwareFingerprintSummary(String summary){fingerprintSummary=summary;}
 volatile String owner="",locator="",envelope="",checksum="";
 volatile int archives,finds;volatile boolean corrupt,switchOwner,conflict;
 String licenseOwner(){return owner;}
@@ -139,9 +141,14 @@ public class LicensePersistenceTest {
   Context clean=new Context();TerminalLicenseManager reinstall=fresh(clean);
   BdFaceAuth.callback=null;check(reinstall.tryAutomatic(),"SDK status and files check");
   waitFor(()->!reinstall.state().busy());
-  check(BdFaceAuth.callback==null&&!reinstall.fingerprintReady(),"no authorization materials must not start a blocked fingerprint call");
+  check(BdFaceAuth.callback==null&&reinstall.hardwareFingerprintSummary().isEmpty(),"no authorization materials must not start a blocked fingerprint call");
   check(!reinstall.state().authorized()&&saved(clean).isEmpty()&&reinstall.state().error==1005,"empty summary or missing SDK cache was accepted");
   check(TerminalActivationGate.describe(1005).contains("没有可读取的算法授权文件"),"1005 must explain the actual cause");
+  reinstall.refreshHardwareFingerprint();
+  waitFor(()->!reinstall.hardwareFingerprintSummary().isEmpty());
+  waitFor(()->reinstall.hardwareFingerprintSummary().equals(TerminalRuntime.instance.fingerprintSummary));
+  check(!reinstall.state().authorized()&&BdFaceAuth.callback==null&&TerminalRuntime.instance.backedUp.equals(good),
+    "reading the diagnostic identity must not activate or replace a reported code");
   Callback restored=begin(reinstall,good);restored.onResponse(0,"");waitFor(()->TerminalRuntime.instance.authorized==3);
   check(saved(clean).equals(good),"explicit first code requires actual algorithm callback");
   PreferencesUtil.value="";PreferencesUtil.batch="BATCH-ENTITLEMENT";

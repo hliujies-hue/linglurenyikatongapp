@@ -30,7 +30,8 @@ final class TerminalLicenseManager {
     private final Handler main=new Handler(Looper.getMainLooper());
     private BdFaceAuth auth;
     private volatile Listener listener;
-    private volatile boolean fingerprintReady;
+    private volatile String hardwareFingerprintSummary = "";
+    private final AtomicBoolean readingFingerprintForDisplay = new AtomicBoolean();
     private volatile String nativeAuthorization="等待检查";
     private volatile String authorizationSource="";
     private volatile String persistenceWarning="";
@@ -62,7 +63,16 @@ final class TerminalLicenseManager {
         if(auth==null)auth=new BdFaceAuth();
         boolean fresh=deviceRead==null;
         if(fresh){
-            deviceRead=new java.util.concurrent.FutureTask<>(()->auth.getDeviceId(context));
+            deviceRead = new java.util.concurrent.FutureTask<>(() -> {
+                String sdkDeviceId = auth.getDeviceId(context);
+                String summary = TerminalActivationGate.hardwareFingerprintSummary(sdkDeviceId);
+                if (!summary.isEmpty()) {
+                    hardwareFingerprintSummary = summary;
+                    TerminalRuntime.get(context).reportHardwareFingerprintSummary(summary);
+                    publish();
+                }
+                return sdkDeviceId;
+            });
             Thread read=new Thread(deviceRead,"terminal-license-id");
             read.setDaemon(true);
             read.start();
@@ -214,7 +224,20 @@ final class TerminalLicenseManager {
 
     private TerminalLicenseManager(Context context){this.context=context;}
     TerminalActivationGate.State state(){return gate.state();}
-    boolean fingerprintReady(){return fingerprintReady;}
+    String hardwareFingerprintSummary(){return hardwareFingerprintSummary;}
+
+    void refreshHardwareFingerprint() {
+        if (!hardwareFingerprintSummary.isEmpty() || !readingFingerprintForDisplay.compareAndSet(false, true)) return;
+        worker.execute(() -> {
+            try {
+                if (hardwareFingerprintSummary.isEmpty() && !gate.state().busy()) algorithmId();
+            } catch (RuntimeException | LinkageError ignored) {
+                // A diagnostic read has no effect on authorization.
+            } finally {
+                readingFingerprintForDisplay.set(false);
+            }
+        });
+    }
     String nativeAuthorization(){return nativeAuthorization;}
     String authorizationSource(){return authorizationSource;}
     String persistenceWarning(){return persistenceWarning;}
@@ -249,7 +272,7 @@ final class TerminalLicenseManager {
     }
     private boolean startWith(String code,boolean findOnly){
         long request=gate.start();if(request==0)return false;
-        lastAttempt=System.currentTimeMillis();fingerprintReady=false;recoveryMessage="";recoveryOwner="";authorizationSource="";persistenceWarning="";
+        lastAttempt=System.currentTimeMillis();recoveryMessage="";recoveryOwner="";authorizationSource="";persistenceWarning="";
         activationOwner=TerminalRuntime.get(context).licenseOwner();
         TerminalRuntime.get(context).sdkAuthorization("CHECKING");publish();
         worker.execute(()->{
@@ -314,7 +337,7 @@ final class TerminalLicenseManager {
             if(!recoveryOwner.isEmpty()&&!recoveryOwner.equals(TerminalRuntime.get(context).licenseOwner())){
                 recoveryMessage="账号已变更，请重新找回原授权。";complete(request,"",NO_LICENSE_FILE);return;
             }
-            fingerprintReady=device!=null&&!device.trim().isEmpty();
+            boolean fingerprintReady=device!=null&&!device.trim().isEmpty();
             int action=gate.fingerprint(request,fingerprintReady);publish();
             if(action==TerminalActivationGate.RETRY){worker.schedule(()->prepare(request,code,batch),1,TimeUnit.SECONDS);return;}
             if(action==TerminalActivationGate.FAILED){TerminalRuntime.get(context).sdkAuthorization("ERROR");return;}
@@ -427,6 +450,7 @@ final class TerminalLicenseManager {
         boolean sameOwner=activationOwner.equals(runtime.licenseOwner());
         runtime.sdkAuthorization("AUTHORIZED",sameOwner?reportable:"");
         runtime.authorize();
+        refreshHardwareFingerprint();
         if(!sameOwner){
             backupStatus="账号已变更，未向新账号登记原码。请使用原账号重新打开应用。";
             return;

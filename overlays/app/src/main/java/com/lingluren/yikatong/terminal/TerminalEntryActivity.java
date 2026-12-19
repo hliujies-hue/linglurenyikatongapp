@@ -338,7 +338,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private TextView status,communication,maintenanceConnection,maintenanceAuthorization,loginConnection;
     private Button activate,manualActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
-    private TextView licenseBackup;
+    private TextView licenseBackup, hardwareFingerprintView;
     private TerminalLicenseManager license;
     private boolean activationPage,loginPage,loginSubmitted;
     private volatile boolean authorized;
@@ -522,7 +522,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics=null;}
         resumeRecordQuery=null;
         resetBrandImages();if(scanStartupTimeout!=null){main.removeCallbacks(scanStartupTimeout);scanStartupTimeout=null;}scanState=ScanState.PAUSED;startButton=null;
-        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;maintenanceAuthorization=null;loginConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;manualActivation=null;licenseRecovery=null;licenseBackup=null;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;syncAuthorization=null;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeIcons=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
+        brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;maintenanceAuthorization=null;loginConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;manualActivation=null;licenseRecovery=null;licenseBackup=null;hardwareFingerprintView=null;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;syncAuthorization=null;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeIcons=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.WHITE);if(android.os.Build.VERSION.SDK_INT>=28){WindowManager.LayoutParams windowParams=getWindow().getAttributes();windowParams.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;getWindow().setAttributes(windowParams);}
         getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(!home?android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR:0)|(android.os.Build.VERSION.SDK_INT>=26?android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
         LinearLayout shell=new LinearLayout(this);shell.setOrientation(LinearLayout.VERTICAL);shell.setBackgroundColor(Color.TRANSPARENT);
@@ -740,6 +740,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void showActivation(Runnable parent) {
         LinearLayout root=page("算法授权");activationPage=true;pageBack=parent;deviceNameView=row(root,"设备名称",runtime.deviceName());
         LinearLayout archive=card(root);
+        label(archive,"算法硬件指纹（摘要）");
+        hardwareFingerprintView = text(hardwareFingerprintText(), 14, INK);
+        hardwareFingerprintView.setTextIsSelectable(true);
+        archive.addView(hardwareFingerprintView);
+        license.refreshHardwareFingerprint();
         label(archive,"授权码备份");
         licenseBackup=text("",15,INK);licenseBackup.setLineSpacing(dp(4),1);archive.addView(licenseBackup);
         licenseRecovery=action(root,"找回原授权",()->{
@@ -778,8 +783,19 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(summary.isEmpty())summary="首次激活成功后自动备份。重装时登录原景区账号，系统会尝试找回原码。";
         licenseBackup.setText(summary);
     }
+    private String hardwareFingerprintText() {
+        String fingerprint = license.hardwareFingerprintSummary();
+        return fingerprint.isEmpty() ? "暂未读取" : fingerprint;
+    }
+
     private void renderActivation(TerminalActivationGate.State state){
         if(!activationPage)return;
+        if (hardwareFingerprintView != null) {
+            String fingerprint = hardwareFingerprintText();
+            if (!fingerprint.contentEquals(hardwareFingerprintView.getText())) {
+                hardwareFingerprintView.setText(fingerprint);
+            }
+        }
         updateLicenseBackup();
         boolean retry=state.authorized()&&license.canRetryBackup();
         licenseRecovery.setText(state.authorized()?"重试备份":"找回原授权");
@@ -1320,8 +1336,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private void showDiagnostics(Runnable returnTo){
         LinearLayout root=page("设备诊断");diagnosticsPage=true;diagnosticsReturn=returnTo;final int version=pageVersion;status.setText("");status.setVisibility(android.view.View.GONE);
+        license.refreshHardwareFingerprint();
         final String[] copy={""};Button check=action(root,"立即检查连接与同步",()->{},true);
-        check.setOnClickListener(v->{check.setEnabled(false);runtime.retryConnection();status.setText("正在检查连接与同步，结果会自动刷新");});
+        check.setOnClickListener(v->{check.setEnabled(false);license.refreshHardwareFingerprint();runtime.retryConnection();status.setText("正在检查连接与同步，结果会自动刷新");});
         Button copyButton=action(root,"复制诊断信息",()->{android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);if(clipboard!=null){clipboard.setPrimaryClip(android.content.ClipData.newPlainText("一卡通设备诊断",copy[0]));Toast.makeText(this,"诊断信息已复制",Toast.LENGTH_SHORT).show();}},false);copyButton.setEnabled(false);
         Button exportButton=action(root,"导出诊断快照（TXT）",()->exportDiagnostic(copy[0]),false);exportButton.setEnabled(false);
         LinearLayout box=card(root);label(box,"设备运行信息");TextView report=text("正在读取…",14,INK);report.setTextIsSelectable(true);report.setLineSpacing(dp(5),1);box.addView(report);
@@ -1335,7 +1352,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 JSONObject q=data.optJSONObject("sync");long age=data.optLong("heartbeatAgeSeconds",-1);
                 String info="APP："+data.optString("appVersion")+"\nAndroid："+Build.VERSION.RELEASE+"\n平台："+runtime.platformOrigin()
                     +"\n平台连通性："+data.optString("platformReachability")+"\n设备登记通信："+data.optString("registration").replace("平台通信：","")
-                    +"\n本机标识摘要："+deviceIdentitySummary()+"\n标识用途：核对平台档案，不代表算法授权状态"+"\n算法设备指纹："+(license.fingerprintReady()?"已取得（不导出指纹值）":license.state().error==1005?"无可用授权材料，本次未读取":"未取得")+"\n激活阶段："+TerminalActivationGate.phaseText(license.state().phase)+"\n最近激活尝试："+deviceTime(license.lastAttempt())+"\n激活错误："+(license.state().error==0?"无":TerminalActivationGate.describe(license.state().error))
+                    +"\n本机标识摘要："+deviceIdentitySummary()+"\n算法硬件指纹（摘要）："+hardwareFingerprintText()+"\n激活阶段："+TerminalActivationGate.phaseText(license.state().phase)+"\n最近激活尝试："+deviceTime(license.lastAttempt())+"\n激活错误："+(license.state().error==0?"无":TerminalActivationGate.describe(license.state().error))
                     +"\n设备名称："+data.optString("deviceName")+"\nAPP配置版本："+data.optLong("appConfigRevision")+"\nAPP限制原因："+data.optString("appBlockedReason","无")+"\n算法授权："+(data.optBoolean("authorized")?"已完成":"未完成")+"\n底层算法授权："+license.nativeAuthorization()
                     +(license.authorizationSource().isEmpty()?"":"\n授权校验来源："+license.authorizationSource())
                     +(license.persistenceWarning().isEmpty()?"":"\n授权保存："+license.persistenceWarning())

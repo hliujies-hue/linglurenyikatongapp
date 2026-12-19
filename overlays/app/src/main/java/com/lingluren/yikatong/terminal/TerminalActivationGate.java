@@ -44,6 +44,27 @@ public final class TerminalActivationGate {
         if(value.matches("[A-Z0-9]{16}"))return value.substring(0,4)+"-"+value.substring(4,8)+"-"+value.substring(8,12)+"-"+value.substring(12);
         if(!value.matches("[A-Z0-9]{4}(-[A-Z0-9]{4}){3}"))throw new IllegalArgumentException("授权码应为4组、每组4位字母或数字，请核对输入");return value;
     }
+    /** Display-only diagnostic identity derived from the SDK's device identifier. */
+    public static String hardwareFingerprintSummary(String sdkDeviceId) {
+        if (sdkDeviceId == null || sdkDeviceId.trim().isEmpty()) return "";
+        String canonical = sdkDeviceId.trim().toLowerCase(java.util.Locale.ROOT);
+        try {
+            java.security.MessageDigest sha256 = java.security.MessageDigest.getInstance("SHA-256");
+            sha256.update("ykt.hardware-diagnostics.v1".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            sha256.update((byte) 0);
+            byte[] digest = sha256.digest(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            char[] hex = "0123456789abcdef".toCharArray();
+            char[] summary = new char[32];
+            for (int i = 0; i < 16; i++) {
+                summary[2 * i] = hex[(digest[i] & 0xff) >>> 4];
+                summary[2 * i + 1] = hex[digest[i] & 0x0f];
+            }
+            return new String(summary);
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            return "";
+        }
+    }
+
     public static String phaseText(String phase){
         switch(phase){case "PREPARING":return "获取设备指纹";case "VERIFYING":return "校验算法授权";case "SLOW":return "授权回调等待中";case "FAILED":return "激活失败";case "AUTHORIZED":return "已授权";default:return "尚未开始";}
     }

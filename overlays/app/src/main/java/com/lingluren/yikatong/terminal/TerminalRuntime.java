@@ -334,6 +334,10 @@ public final class TerminalRuntime {
     }
     public void sdkAuthorization(String state){presence.sdk(state,"AUTHORIZED".equals(state)?"MODEL_LOADING":"UNAUTHORIZED");}
     public void sdkAuthorization(String state,String validLocalCode){presence.sdk(state,"MODEL_LOADING",validLocalCode);}
+
+    void reportHardwareFingerprintSummary(String summary) {
+        presence.hardwareFingerprintSummary(summary);
+    }
     // Executed on the dedicated authorization worker. A response can only
     // be consumed by the login and terminal session that sent the request.
     String licenseOwner(){

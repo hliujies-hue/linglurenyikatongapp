@@ -23,6 +23,14 @@ public final class TerminalActivationGateTest {
         check(TerminalActivationGate.describe(1007).contains("尚未校验授权码"),"1007 must not blame license");
         check(TerminalActivationGate.describe(290006).contains("时间异常"),"update time must not be labelled expired");
         check(!TerminalActivationGate.describe(1007).contains("未绑定"),"fingerprint is distinct from license binding");
+        String summary = TerminalActivationGate.hardwareFingerprintSummary("SDK-Device-Fake-A");
+        check(summary.matches("[0-9a-f]{32}"), "summary must not disclose the original identifier");
+        check(summary.equals(TerminalActivationGate.hardwareFingerprintSummary(" sdk-device-fake-a ")),
+            "equivalent SDK identities should compare");
+        check(!summary.equals(TerminalActivationGate.hardwareFingerprintSummary("SDK-Device-Fake-B")),
+            "different SDK identities should differ");
+        check(TerminalActivationGate.hardwareFingerprintSummary("   ").isEmpty()
+            && TerminalActivationGate.hardwareFingerprintSummary(null).isEmpty(), "do not display fabricated data");
         TerminalActivationGate concurrent=new TerminalActivationGate();CountDownLatch ready=new CountDownLatch(1);AtomicInteger starts=new AtomicInteger();Thread[] threads=new Thread[12];
         for(int i=0;i<threads.length;i++){threads[i]=new Thread(()->{try{ready.await();if(concurrent.start()!=0)starts.incrementAndGet();}catch(InterruptedException e){throw new RuntimeException(e);}});threads[i].start();}
         ready.countDown();for(Thread t:threads)t.join();check(starts.get()==1,"single process owner under concurrency");
