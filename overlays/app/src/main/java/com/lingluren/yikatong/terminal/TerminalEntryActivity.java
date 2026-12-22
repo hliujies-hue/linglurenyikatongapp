@@ -1,6 +1,7 @@
 package com.lingluren.yikatong.terminal;
 
 import android.app.Activity;
+import com.lingluren.yikatong.terminal.TerminalAppPolicy.VerifyMode;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
@@ -255,11 +256,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private Runnable refreshHomeStatistics,refreshDiagnostics,resumeRecordQuery;
     private TerminalProgressView loadRing;
     private boolean startAfterPermission;
+    private int grantedScanPage=-1;
     private Button startButton;
     private enum ScanState { PAUSED, STARTING, RUNNING, UNAVAILABLE, ERROR }
     private ScanState scanState=ScanState.PAUSED;
     private Runnable scanStartupTimeout;
     private TextView resultView,diagnosticView;
+    private VerifyMode scanMode=VerifyMode.SINGLE;
+    private android.app.AlertDialog modeDialog;
+    private LinearLayout liveBanner;
+    private TextView liveTitle;
+    private TerminalIconView liveIcon;
+    private Runnable clearLiveResult;
+    private boolean waitingForLiveReceipt;
+    private Button rescanButton;
     private TextureView cameraPreview;
     private int pageVersion;
     private Button continueVerification;
@@ -512,10 +522,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private LinearLayout page(String title){return page(title,true);}
     private LinearLayout page(String title,boolean navigation){
+        dismissModeDialog();
+        clearContinuousFeedback();
+        liveBanner=null;liveTitle=null;liveIcon=null;rescanButton=null;
         pageBack=null;pageOpenedWithSession=runtime.hasSession();
         previewGuide=null;connectionState=null;registrationState=null;syncContinue=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="景区工作人员登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
-        boolean portraitControls=result||"人脸核验".equals(title);
+        boolean portraitControls=result||"人脸核验".equals(title)||"连续核验".equals(title);
         boolean branded=login||home;
         if(camera!=null){camera.stop();camera=null;}else if(runtime!=null)runtime.pauseCamera();
         if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics=null;}
@@ -1047,17 +1060,70 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void setScanState(ScanState state){
         if(scanStartupTimeout!=null){main.removeCallbacks(scanStartupTimeout);scanStartupTimeout=null;}
         scanState=state;
+        if(state!=ScanState.RUNNING)clearContinuousFeedback();
+        if(state!=ScanState.RUNNING&&liveBanner!=null&&!speechUtterance.isEmpty())stopSpeech();
+        updateRescanButton();
         if(!scanPage||startButton==null)return;
         startButton.setText(state==ScanState.RUNNING?"暂停核验":state==ScanState.STARTING?"正在启动相机…":"开始核验");
         startButton.setEnabled(state!=ScanState.STARTING&&runtime.ready());
     }
     private void showScan(){
+        showScan(runtime.verifyModes().forStart(resultPage&&scanMode==VerifyMode.SINGLE));
+    }
+    private void dismissModeDialog(){
+        if(modeDialog!=null){modeDialog.dismiss();modeDialog=null;}
+    }
+    private void chooseVerifyMode(){
+        if(modeDialog!=null&&modeDialog.isShowing())return;
+        final int owner=pageVersion;
+        LinearLayout options=new LinearLayout(this);
+        options.setOrientation(LinearLayout.VERTICAL);
+        options.setPadding(dp(20),dp(16),dp(20),0);
+        ScrollView scroll=new ScrollView(this);
+        scroll.addView(options);
+        android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+            .setTitle("选择核验模式").setView(scroll).setNegativeButton("取消",null).create();
+        for(VerifyMode mode:new VerifyMode[]{VerifyMode.SINGLE,VerifyMode.CONTINUOUS}){
+            boolean continuous=mode==VerifyMode.CONTINUOUS;
+            String title=continuous?"连续核验":"单次核验";
+            String hint=continuous?"换人后自动核验，适合排队入园":"每次查看结果，点「继续核验」再刷脸";
+            LinearLayout row=card(options);
+            row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(interactiveBackground(Color.WHITE,LINE,0xffeef4fd,BLUE));
+            row.addView(new TerminalIconView(this,continuous?"scan":"person",BLUE),new LinearLayout.LayoutParams(dp(28),dp(28)));
+            LinearLayout copy=new LinearLayout(this);copy.setOrientation(LinearLayout.VERTICAL);
+            copy.setPadding(dp(12),0,0,0);
+            TextView name=text(title,19,INK);name.setTypeface(null,android.graphics.Typeface.BOLD);copy.addView(name);
+            TextView detail=text(hint,15,MUTED);detail.setPadding(0,dp(5),0,0);copy.addView(detail);
+            row.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+            describeAction(row,title+"，"+hint);
+            row.setOnClickListener(v->{
+                if(destroyed||!foreground||owner!=pageVersion||modeDialog!=dialog)return;
+                dismissModeDialog();
+                showScan(mode);
+            });
+        }
+        dialog.setOnDismissListener(d->{if(modeDialog==dialog)modeDialog=null;});
+        modeDialog=dialog;
+        dialog.show();
+    }
+    private void showScan(VerifyMode requested){
+        if(destroyed||!foreground)return;
         if(!runtime.requiredUpdateVersion().isEmpty()){showAppUpdate();return;}
         if(runtime.loginExpired()&&!runtime.exitingSession()){showReauthentication();return;}
         if(runtime.hasReview()){showRecoveryReview();return;}
         if(runtime.accountRequiresExit()){showMaintenance();return;}
         if(!runtime.ready()){showSyncPage();return;}
-        LinearLayout content=page("人脸核验",false);
+        VerifyMode allowed=runtime.verifyModes();
+        if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE){chooseVerifyMode();return;}
+        if(!allowed.allows(requested)){
+            Toast.makeText(this,"平台已调整核验模式，请返回首页重新开始",Toast.LENGTH_LONG).show();
+            if(!accountPage)showAccount();
+            return;
+        }
+        scanMode=requested;
+        boolean continuous=scanMode==VerifyMode.CONTINUOUS;
+        LinearLayout content=page(continuous?"连续核验":"人脸核验",false);
         scanPage=true;
         final int scanVersion=pageVersion;
         int width=getResources().getConfiguration().screenWidthDp,height=getResources().getConfiguration().screenHeightDp;
@@ -1068,11 +1134,24 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout.LayoutParams previewLp=twoColumns?new LinearLayout.LayoutParams(0,dp(previewHeight),1):new LinearLayout.LayoutParams(-1,dp(previewHeight));
         if(twoColumns)previewLp.rightMargin=dp(16);body.addView(frame,previewLp);
         cameraPreview=new TextureView(this);frame.addView(cameraPreview,new FrameLayout.LayoutParams(-1,-1));frame.addView(new TerminalFaceGuide(this,true),new FrameLayout.LayoutParams(-1,-1));
+        if(continuous)addLiveBanner(frame);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);LinearLayout.LayoutParams panelLp=twoColumns?new LinearLayout.LayoutParams(dp(280),-2):new LinearLayout.LayoutParams(-1,-2);if(!twoColumns)panelLp.topMargin=dp(16);body.addView(panel,panelLp);
         LinearLayout information=card(panel);
         TextView scenic=text(runtime.uiProfile().optString("scenicName","等待景区信息"),13,MUTED);
         scenic.setPadding(0,0,0,dp(8));
-        information.addView(scenic);
+        Button options;
+        if(continuous){
+            LinearLayout heading=new LinearLayout(this);
+            heading.setGravity(Gravity.CENTER_VERTICAL);
+            heading.addView(scenic,new LinearLayout.LayoutParams(0,-2,1));
+            options=action(heading,"更多操作",()->{},false);
+            options.setBackground(interactiveBackground(Color.TRANSPARENT,0,0xffeef4fd,BLUE));
+            options.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
+            information.addView(heading,new LinearLayout.LayoutParams(-1,-2));
+        }else{
+            information.addView(scenic);
+            options=null;
+        }
         resultView=text("正在启动相机",20,INK);
         resultView.setTypeface(null,android.graphics.Typeface.BOLD);
         resultView.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -1081,19 +1160,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         diagnosticView.setPadding(0,dp(8),0,0);
         diagnosticView.setMinHeight(dp(44));
         information.addView(diagnosticView,new LinearLayout.LayoutParams(-1,-2));
-        Button[] controls=pageActionPair("开始核验","更多操作",()->{
+        Button[] controls=pageActionPair("开始核验",continuous?"重新核验":"更多操作",()->{
             if(scanState==ScanState.RUNNING){
                 if(camera!=null)camera.stop();
                 runtime.pauseCamera();setScanState(ScanState.PAUSED);
                 resultView.setText("核验已暂停");
                 diagnosticView.setText("点击开始核验后继续");
             }else startScanning();
-        },()->{},true);
+        },()->{if(continuous)rescanCurrent();},true);
         startButton=controls[0];
-        Button options=controls[1];
-        options.setOnClickListener(v->{
+        if(continuous)rescanButton=controls[1];
+        final Button more=continuous?options:controls[1];
+        more.setOnClickListener(v->{
             if(camera==null)return;
-            android.widget.PopupMenu menu=new android.widget.PopupMenu(this,options);
+            android.widget.PopupMenu menu=new android.widget.PopupMenu(this,more);
             menu.getMenu().add("切换摄像头（当前"+camera.lensName()+"）").setOnMenuItemClickListener(item->{
                 boolean resume=scanState==ScanState.RUNNING;
                 if(camera.selectOtherLens()){
@@ -1110,7 +1190,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 if(sound)stopSpeech();
                 return true;
             });
-            menu.getMenu().add("重新识别当前人员").setOnMenuItemClickListener(item->{
+            if(!continuous)menu.getMenu().add("重新识别当前人员").setOnMenuItemClickListener(item->{
                 if(scanState!=ScanState.RUNNING&&scanState!=ScanState.STARTING)startScanning();
                 if(scanState==ScanState.RUNNING||scanState==ScanState.STARTING)runtime.nextAttempt();
                 return true;
@@ -1124,13 +1204,62 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         camera.setStateListener(running->{
             if(destroyed||scanVersion!=pageVersion||!scanPage)return;
             if(running){
-                setScanState(ScanState.RUNNING);resultView.setText("正在核验");diagnosticView.setText("请正对镜头，保持面部无遮挡");
+                setScanState(ScanState.RUNNING);resultView.setText(continuous?"连续核验中":"正在核验");diagnosticView.setText(continuous?"请逐一正对镜头，换人后自动核验":"请正对镜头，保持面部无遮挡");
             }else if(scanState==ScanState.RUNNING||scanState==ScanState.STARTING){
                 setScanState(ScanState.PAUSED);resultView.setText("相机画面已停止，核验已暂停");diagnosticView.setText("点击开始核验重新打开相机；若仍无画面，请返回设备诊断检查权限和相机占用。");
             }
         });
         addSupport(content);
         startScanning(true);
+    }
+    private void addLiveBanner(FrameLayout frame){
+        liveBanner=new LinearLayout(this);
+        liveBanner.setGravity(Gravity.CENTER);
+        liveBanner.setPadding(dp(12),dp(12),dp(12),dp(12));
+        liveBanner.setVisibility(android.view.View.GONE);
+        liveIcon=new TerminalIconView(this,"check",Color.WHITE);
+        liveBanner.addView(liveIcon,new LinearLayout.LayoutParams(dp(32),dp(32)));
+        liveTitle=text("",24,Color.WHITE);
+        liveTitle.setTypeface(null,android.graphics.Typeface.BOLD);
+        liveTitle.setPadding(dp(10),0,0,0);
+        liveTitle.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
+        liveBanner.addView(liveTitle,new LinearLayout.LayoutParams(-2,-2));
+        frame.addView(liveBanner,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
+    }
+    private void updateRescanButton(){
+        if(rescanButton!=null)rescanButton.setEnabled(scanState==ScanState.RUNNING&&runtime.canRescan());
+    }
+    private void rescanCurrent(){
+        if(!scanPage||scanState!=ScanState.RUNNING||!runtime.canRescan())return;
+        runtime.nextAttempt();
+    }
+    private void clearContinuousFeedback(){
+        if(clearLiveResult!=null)main.removeCallbacks(clearLiveResult);
+        clearLiveResult=null;
+        waitingForLiveReceipt=false;
+        if(liveBanner!=null)liveBanner.setVisibility(android.view.View.GONE);
+    }
+    private void renderContinuousResult(String value,String voice,boolean open,String type){
+        clearContinuousFeedback();
+        String title=TerminalResultType.title(type);
+        liveBanner.setBackgroundColor(open?0xff007a50:0xffb33423);
+        liveIcon.setSymbol(open?"check":"alert",Color.WHITE);
+        liveBanner.setVisibility(android.view.View.VISIBLE);
+        liveTitle.setText(title);
+        String detail=TerminalDecisionText.resultDetail(type,value);
+        resultView.setText(detail.isEmpty()?title:detail);
+        diagnosticView.setText(open?"请通过后离开取景框":"本次未放行。请离开取景框或点击「重新核验」");
+        if(!voice.isEmpty()&&localVoice()&&runtime.voiceAllowed())speakResult(voice);
+        updateRescanButton();
+        // Only dismiss the announcement. Never reset the presentation gate on a timer.
+        clearLiveResult=new Runnable(){public void run(){
+            if(this!=clearLiveResult||destroyed||!foreground||!scanPage||scanState!=ScanState.RUNNING)return;
+            clearContinuousFeedback();
+            waitingForLiveReceipt=runtime.hasReview()||!runtime.ready();
+            resultView.setText(waitingForLiveReceipt?"正在确认上一笔记录":"请下一位正对镜头");
+            diagnosticView.setText(waitingForLiveReceipt?"请稍候，确认后继续核验":"换人后自动核验，同一人可点击「重新核验」");
+        }};
+        main.postDelayed(clearLiveResult,open?1500:2500);
     }
     private boolean syncPage,maintenancePage,diagnosticsPage;
     private Runnable diagnosticsReturn;
@@ -1412,7 +1541,12 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void startScanning(){startScanning(false);}
     private void startScanning(boolean newRound){
         if(runtime.hasReview()){showRecoveryReview();return;}
-        if(camera==null||!runtime.startCamera(newRound)){
+        if(!runtime.verifyModes().allows(scanMode)){
+            showAccount();
+            Toast.makeText(this,"当前核验模式已关闭，请重新开始核验",Toast.LENGTH_LONG).show();
+            return;
+        }
+        if(camera==null||!runtime.startCamera(newRound,scanMode)){
             setScanState(ScanState.UNAVAILABLE);
             if(status!=null)status.setText("当前设备未就绪，请查看同步状态");
             if(scanPage&&resultView!=null){resultView.setText("暂时无法开始核验");diagnosticView.setText(TerminalMessages.friendly(lastState)+"。请返回首页查看同步或连接状态。");}
@@ -1435,9 +1569,17 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(request!=200)return;
         boolean resume=startAfterPermission;startAfterPermission=false;
         if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED){
-            Toast.makeText(this,"相机已授权",Toast.LENGTH_SHORT).show();if(resume&&accountPage)showScan();
+            Toast.makeText(this,"相机已授权",Toast.LENGTH_SHORT).show();
+            if(resume&&accountPage){grantedScanPage=pageVersion;resumeGrantedScan();}
         }else{status.setText("相机权限未授权；可继续同步和统计，需要核验时请打开权限管理");}
     }
+
+    private void resumeGrantedScan(){
+        if(!foreground||grantedScanPage<0)return;
+        int owner=grantedScanPage;grantedScanPage=-1;
+        if(owner==pageVersion&&accountPage&&cameraAllowed())showScan();
+    }
+    @Override protected void onPostResume(){super.onPostResume();resumeGrantedScan();}
 
     private void showUninstallCheck(){
         LinearLayout root=page("卸载或清除数据前检查");pageBack=this::showMaintenance;final int version=pageVersion;
@@ -1706,6 +1848,12 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     @Override public void status(String value,boolean ready,boolean hasSession){
         if(destroyed)return;
+        if(modeDialog!=null&&(runtime.verifyModes()!=VerifyMode.CHOOSE||!runtime.ready()||runtime.hasReview()))dismissModeDialog();
+        if(scanPage&&foreground&&runtime.hasSession()&&!runtime.verifyModes().allows(scanMode)){
+            stopSpeech();
+            showAccount();
+            Toast.makeText(this,"当前核验模式已被平台关闭，请重新开始核验",Toast.LENGTH_LONG).show();
+        }
         if(!runtime.hasSession()&&reauthDialog!=null)reauthDialog.dismiss();
         applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(!runtime.voiceAllowed()&&!speechUtterance.isEmpty())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
         if(loginPage){
@@ -1727,6 +1875,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
     }
     private void updateScanReadiness(String value,boolean ready){
+        if(waitingForLiveReceipt&&ready&&!runtime.hasReview()&&scanState==ScanState.RUNNING){
+            waitingForLiveReceipt=false;
+            resultView.setText("请下一位正对镜头");
+            diagnosticView.setText("换人后自动核验，同一人可点击「重新核验」");
+        }
         if(!ready&&!runtime.waitingForDecision()){
             if(camera!=null)camera.stop();
             if(cameraPreview!=null)cameraPreview.setVisibility(android.view.View.INVISIBLE);
@@ -1739,9 +1892,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             if(diagnosticView!=null)diagnosticView.setText("点击开始核验后重新打开相机。");
         }
         if(startButton!=null)startButton.setEnabled((ready||runtime.waitingForDecision())&&scanState!=ScanState.STARTING);
+        updateRescanButton();
         updateStaffNotice();
     }
-    @Override public void diagnostics(String value){if(!destroyed&&scanPage&&diagnosticView!=null)diagnosticView.setText(value);}
+    @Override public void diagnostics(String value){
+        if(destroyed||!scanPage||diagnosticView==null||clearLiveResult!=null)return;
+        updateRescanButton();
+        diagnosticView.setText(value);
+    }
     @Override public void communication(String value){if(!destroyed&&communication!=null){if(connectionState!=null)connectionState.setText(runtime.platformReachability());if(registrationState!=null)registrationState.setText(value.replace("平台通信：",""));if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());if(deviceNameView!=null)deviceNameView.setText(runtime.deviceName());communication.setText(TerminalMessages.friendly(value));if(maintenanceConnection!=null)maintenanceConnection.setText(TerminalMessages.friendly(value).replace("平台通信：",""));if(accountPage&&homeChips!=null)homeChips[1].setText(connectionLabel());}}
     private android.media.AudioManager audioManager(){return (android.media.AudioManager)getSystemService(AUDIO_SERVICE);}
     private void stopSpeech(){if(speech!=null)speech.stop();speechUtterance="";android.media.AudioManager audio=audioManager();if(audio!=null)audio.abandonAudioFocus(speechFocus);}
@@ -1847,8 +2005,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     @Override public boolean result(String value,String voice,boolean open,String type){
         if(destroyed||!foreground||!scanPage)return false;
-        if("guidance".equals(type)){resultView.setText(value);return true;}
-        renderResult(value,voice,open,type,runtime.outcome());
+        if(!runtime.verifyModes().allows(scanMode))return false;
+        if("guidance".equals(type)){
+            if(scanMode==VerifyMode.CONTINUOUS){
+                clearContinuousFeedback();stopSpeech();updateRescanButton();
+                diagnosticView.setText("请正对镜头，保持面部无遮挡");
+            }
+            resultView.setText(value);return true;
+        }
+        JSONObject record=runtime.outcome();
+        if(scanMode==VerifyMode.CONTINUOUS&&scanState==ScanState.RUNNING&&liveBanner!=null
+                &&!"review".equals(type)&&!"network".equals(type)&&!"sdk".equals(type)
+                &&!"APP_POLICY_BLOCKED".equals(record.optString("reason"))){
+            renderContinuousResult(value,voice,open,type);
+        }else renderResult(value,voice,open,type,record);
         return true;
     }
     private void renderResult(String value,String voice,boolean open,String type,JSONObject record){
@@ -1939,6 +2109,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             label="本次记录确认中";
             enabled=false;
         }else if(!runtime.ready())label="查看同步进度";
+        else if(scanMode==VerifyMode.SINGLE&&runtime.verifyModes()==VerifyMode.CONTINUOUS)label="开始连续核验";
         continueVerification.setText(label);
         continueVerification.setEnabled(enabled);
     }
@@ -1961,6 +2132,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(resumeRecordQuery!=null){Runnable resume=resumeRecordQuery;resumeRecordQuery=null;resume.run();}if(runtime.hasSession())license.refreshConfirmedAuthorization();resumeRestoredAccount();changed(license.state());updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){if(previewGuide!=null)previewGuide.setText("相机预览");camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
+        dismissModeDialog();
         foreground=false;cancelUpdateCheck();stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();
     }

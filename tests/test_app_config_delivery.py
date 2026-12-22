@@ -5,7 +5,7 @@ base=Path(__file__).resolve().parents[1]/Path("overlays/app/src/main/java/com/li
 runtime=(base/"TerminalRuntime.java").read_text(encoding="utf8")
 def section(source,start,end):
     return source[source.index(start):source.index(end)]
-heartbeat = section(runtime,"    public String appBlockedReason(", "    private String syncMode(") + section(runtime,"    private synchronized void acceptAppConfig(", "    private volatile boolean ready,") + section(runtime,"    private void heartbeat(", "    public boolean exitingSession(")
+heartbeat = section(runtime,"    private volatile TerminalAppPolicy.VerifyMode activeMode", "    private String syncMode(") + section(runtime,"    private synchronized void acceptAppConfig(", "    private volatile boolean ready,") + section(runtime,"    private void heartbeat(", "    public boolean exitingSession(")
 harness = r"""
 import java.util.*;
 import java.io.*;
@@ -20,6 +20,7 @@ class PolicyDeliveryTest {
         String optString(String k){return optString(k,"");}
         String optString(String k,String fallback){return (String)getOrDefault(k,fallback);}
         boolean optBoolean(String k){return Boolean.TRUE.equals(get(k));}
+        boolean optBoolean(String k,boolean fallback){return containsKey(k)?optBoolean(k):fallback;}
         long optLong(String k){return optLong(k,0);}
         long optLong(String k,long fallback){return ((Number)getOrDefault(k,fallback)).longValue();}
         long getLong(String k){return optLong(k);}
@@ -74,7 +75,8 @@ class PolicyDeliveryTest {
     final String configOrigin="https://fixture.test";
     boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true,restoringRecords;
     int pauses,retries;
-    void pauseCamera(){pauses++;}
+    boolean scanning;
+    void pauseCamera(){pauses++;scanning=false;}
     void retry(){retries++;}
     long pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt;
     TerminalPlatformClock platformClock;
@@ -91,6 +93,18 @@ class PolicyDeliveryTest {
     void emit(String stage){lastStatus=stage;}
     __HEARTBEAT__
     public static void main(String[] args)throws Exception{
+        PolicyDeliveryTest modes=new PolicyDeliveryTest();
+        if(modes.verifyModes()!=TerminalAppPolicy.VerifyMode.SINGLE)throw new AssertionError("legacy mode");
+        modes.scanning=true;
+        modes.acceptAppConfig(modes.configOrigin,new JSONObject().put("revision",2).put("continuousVerifyEnabled",true),true);
+        if(!modes.scanning||modes.verifyModes()!=TerminalAppPolicy.VerifyMode.CHOOSE)throw new AssertionError("adding mode interrupted current shift");
+        modes.activeMode=TerminalAppPolicy.VerifyMode.CONTINUOUS;
+        modes.acceptAppConfig(modes.configOrigin,new JSONObject().put("revision",3).put("continuousVerifyEnabled",false),false);
+        if(modes.scanning||modes.pauses!=1||!modes.ready)throw new AssertionError("heartbeat must stop only the revoked camera");
+        modes.scanning=true;modes.activeMode=TerminalAppPolicy.VerifyMode.SINGLE;
+        modes.acceptAppConfig(modes.configOrigin,new JSONObject().put("revision",4).put("singleVerifyEnabled",false).put("continuousVerifyEnabled",true),true);
+        modes.acceptAppConfig(modes.configOrigin,new JSONObject().put("revision",3),false);
+        if(modes.scanning||modes.pauses!=2||modes.verifyModes()!=TerminalAppPolicy.VerifyMode.CONTINUOUS)throw new AssertionError("public policy or late heartbeat");
         PolicyDeliveryTest restoring=new PolicyDeliveryTest();
         restoring.appConfig=new JSONObject().put("revision",3);restoring.client.allow=true;
         restoring.restoringRecords=true;restoring.heartbeat(true);

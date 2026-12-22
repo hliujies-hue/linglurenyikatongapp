@@ -52,6 +52,11 @@ public final class TerminalRuntime {
     private PlatformClient configClient;
     private volatile JSONObject appConfig=new JSONObject();
     public JSONObject appConfig(){try{return new JSONObject(appConfig.toString());}catch(Exception e){return new JSONObject();}}
+    private volatile TerminalAppPolicy.VerifyMode activeMode=TerminalAppPolicy.VerifyMode.SINGLE;
+    public TerminalAppPolicy.VerifyMode verifyModes(){
+        JSONObject c=appConfig;
+        return TerminalAppPolicy.VerifyMode.available(c.optBoolean("singleVerifyEnabled",true),c.optBoolean("continuousVerifyEnabled",false));
+    }
     public String appBlockedReason(){
         JSONObject c=appConfig;
         return TerminalAppPolicy.block(c.optBoolean("disabled"),c.optString("disabledReason"),c.optString("minimumVersion"),c.optString("forcedUpdateVersion"),TerminalProtocol.VERSION);
@@ -132,10 +137,12 @@ public final class TerminalRuntime {
         appConfig=next;
         context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).edit().putString(origin,next.toString()).apply();
         String blocked=appBlockedReason();
+        boolean modeRevoked=scanning&&!verifyModes().allows(activeMode);
         if(!blocked.isEmpty()){
             ready=false;
             pauseCamera();
-        }
+        }else if(modeRevoked)pauseCamera();
+        if(modeRevoked&&!publicResponse)emit(lastStatus);
         if(publicResponse){
             emit(lastStatus);
             if(hasSession&&(!previousMode.equals(syncMode())||(!previousBlock.isEmpty()&&blocked.isEmpty())))retry();
@@ -196,6 +203,7 @@ public final class TerminalRuntime {
     private volatile String algorithmStallReason="";
     private volatile long viewEpoch;
     private boolean newRoundPending;
+    private volatile boolean matchPending;
     private volatile boolean rearmUnjournaledAttempt;
     private boolean modelFailed,restoreContinuationQueued;
     private boolean pendingPeople=true;
@@ -450,8 +458,13 @@ public final class TerminalRuntime {
         }catch(Exception e){ready=false;settingsOpen=false;modelFailed=true;failure(e);}});
     }
     public void authorize(){authorized=true;actor.execute(()->{nextTick=0;tick();});}
+    public synchronized boolean startCamera(boolean newRound,TerminalAppPolicy.VerifyMode mode){
+        if(!verifyModes().allows(mode))return false;
+        activeMode=mode;
+        return startCamera(newRound);
+    }
     public synchronized void pauseCamera(){scanning=false;viewEpoch++;}
-    public synchronized boolean startCamera(boolean newRound){
+    private synchronized boolean startCamera(boolean newRound){
         // A camera interruption must not consume a requested verification round.
         if(newRound)newRoundPending=true;
         refreshNetwork();
@@ -472,10 +485,11 @@ public final class TerminalRuntime {
         }
         return true;
     }
+    public boolean canRescan(){return scanning&&!matchPending&&ready()&&!hasReview();}
     public void nextAttempt(){
         long epoch=viewEpoch;
         algorithms.offer(()->{
-            if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
+            if(epoch!=viewEpoch||!canRescan())return;
             gate.reset();lastGuidance=0;showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
         });
     }
@@ -1060,12 +1074,16 @@ public final class TerminalRuntime {
                 if(now-lastDiagnostics>=800){
                     lastDiagnostics=now;
                     String info=!match.present?"请将面部移入取景框":match.failure.startsWith("GUIDE_")?
-                        guidance(match.failure):"请正对镜头，保持面部无遮挡";
+                        guidance(match.failure):gate.waitingForChange()&&activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS?
+                        "请上一位离开取景框。需要复扫时，点击「重新核验」":"请正对镜头，保持面部无遮挡";
                     main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics(info);});
                 }
                 if(!match.present){gate.absent(now);return;}
                 if(match.failure.startsWith("GUIDE_")){gate.observing();return;}
                 if(!gate.decision(match.user,match.failure,now))return;
+                matchPending=true;
+                if(activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS)
+                    showResult(epoch,"正在核验，请稍候","",false,"guidance");
                 // At most one decision waits for the actor. No SDK thread ever waits for network.
                 actor.execute(()->acceptMatch(epoch,now,match));handedOff=true;
             }catch(Exception|LinkageError e){
@@ -1080,15 +1098,17 @@ public final class TerminalRuntime {
     // A delayed result belongs to the original visitor. A saved receipt may
     // still be reviewed, but it must not announce a pass to the next visitor.
     private static final long LIVE_RESULT_WINDOW_MS=6000;
+    // Both watchdogs and presentation run on main. A slow ACK is not a missing decision.
+    private String presentedEventId="";
     private void watchDecision(long epoch,long matchedAt,String eventId){
         main.postDelayed(()->{
             Listener view=listener;
-            if(view!=null&&scanning&&epoch==viewEpoch&&eventId.equals(reviewOutcome.optString("eventId")))
+            if(view!=null&&scanning&&epoch==viewEpoch&&!eventId.equals(presentedEventId)&&eventId.equals(reviewOutcome.optString("eventId")))
                 view.diagnostics("正在等平台确认，请勿重复刷脸");
         },1000);
         main.postDelayed(()->{
             Listener view=listener;
-            if(view!=null&&scanning&&epoch==viewEpoch&&eventId.equals(reviewOutcome.optString("eventId")))
+            if(view!=null&&scanning&&epoch==viewEpoch&&!eventId.equals(presentedEventId)&&eventId.equals(reviewOutcome.optString("eventId")))
                 view.result("平台响应较慢，请先核对本次结果","",false,"review");
         },Math.max(0,LIVE_RESULT_WINDOW_MS-(SystemClock.elapsedRealtime()-matchedAt)));
     }
@@ -1124,6 +1144,7 @@ public final class TerminalRuntime {
     private void acceptMatch(long epoch,long matchedAt,TerminalFaceEngine.Match match){
         boolean journaled=false;
         try{
+            final TerminalAppPolicy.VerifyMode mode=activeMode;
             if(!scanning||!ready()||epoch!=viewEpoch||session==null||!"ACTIVE".equals(session.optString("state")))return;
             long connection=readyNetworkEpoch;
             if(!hasCurrentNetwork(connection)){main.post(this::refreshNetwork);return;}
@@ -1133,7 +1154,7 @@ public final class TerminalRuntime {
             }
             boolean online=match.failure.isEmpty();
             String failure=online?"PLATFORM_TIMEOUT":match.failure;
-            if(hasReview()||!ready()||epoch!=viewEpoch)return;
+            if(hasReview()||!ready()||epoch!=viewEpoch||!verifyModes().allows(mode))return;
             JSONObject event=store.eventForPresentation(match.user,failure,platformClock.at(matchedAt));
             journaled=true;
             reviewOutcome=new JSONObject().put("eventId",event.getString("eventId"));
@@ -1145,11 +1166,14 @@ public final class TerminalRuntime {
             try{
                 latestOutcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
                 watchDecision(epoch,matchedAt,event.getString("eventId"));
+                // Mode is a live policy check only. Reconciliation always uses the original journal identity.
+                if(online)event.put("verifyMode",mode.name());
                 JSONObject result=online?verifyLive(epoch,connection,matchedAt,event):client.request("/api/terminal/recovery/events",event);
                 store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
                     .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
                 boolean currentConnection=hasCurrentNetwork(connection);
                 boolean open=online&&currentConnection&&TerminalProtocol.canOpen(result);
+                if("APP_POLICY_BLOCKED".equals(result.optString("reason")))checkAppConfig(null);
                 if((online&&!currentConnection)||("PASS".equals(result.optString("result"))&&!open&&!result.optBoolean("duplicate"))){
                     if(!currentConnection)main.post(this::refreshNetwork);
                     acknowledge(event,result);
@@ -1186,6 +1210,7 @@ public final class TerminalRuntime {
         finally{
             // The next algorithm frame may retry only decisions that never entered the journal.
             if(!journaled)rearmUnjournaledAttempt=true;
+            matchPending=false;
             frameQueued.set(false);
         }
     }
@@ -1210,11 +1235,13 @@ public final class TerminalRuntime {
             }
             boolean shown=view!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(connection))
                 &&view.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);
-            if(shown)actor.execute(()->{try{
-                store.clearReview(event.optString("sessionId"),event.optString("eventId"));
-                refreshReview();emit(lastStatus);
-            }catch(Exception e){failure(e);}});
-            else emit(lastStatus);
+            if(shown){
+                presentedEventId=event.optString("eventId");
+                actor.execute(()->{try{
+                    store.clearReview(event.optString("sessionId"),event.optString("eventId"));
+                    refreshReview();emit(lastStatus);
+                }catch(Exception e){ready=false;nextTick=0;failure(e);}});
+            }else emit(lastStatus);
         });
     }
     private volatile JSONObject latestOutcome=new JSONObject();

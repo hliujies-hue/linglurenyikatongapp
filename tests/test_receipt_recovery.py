@@ -17,7 +17,7 @@ methods = (
     + source[source.index("    private void cleanupConfirmedRecords("):source.index("    private volatile long eventRevision")]
     + source[source.index("    public void recordBackup("):source.index("    public void today(")]
     + source[source.index("    public boolean ready()"):source.index("    public String overview()")]
-    + source[source.index("    public synchronized void pauseCamera()"):source.index("    public void nextAttempt(")]
+    + source[source.index("    public synchronized void pauseCamera()"):source.index("    public boolean canRescan(")]
     + source[source.index("    String recordScope()"):source.index("    public void records(")]
 )
 harness = r'''

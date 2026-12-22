@@ -13,10 +13,13 @@ assert 'addStaffNotice(root)' not in result, 'result must not attach a second no
 shared_page = activity[activity.index('private LinearLayout page(String title,boolean navigation)'):activity.index('private void addSupport(')]
 assert shared_page.index('resultPage=result') < shared_page.index('addStaffNotice(root)')
 assert 'shell.addView(pageActions' in shared_page and 'root.addView(pageActions' not in shared_page
-scan = activity[activity.index('private void showScan('):activity.index('private boolean syncPage')]
+scan = activity[activity.index('private void showScan(VerifyMode requested)'):activity.index('private boolean syncPage')]
 assert 'startScanning(true);' in scan and 'new ScrollView' not in scan
 assert 'if(cameraAllowed())showScan();else requestCamera(true);' in activity
-assert 'runtime.startCamera(newRound)' in activity
+assert 'runtime.startCamera(newRound,scanMode)' in activity
+assert 'if(online)event.put("verifyMode",mode.name())' in runtime
+assert 'if(!verifyModes().allows(mode))return false;' in runtime
+assert 'if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE)' in scan
 assert 'if(renderAfterReview)renderReviewedResult(review);' in activity
 assert 'renderResult(description,"",false,type,review)' in activity
 assert 'if(!resultPage)return;' in result
@@ -25,22 +28,26 @@ accept = runtime[runtime.index("    private void acceptMatch("):runtime.index(" 
 assert accept.index("store.eventForPresentation(") < accept.index("journaled=true")
 assert accept.index("if(!journaled)rearmUnjournaledAttempt=true") < accept.rindex("frameQueued.set(false)")
 assert 'showDecision(epoch,connection,event,' in accept
-method = runtime[runtime.index("    public synchronized boolean startCamera("):runtime.index("    public void nextAttempt(")]
+method = runtime[runtime.index("    public synchronized boolean startCamera("):runtime.index("    public boolean canRescan(")]
 
 delivery = runtime[runtime.index("    private void showDecision("):runtime.index("    private volatile JSONObject latestOutcome")]
 
 java = r"""
 import com.lingluren.yikatong.terminal.TerminalAttemptGate;
+import com.lingluren.yikatong.terminal.TerminalAppPolicy;
+import com.lingluren.yikatong.terminal.TerminalAppPolicy.VerifyMode;
 class ScanResultFlowTest {
     static class SystemClock {static long now;static long elapsedRealtime(){return now;}}
     static final long LIVE_RESULT_WINDOW_MS=6000;
     final TerminalAttemptGate gate=new TerminalAttemptGate();
     boolean scanning,ready=true,review,newRoundPending;
-    long viewEpoch;
+    long viewEpoch,nextTick;
+    String presentedEventId="";
     void refreshNetwork(){}
     boolean ready(){return ready;}
     boolean hasReview(){return review;}
-    void pauseCamera(){scanning=false;viewEpoch++;}
+    VerifyMode activeMode=VerifyMode.SINGLE,available=VerifyMode.SINGLE;
+    VerifyMode verifyModes(){return available;}
     static class Queue {
         boolean accept=true,defer;
         final java.util.Queue<Runnable> waiting=new java.util.ArrayDeque<>();
@@ -82,6 +89,26 @@ class ScanResultFlowTest {
         check(!gate.decision(0,"NO_MATCH",at+700),"same presentation submitted twice");
     }
     public static void main(String[] args){
+        ScanResultFlowTest auto=new ScanResultFlowTest();
+        check(!auto.startCamera(true,VerifyMode.CONTINUOUS),"continuous bypassed policy");
+        auto.available=VerifyMode.CHOOSE;
+        check(!auto.startCamera(true,VerifyMode.CHOOSE),"choice opened camera");
+        check(auto.startCamera(true,VerifyMode.CONTINUOUS),"continuous start");
+        for(long i=0;i<3;i++){
+            long time=i*1500,user=i%2+1;
+            check(!auto.gate.decision(user,"",time)&&auto.gate.decision(user,"",time+200),"A-B-A was not rechecked");
+            check(!auto.gate.decision(user,"",time+400)&&!auto.gate.decision(user,"",time+1200),"stationary visitor submitted twice");
+        }
+        auto.pauseCamera();
+        check(auto.startCamera(false,VerifyMode.CONTINUOUS),"ordinary resume");
+        check(!auto.gate.decision(1,"",5000)&&!auto.gate.decision(1,"",5400),"pause acted as new visitor");
+        auto.gate.absent(5500);auto.gate.absent(7000);
+        check(!auto.gate.decision(1,"",7200)&&auto.gate.decision(1,"",7500),"return after absence");
+        auto.available=VerifyMode.CONTINUOUS;
+        auto.pauseCamera();
+        check(!auto.startCamera(true,VerifyMode.SINGLE)&&!auto.scanning,"stale single allowed");
+        auto.review=true;
+        check(!auto.startCamera(true,VerifyMode.CONTINUOUS),"continuous bypassed pending receipt");
         ScanResultFlowTest t=new ScanResultFlowTest();
         check(t.startCamera(true),"initial start");
         t.unknown(0);
@@ -143,5 +170,5 @@ class ScanResultFlowTest {
 with tempfile.TemporaryDirectory(prefix="ykt-scan-result-") as folder:
     test = Path(folder) / "ScanResultFlowTest.java"
     test.write_text(java.replace("__START__", method).replace("__DELIVERY__", delivery), encoding="utf-8")
-    subprocess.run(["javac", "-encoding", "UTF-8", "-d", folder, str(test), str(base / "TerminalAttemptGate.java")], check=True)
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", folder, str(test), str(base / "TerminalAttemptGate.java"),str(base / "TerminalAppPolicy.java")], check=True)
     subprocess.run(["java", "-cp", folder, "ScanResultFlowTest"], check=True)

@@ -8,6 +8,7 @@ public final class TerminalAttemptGate {
     private String candidateFailure="";
     public boolean face(long now){absentSince=-1;if(consumed)return false;consumed=true;return true;}
     public boolean observing(){absentSince=-1;clearCandidate();return !consumed;}
+    public boolean waitingForChange(){return consumed;}
     private void clearCandidate(){candidateSince=-1;lastSample=-1;samples=0;candidateFailure="";candidateUser=0;}
     public boolean decision(long user,String failure,long now){
         absentSince=-1;

@@ -119,11 +119,12 @@ class WeakNetworkTest {
         }
         check(verificationFailure(new SocketTimeoutException()).isEmpty(),"lost response");
         check(verificationFailure(new IllegalStateException()).isEmpty(),"local receipt failure");
-        for(int i=0;i<3;i++){
+        for(int i=0;i<4;i++){
             WeakNetworkTest t=new WeakNetworkTest();SystemClock.now=800;
             t.watchDecision(1,0,"one");
             if(i==1)t.viewEpoch++;
             if(i==2)t.reviewOutcome=new JSONObject("two");
+            if(i==3)t.presentedEventId="one"; // ACK took longer than the live result window.
             t.main.timers.get(1000L).run();t.main.timers.get(5200L).run();
             check(t.listener.notices==(i==0?1:0)&&t.listener.reviews==(i==0?1:0),"stale timer");
         }

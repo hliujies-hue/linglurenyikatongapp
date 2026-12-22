@@ -1,6 +1,15 @@
 import com.lingluren.yikatong.terminal.TerminalAppPolicy;
+import com.lingluren.yikatong.terminal.TerminalAppPolicy.VerifyMode;
 public final class TerminalAppPolicyTest {
  public static void main(String[] args){
+  for(VerifyMode mode:VerifyMode.values()){
+   if(mode.allows(VerifyMode.CHOOSE)||mode.allows(VerifyMode.UNAVAILABLE))throw new AssertionError("invalid camera choice");
+  }
+  if(VerifyMode.available(true,false).forStart(false)!=VerifyMode.SINGLE
+     ||VerifyMode.available(false,true).forStart(false)!=VerifyMode.CONTINUOUS
+     ||VerifyMode.available(true,true).forStart(false)!=VerifyMode.CHOOSE
+     ||VerifyMode.available(true,true).forStart(true)!=VerifyMode.SINGLE
+     ||VerifyMode.available(false,false).forStart(true)!=VerifyMode.UNAVAILABLE)throw new AssertionError("verify selection");
   if(!TerminalAppPolicy.older("0.7.9-security","0.7.10-config"))throw new AssertionError("numeric version");
   if(TerminalAppPolicy.older("1.0.0","0.9999.9999"))throw new AssertionError("major");
   if(TerminalAppPolicy.older("0.7.10-config","0.7.10-other"))throw new AssertionError("suffix");

@@ -3,6 +3,20 @@ package com.lingluren.yikatong.terminal;
 /** Same numeric version semantics as the platform. No lexicographic comparison. */
 public final class TerminalAppPolicy {
     private TerminalAppPolicy(){}
+    public enum VerifyMode {
+        SINGLE, CONTINUOUS, CHOOSE, UNAVAILABLE;
+
+        public static VerifyMode available(boolean single,boolean continuous){
+            if(single)return continuous?CHOOSE:SINGLE;
+            return continuous?CONTINUOUS:UNAVAILABLE;
+        }
+        public boolean allows(VerifyMode selected){
+            return (selected==SINGLE||selected==CONTINUOUS)&&(this==CHOOSE||this==selected);
+        }
+        public VerifyMode forStart(boolean continuingSingle){
+            return continuingSingle&&allows(SINGLE)?SINGLE:this;
+        }
+    }
     static int[] version(String value){
         if(value==null||value.length()>64||!value.matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9._-]+)?"))throw new IllegalArgumentException("版本号格式错误");
         String[] parts=value.split("-",2)[0].split("\\.");int[] out=new int[3];
