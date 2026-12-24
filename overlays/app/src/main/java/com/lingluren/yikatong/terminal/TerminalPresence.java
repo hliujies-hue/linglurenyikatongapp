@@ -53,6 +53,11 @@ final class TerminalPresence {
             this.origin=normalized;deviceName=prefs.getString("deviceName:"+normalized,"");this.fingerprint=fingerprint;tick();
         });
     }
+    // Serialize with the existing presence sender so an old in-flight
+    // registration cannot arrive after the explicit replacement.
+    void clearPendingSerial() throws Exception {
+        worker.submit(()->{license="";}).get();
+    }
     void sdk(String authorization,String sdkStatus){sdk(authorization,sdkStatus,"");}
     void sdk(String authorization,String sdkStatus,String validLocalCode){
         worker.execute(()->{

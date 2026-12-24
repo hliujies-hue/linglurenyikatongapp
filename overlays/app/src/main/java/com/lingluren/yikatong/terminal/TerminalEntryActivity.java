@@ -290,9 +290,31 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private boolean destroyed, foreground;
     private boolean baiduSettingsOpen;
+    private android.app.AlertDialog replacementDialog;
+
+    // Both maintenance actions verify the same device credential online. The
+    // new license itself must never be sent to the settings unlock endpoint.
+    private String checkMaintenanceAccess(String origin,boolean useGlobal,String secret){
+        try{
+            unlockMaintenance(origin,useGlobal,secret,null);
+            return null;
+        }catch(Exception e){
+            return e.getMessage()==null?"管理员设置验证失败":e.getMessage();
+        }
+    }
+    private String unlockMaintenance(String origin,boolean useGlobal,String secret,String next)throws Exception{
+        JSONObject body=new JSONObject().put(useGlobal?"password":"code",secret).put("fingerprint",fingerprint());
+        if(next!=null)body.put("replacementChecksum",TerminalLicensePacket.checksum(next));
+        JSONObject reply=new PlatformClient(origin).request("/api/terminal/admin-settings/unlock",body);
+        if(!reply.optBoolean("verified"))throw new IllegalStateException(next==null?"管理员设置验证未通过":"维护权限验证未通过");
+        if(next==null)return "";
+        String proof=reply.optString("replacementProof");
+        if(!proof.matches("[0-9a-f]{64}"))throw new IllegalStateException("未取得换码凭证，请核对平台版本后重新验证");
+        return proof;
+    }
 
     private void openBaiduSettings(){
-        if(baiduSettingsOpen||busy.get()){Toast.makeText(this,"正在处理，请稍候",Toast.LENGTH_SHORT).show();return;}
+        if(baiduSettingsOpen||busy.get()||license.replacing()){Toast.makeText(this,"正在处理，请稍候",Toast.LENGTH_SHORT).show();return;}
         if(camera!=null)camera.stop();runtime.pauseCamera();
         final EditText password=new EditText(this);password.setSingleLine();password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setHint("请输入32位一次性维护码");
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(24),dp(12),dp(24),0);box.addView(password);
@@ -301,11 +323,15 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         dialog.setOnShowListener(d->dialog.getButton(-1).setOnClickListener(v->{
             final boolean useGlobal=globalPassword.isChecked();final String secret=password.getText().toString();if(secret.isEmpty()){password.setError(useGlobal?"请输入全平台维护密码":"请输入本机一次性维护码");return;}
             dialog.getButton(-1).setEnabled(false);dialog.getButton(-1).setText("正在验证…");
-            adminWorker.execute(()->{String error=null;try{
-                JSONObject reply=new PlatformClient(runtime.platformOrigin()).request("/api/terminal/admin-settings/unlock",new JSONObject().put(useGlobal?"password":"code",secret).put("fingerprint",fingerprint()));
-                if(!reply.optBoolean("verified"))throw new IllegalStateException("管理员设置验证未通过");
-            }catch(Exception e){error=e.getMessage()==null?"管理员设置验证失败":e.getMessage();}
-            final String problem=error;main.post(()->{if(destroyed||!dialog.isShowing())return;if(!foreground){dialog.dismiss();return;}dialog.getButton(-1).setEnabled(true);dialog.getButton(-1).setText("验证并进入");password.setText("");if(problem!=null){password.setError(problem);return;}dialog.dismiss();enterBaiduSettings();});
+            adminWorker.execute(()->{
+                final String problem=checkMaintenanceAccess(runtime.platformOrigin(),useGlobal,secret);
+                main.post(()->{
+                    if(destroyed||!dialog.isShowing())return;
+                    if(!foreground){dialog.dismiss();return;}
+                    dialog.getButton(-1).setEnabled(true);dialog.getButton(-1).setText("验证并进入");password.setText("");
+                    if(problem!=null){password.setError(problem);return;}
+                    dialog.dismiss();enterBaiduSettings();
+                });
             });
         }));dialog.show();
     }
@@ -347,7 +373,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();}
     }
     private TextView status,communication,maintenanceConnection,maintenanceAuthorization,loginConnection;
-    private Button activate,manualActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
+    private Button activate,manualActivation,replaceActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
     private TextView licenseBackup, hardwareFingerprintView;
     private TerminalLicenseManager license;
     private boolean activationPage,loginPage,loginSubmitted;
@@ -523,6 +549,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private LinearLayout page(String title){return page(title,true);}
     private LinearLayout page(String title,boolean navigation){
         dismissModeDialog();
+        if(replacementDialog!=null)replacementDialog.dismiss();
+        replaceActivation=null;
         clearContinuousFeedback();
         liveBanner=null;liveTitle=null;liveIcon=null;rescanButton=null;
         pageBack=null;pageOpenedWithSession=runtime.hasSession();
@@ -761,17 +789,22 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         label(archive,"授权码备份");
         licenseBackup=text("",15,INK);licenseBackup.setLineSpacing(dp(4),1);archive.addView(licenseBackup);
         licenseRecovery=action(root,"找回原授权",()->{
-            if(license.state().authorized())license.retryBackup();else license.findOriginal();
+            if(license.replacing()||license.state().busy())return;
+            if(license.state().authorized()||license.replacementPending())license.retryBackup();else license.findOriginal();
             renderActivation(license.state());
         },false);
-        activate=action(root,"重试算法授权",()->{license.tryAutomatic();renderActivation(license.state());},false);
+        activate=action(root,"重试算法授权",()->{
+            if(license.replacing()||license.state().authorized()||license.state().busy())return;
+            license.tryAutomatic();renderActivation(license.state());
+        },false);
         manualActivation=action(root,"输入授权码",this::showManualActivation,true);
+        replaceActivation=action(root,"更换激活码",this::showLicenseReplacement,false);
         activationContinue=action(root,"返回工作页",this::showAccount,true);
         action(root,"设备诊断",()->showDiagnostics(()->showActivation(parent)),false);
         renderActivation(license.state());
     }
     private void showManualActivation(){
-        if(license.state().busy()||license.state().authorized())return;
+        if(license.state().busy()||license.state().authorized()||license.replacing()||license.replacementPending()||license.canReplace())return;
         EditText code=new EditText(this);styleInput(code,"算法授权码");
         code.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
         android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
@@ -779,6 +812,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             .setPositiveButton("校验",null).create();
         dialog.setOnShowListener(d->dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             try{
+                if(license.canReplace()||license.replacing()||license.replacementPending()){
+                    dialog.dismiss();renderActivation(license.state());return;
+                }
                 license.start(code.getText().toString());
                 renderActivation(license.state());
                 dialog.dismiss();
@@ -787,6 +823,102 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 code.requestFocus();
             }
         }));
+        dialog.show();
+    }
+    private boolean replacementAllowed(){
+        if(!activationPage||!foreground||destroyed||isFinishing())return false;
+        if(!runtime.hasSession()||runtime.currentSessionId().isEmpty()||runtime.loginExpired()||runtime.exitingSession()||runtime.accountRequiresExit()){
+            Toast.makeText(this,"请先确认本机账号已正常登录",Toast.LENGTH_LONG).show();return false;
+        }
+        if(baiduSettingsOpen||busy.get()||license.state().busy()||license.replacing()||license.replacementPending()||!license.canReplace()){
+            renderActivation(license.state());
+            Toast.makeText(this,"授权状态已变化，请核对后再操作",Toast.LENGTH_LONG).show();return false;
+        }
+        return true;
+    }
+    private void showLicenseReplacement(){
+        if(replacementDialog!=null||!replacementAllowed())return;
+        final int version=pageVersion;
+        final String session=runtime.currentSessionId(),origin=runtime.platformOrigin();
+        LinearLayout form=new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);form.setPadding(dp(20),dp(12),dp(20),0);
+        ScrollView scroll=new ScrollView(this);scroll.addView(form);
+        form.addView(text("本机  "+runtime.deviceName(),16,INK));
+        TextView notice=text("换码期间暂停核验。请确认新码用于本机，校验通过后将更新后台备份。",15,MUTED);
+        notice.setPadding(0,dp(6),0,dp(12));form.addView(notice);
+        EditText code=new EditText(this);styleInput(code,"新激活码（4 组，每组 4 位）");
+        code.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        code.setSaveEnabled(false);form.addView(code);
+        android.widget.CheckBox reveal=new android.widget.CheckBox(this);reveal.setText("显示新激活码");
+        reveal.setOnCheckedChangeListener((v,show)->{
+            code.setTransformationMethod(show?null:PasswordTransformationMethod.getInstance());
+            code.setSelection(code.length());
+        });
+        form.addView(reveal);
+        TextView help=text("请在后台设备列表为本机生成一次性维护码，10 分钟内有效。",14,MUTED);
+        help.setPadding(0,dp(8),0,dp(8));form.addView(help);
+        EditText password=new EditText(this);styleInput(password,"本机一次性维护码");
+        password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);form.addView(password);
+        android.widget.CheckBox global=new android.widget.CheckBox(this);global.setText("使用全平台维护密码");
+        global.setOnCheckedChangeListener((v,checked)->{
+            password.setText("");password.setHint(checked?"全平台维护密码":"本机一次性维护码");
+            help.setText(checked?"请输入后台设置的全平台维护密码。":"请在后台设备列表为本机生成一次性维护码，10 分钟内有效。");
+        });
+        form.addView(global);
+        if(Build.VERSION.SDK_INT>=26)form.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+            .setTitle("更换激活码").setView(scroll).setNegativeButton("取消",null).setPositiveButton("验证并更换",null).create();
+        replacementDialog=dialog;
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnDismissListener(d->{
+            if(replacementDialog==dialog)replacementDialog=null;
+            password.setText("");code.setText("");
+        });
+        dialog.setOnShowListener(d->{
+            Button submit=dialog.getButton(-1);
+            submit.setOnClickListener(v->{
+                if(!submit.isEnabled()||replacementDialog!=dialog||!dialog.isShowing())return;
+                if(version!=pageVersion||!session.equals(runtime.currentSessionId())||!origin.equals(runtime.platformOrigin())||!replacementAllowed()){
+                    dialog.dismiss();return;
+                }
+                final String next;
+                try{next=TerminalActivationGate.normalizeCode(code.getText().toString());}
+                catch(IllegalArgumentException invalid){code.setError(invalid.getMessage());code.requestFocus();return;}
+                final String secret=password.getText().toString();
+                final boolean useGlobal=global.isChecked();
+                if(secret.isEmpty()){
+                    password.setError(useGlobal?"请输入全平台维护密码":"请输入本机一次性维护码");password.requestFocus();return;
+                }
+                submit.setEnabled(false);submit.setText("验证中…");
+                reveal.setChecked(false);password.setText("");
+                for(android.view.View field:new android.view.View[]{code,password,global,reveal})field.setEnabled(false);
+                adminWorker.execute(()->{
+                    String result=null,failure=null;
+                    try{result=unlockMaintenance(origin,useGlobal,secret,next);}
+                    catch(Exception error){failure=error.getMessage()==null?"维护权限验证失败":error.getMessage();}
+                    final String proof=result,problem=failure;
+                    main.post(()->{
+                        if(destroyed||replacementDialog!=dialog||!dialog.isShowing())return;
+                        if(version!=pageVersion||!session.equals(runtime.currentSessionId())||!origin.equals(runtime.platformOrigin())||!replacementAllowed()){
+                            dialog.dismiss();return;
+                        }
+                        if(problem!=null){
+                            for(android.view.View field:new android.view.View[]{code,password,global,reveal})field.setEnabled(true);
+                            submit.setEnabled(true);submit.setText("验证并更换");
+                            password.setError(problem);password.requestFocus();return;
+                        }
+                        dialog.dismiss();
+                        try{
+                            if(!license.replace(next,proof))Toast.makeText(this,"未提交换码，请核对授权状态后重试",Toast.LENGTH_LONG).show();
+                        }catch(IllegalArgumentException invalid){
+                            Toast.makeText(this,invalid.getMessage(),Toast.LENGTH_LONG).show();
+                        }
+                        renderActivation(license.state());
+                    });
+                });
+            });
+        });
         dialog.show();
     }
     private void updateLicenseBackup(){
@@ -810,15 +942,23 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             }
         }
         updateLicenseBackup();
-        boolean retry=state.authorized()&&license.canRetryBackup();
-        licenseRecovery.setText(state.authorized()?"重试备份":"找回原授权");
-        licenseRecovery.setEnabled(!state.busy()&&runtime.hasSession());
-        licenseRecovery.setVisibility(retry||!state.authorized()&&!state.busy()?android.view.View.VISIBLE:android.view.View.GONE);
-        activationContinue.setVisibility(state.authorized()?android.view.View.VISIBLE:android.view.View.GONE);
-        activate.setEnabled(!state.busy());
-        activate.setVisibility(state.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
-        manualActivation.setEnabled(!state.busy());
-        manualActivation.setVisibility(state.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
+        boolean replacing=license.replacing(),pending=license.replacementPending();
+        boolean canReplace=license.canReplace(),processing=state.busy()||replacing;
+        boolean retry=(state.authorized()||pending)&&license.canRetryBackup();
+        boolean initial=!state.authorized()&&!pending&&!replacing;
+        licenseRecovery.setText(state.authorized()||pending?"重试备份":"找回原授权");
+        licenseRecovery.setEnabled(!processing&&runtime.hasSession());
+        licenseRecovery.setVisibility(retry||initial&&!processing?android.view.View.VISIBLE:android.view.View.GONE);
+        activationContinue.setVisibility(state.authorized()&&!replacing?android.view.View.VISIBLE:android.view.View.GONE);
+        // A pending replacement can survive a restart. Verify its local file
+        // before retrying the backup, without recovering or entering a code.
+        activate.setText(pending?"重试本机授权校验":"重试算法授权");
+        activate.setEnabled(!processing);
+        activate.setVisibility(!state.authorized()&&!replacing?android.view.View.VISIBLE:android.view.View.GONE);
+        manualActivation.setEnabled(!processing);
+        manualActivation.setVisibility(initial&&!canReplace?android.view.View.VISIBLE:android.view.View.GONE);
+        replaceActivation.setVisibility(canReplace&&!pending&&!replacing?android.view.View.VISIBLE:android.view.View.GONE);
+        replaceActivation.setEnabled(!processing&&runtime.hasSession());
         String message;
         switch(state.phase){
             case "PREPARING":message=license.lookingUp()?"正在核对本机授权…":"正在初始化算法设备指纹（尝试 "+state.attempts+" / "+TerminalActivationGate.MAX_FINGERPRINT_ATTEMPTS+"），请稍候";break;
@@ -828,6 +968,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             case "AUTHORIZED":message=("找回原授权".equals(license.authorizationSource())?"原授权已找回，算法校验通过":"算法授权已通过")+(license.persistenceWarning().isEmpty()?"":"\n"+license.persistenceWarning());break;
             default:message="算法授权未就绪";
         }
+        String replacement=license.replacementStatus();
+        if(!replacement.isEmpty())message=replacement;
+        else if(replacing)message="正在更换本机激活码，请保持联网";
+        else if(pending)message="新激活码尚未完成后台备份，请保持联网";
         status.setText(message);
     }
     private String authorizationStatus(TerminalActivationGate.State state){
@@ -2137,6 +2281,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();
     }
     @Override protected void onDestroy() {
+        if(replacementDialog!=null)replacementDialog.dismiss();
         destroyed=true;if(reauthDialog!=null)reauthDialog.dismiss();if(appUpdater!=null)appUpdater.close();if(scanStartupTimeout!=null)main.removeCallbacks(scanStartupTimeout);resetBrandImages();if(brandImages!=null)brandImages.close();if(speechTimeout!=null)main.removeCallbacks(speechTimeout);stopSpeech();if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);adminWorker.shutdownNow();pageVersion++;if(license!=null)license.detach(this);runtime.detach(this);if(camera!=null)camera.stop();if(speech!=null){speech.stop();speech.shutdown();}super.onDestroy();
     }
 }

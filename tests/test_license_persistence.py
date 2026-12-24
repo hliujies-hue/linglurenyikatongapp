@@ -7,11 +7,32 @@ import subprocess
 import tempfile
 
 SOURCES = {
+"android/content/ContextWrapper.java": '''package android.content;
+public class ContextWrapper extends Context {public ContextWrapper(Context base){}}
+''',
+"com/example/datalibrary/utils/LogUtils.java": '''package com.example.datalibrary.utils;
+public class LogUtils {public static void setIsDebug(boolean debug){if(debug)throw new AssertionError();}}
+''',
+"com/baidu/vis/facecollect/license/BDLicenseAuthInfo.java": '''package com.baidu.vis.facecollect.license;
+public class BDLicenseAuthInfo {public int algorithmId=3; public String licenseKey;}
+''',
+"com/example/authlibrary/data/SituationData.java": '''package com.example.authlibrary.data;
+public class SituationData {public String key;public int getCode(){return 0;}
+ public String getKey(){return key;}public String[] getValue(){return new String[]{"vendor","fixture"};}}
+''',
+"com/example/authlibrary/util/BdFileUtils.java": '''package com.example.authlibrary.util;
+import com.example.authlibrary.data.SituationData;
+public class BdFileUtils {
+ public static SituationData readAuthFile(android.content.Context c,java.io.File key,java.io.File ini){
+  try{SituationData d=new SituationData();d.key=new String(java.nio.file.Files.readAllBytes(key.toPath()));return d;}
+  catch(Exception error){return null;}
+ }
+}''',
 "android/content/Context.java": '''package android.content;
 import java.util.*;
 import java.io.File;
 public class Context {
- public static final int MODE_PRIVATE=0;public boolean failCommit;
+ public static final int MODE_PRIVATE=0;public boolean failCommit,failAfterMemory;
  private static int next;
  private final File files=new File(System.getProperty("ykt.test.storage"),"sdk-"+(++next));
  private final Map<String,SharedPreferences> stores=new HashMap<>();
@@ -28,7 +49,7 @@ public class SharedPreferences {
  SharedPreferences(Context c){context=c;} public synchronized String getString(String k,String d){return values.getOrDefault(k,d);}
  public Editor edit(){return new Editor();} public class Editor {
   final Map<String,String> pending=new HashMap<>();public Editor putString(String k,String v){pending.put(k,v);return this;}
-  public boolean commit(){if(context.failCommit)return false;synchronized(SharedPreferences.this){values.putAll(pending);}return true;}
+  public boolean commit(){if(context.failCommit)return false;synchronized(SharedPreferences.this){values.putAll(pending);}return !context.failAfterMemory;}
  }
 }''',
 "android/os/Looper.java": "package android.os; public class Looper { public static Looper getMainLooper(){return new Looper();} }",
@@ -67,6 +88,13 @@ public class AndroidLicenser {
  private static final AndroidLicenser instance=new AndroidLicenser();
  public static volatile ErrorCode status=ErrorCode.LICENSE_NOT_INIT_ERROR;
  public static AndroidLicenser getInstance(){return instance;}
+ public static volatile String actual="";
+ public static volatile boolean reject;
+ public BDLicenseAuthInfo authGetAuthInfo(android.content.Context c,int id){BDLicenseAuthInfo b=new BDLicenseAuthInfo();b.licenseKey=actual;return b;}
+ public ErrorCode authFromMemory(android.content.Context c,String code,String[] pair,String name,int id){
+  if(reject)return ErrorCode.LICENSE_NOT_INIT_ERROR;
+  actual=code;return status=ErrorCode.SUCCESS;
+ }
  public ErrorCode getAuthStatus(int algorithm){if(algorithm!=3)throw new AssertionError("wrong algorithm");return status;}
 }''',
 "com/example/authlibrary/BdFaceAuth.java": '''package com.example.authlibrary;
@@ -76,7 +104,8 @@ public class BdFaceAuth {public static volatile Callback callback;public static 
 public static volatile int fingerprintReads;
 public static volatile String id="real-vendor-interface-test-double";
 public String getDeviceId(Context c){fingerprintReads++;return id;}
-public void initLicenseOnLine(Context c,String code,Callback cb){mode="online";submitted=code;callback=cb;}
+public static volatile Context onlineContext;public static volatile int calls;
+public void initLicenseOnLine(Context c,String code,Callback cb){calls++;onlineContext=c;mode="online";submitted=code;callback=cb;}
 public void initLicenseBatchLine(Context c,String code,Callback cb){mode="batch";submitted=code;callback=cb;}
 public void initLicenseOffLine(Context c,Callback cb){mode="offline";submitted="";callback=cb;}
 public void initLicenseOffLine(Context c,String path,String pref,Callback cb){mode="private-offline";submitted=path;callback=cb;}}
@@ -92,6 +121,19 @@ void reportHardwareFingerprintSummary(String summary){fingerprintSummary=summary
 volatile String owner="",locator="",envelope="",checksum="";
 volatile int archives,finds;volatile boolean corrupt,switchOwner,conflict;
 String licenseOwner(){return owner;}
+volatile boolean denied,lost,paused;volatile int prechecks,replaced;
+String licenseScope(){return owner.isEmpty()?"":"original-device";}
+boolean beginLicenseChange(String who){if(!owner.equals(who))return false;return paused=true;}
+void endLicenseChange(boolean ok){paused=false;}
+TerminalLicensePacket.Reply replaceLicense(String who,String old,String code,String sum,String loc,String box,String proof,boolean check)throws Exception{
+ if(!proof.equals("a".repeat(64)))throw new AssertionError("proof not retained for retry");
+ if(who.isEmpty()||!who.equals(owner)||old.equals(sum)||!sum.equals(TerminalLicensePacket.checksum(code)))throw new AssertionError("bad replacement");
+ if(check){prechecks++;if(denied)throw new IllegalArgumentException("原码不一致");return new TerminalLicensePacket.Reply("ELIGIBLE","","","");}
+ if(!owner.equals("session-rotate"))throw new AssertionError("wrong account");
+ replaced++;
+ if(lost)throw new java.io.IOException("receipt lost");
+ return new TerminalLicensePacket.Reply("READY","SQ00000002",corrupt?"":box,sum);
+}
 TerminalLicensePacket.Reply licenseExchange(String user,String sum,String loc,String box){
  if(user.isEmpty()||!user.equals(owner))throw new AssertionError("wrong owner");
  if(!sum.isEmpty()){
@@ -119,6 +161,72 @@ public class LicensePersistenceTest {
  static TerminalLicenseManager fresh(Context c)throws Exception{Constructor<TerminalLicenseManager> k=TerminalLicenseManager.class.getDeclaredConstructor(Context.class);k.setAccessible(true);TerminalLicenseManager m=k.newInstance(c);managers.add(m);return m;}
  static String saved(Context c){return c.getSharedPreferences("terminal_license",0).getString("successful_code","");}
  static Callback begin(TerminalLicenseManager m,String code)throws Exception{BdFaceAuth.callback=null;check(code==null?m.tryAutomatic():m.start(code),"activation started");waitFor(()->BdFaceAuth.callback!=null);return BdFaceAuth.callback;}
+ static void candidate(String code)throws Exception{
+  java.io.File dir=BdFaceAuth.onlineContext.getFilesDir();
+  java.nio.file.Files.write(new java.io.File(dir,"license.key").toPath(),code.getBytes());
+  java.nio.file.Files.write(new java.io.File(dir,"license.ini").toPath(),new byte[]{1});
+ }
+ static void rotation(String prior)throws Exception{
+  String next="NEW1-NEW2-NEW3-NEW5";
+  TerminalRuntime rt=TerminalRuntime.instance;rt.owner="";rt.corrupt=false;rt.conflict=false;rt.switchOwner=false;
+  Context app=new Context();TerminalLicenseManager m=fresh(app);
+  begin(m,prior).onResponse(0,"");waitFor(()->m.state().authorized()&&saved(app).equals(prior));
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;AndroidLicenser.actual=prior;
+  rt.owner="session-rotate";rt.denied=true;
+  int calls=BdFaceAuth.calls;
+  check(m.replace(next,"a".repeat(64)),"preflight started");waitFor(()->!m.replacing());
+  check(m.state().authorized()&&saved(app).equals(prior)&&BdFaceAuth.calls==calls,"failed preflight consumed a code");
+  rt.denied=false;
+  BdFaceAuth.callback=null;check(m.replace(next,"a".repeat(64))&&!m.replace(next,"a".repeat(64)),"single flight");
+  waitFor(()->BdFaceAuth.callback!=null);
+  check(rt.paused&&BdFaceAuth.onlineContext.getFilesDir().getParentFile().equals(app.getFilesDir()),"old license files at risk");
+  Callback stale=BdFaceAuth.callback;stale.onResponse(290002,"");waitFor(()->!m.replacing());
+  check(m.state().authorized()&&!rt.paused&&rt.replaced==0&&saved(app).equals(prior),"invalid serial damaged old license");
+  BdFaceAuth.callback=null;check(m.replace(next,"a".repeat(64)),"retry correctly");waitFor(()->BdFaceAuth.callback!=null);
+  candidate(next);AndroidLicenser.reject=true;stale.onResponse(0,"");BdFaceAuth.callback.onResponse(0,"");
+  waitFor(()->!m.replacing());check(m.state().authorized()&&rt.replaced==0&&saved(app).equals(prior),"native status for old code accepted");
+  AndroidLicenser.reject=false;rt.lost=true;BdFaceAuth.callback=null;
+  check(m.replace(next,"a".repeat(64)),"replace before expiration");waitFor(()->BdFaceAuth.callback!=null);
+  candidate(next);AndroidLicenser.actual=next;app.failAfterMemory=true;
+  BdFaceAuth.callback.onResponse(0,"");BdFaceAuth.callback.onResponse(290002,"");
+  waitFor(()->!m.replacing());
+  calls=BdFaceAuth.calls;
+  check(!rt.paused&&!m.state().authorized()&&m.replacementPending()&&!m.canReplace()
+        &&saved(app).equals(prior)&&rt.replaced==0,"commit failure leaked candidate");
+  check(m.tryAutomatic(),"retry verification at low storage");
+  waitFor(()->!m.state().busy());
+  check(m.replacementPending()&&saved(app).equals(prior)&&rt.replaced==0,"lost journal on disk retry");
+  app.failAfterMemory=false;check(m.tryAutomatic(),"retry verification after freeing storage");
+  waitFor(()->m.replacementPending()&&m.canRetryBackup()&&rt.replaced==1);
+  check(BdFaceAuth.calls==calls,"disk retry repeated activation");
+  check(saved(app).equals(next)&&m.state().authorized()&&!m.canReplace()&&!rt.backedUp.equals(next),"pending receipt overwritten");
+  calls=BdFaceAuth.calls;
+  rt.lost=false;rt.corrupt=true;m.retryBackup();waitFor(()->rt.replaced==2&&m.canRetryBackup());
+  check(m.replacementPending()&&BdFaceAuth.calls==calls,"bad backup response accepted");
+  rt.corrupt=false;TerminalLicenseManager boot=fresh(app);
+  check(boot.tryAutomatic(),"restart pending");
+  waitFor(()->boot.backupStatus().contains("SQ00000002"));
+  check(boot.state().authorized()&&!boot.replacementPending()&&BdFaceAuth.calls==calls&&rt.replaced==3,"restart repeated activation");
+  // A stale native flag must not cause the old serial to win after a reboot.
+  AndroidLicenser.actual=prior;rt.owner="";
+  TerminalLicenseManager reopened=fresh(app);reopened.tryAutomatic();
+  waitFor(()->reopened.state().authorized());
+  check(AndroidLicenser.actual.equals(next)&&BdFaceAuth.calls==calls,"restart did not verify the selected license");
+  // Already expired. Use the previous confirmed serial, never the generic first activation path.
+  Context expired=new Context();rt.owner="";
+  expired.getSharedPreferences("terminal_license",0).edit().putString("successful_code",prior)
+      .putString("verified_single_v1",TerminalLicensePacket.checksum(prior)).commit();
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  TerminalLicenseManager gone=fresh(expired);begin(gone,null).onResponse(11,"");waitFor(()->!gone.state().busy());
+  check(gone.canReplace()&&!gone.state().authorized(),"expired serial cannot be replaced");
+  rt.owner="session-rotate";BdFaceAuth.callback=null;check(gone.replace(next,"a".repeat(64)),"replace expired");
+  waitFor(()->BdFaceAuth.callback!=null);candidate(next);calls=BdFaceAuth.calls;
+  TerminalLicenseManager recovered=fresh(expired);
+  check(recovered.tryAutomatic(),"interrupted callback recovery");
+  waitFor(()->recovered.backupStatus().contains("SQ00000002"));
+  check(recovered.state().authorized()&&BdFaceAuth.calls==calls&&saved(expired).equals(next),"recovery consumed extra activation");
+  System.out.println("PASS: existing and expired serial, denied preflight, duplicate tap, vendor rejection, old active key, interrupted write, lost receipt, backup replay on restart");
+ }
  public static void main(String[] args)throws Exception{try{
   String good="ABCD-EF12-GH34-JK56",bad="WRNG-WRNG-WRNG-WRNG";
   Context c=new Context();PreferencesUtil.value=good;TerminalLicenseManager m=fresh(c);
@@ -247,6 +355,7 @@ public class LicensePersistenceTest {
     check(!rejected.state().authorized()&&BdFaceAuth.callback==null&&rt.backedUp.isEmpty()&&!rejected.recoveryMessage().isEmpty(),"identity, tamper or ownership guard failed "+scenario);
   }
   System.out.println("PASS: first backup, delayed receipt, same-device reinstall, original serial, real callback gate, wrong-device and tamper rejection");
+  rotation(good);
   for(int error:new int[]{1005,1007,1006,1009,1011,1010,290004,290009,290002,290003,290008,11,290006,7,8,9,14,12,13,-2001,-2002,-2003,999}){
    String text=TerminalActivationGate.describe(error);check(!text.contains("百度")&&!text.contains("SDK"),"product terms in errors");}
   System.out.println("PASS: SDK-local automatic modes, first-time input, code retention, stale callbacks, save failure and per-device-only reporting");
@@ -265,6 +374,6 @@ with tempfile.TemporaryDirectory(prefix="ykt-license-") as directory:
     production = Path(__file__).resolve().parents[1] / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
     compiler = ["javac"] if shutil.which("javac") else ["java", "com.sun.tools.javac.Main"]
     subprocess.run([*compiler, "-encoding", "UTF-8", "-d", str(root), *files,
-                    str(production / "TerminalActivationGate.java"), str(production / "TerminalLicensePacket.java"), str(production / "TerminalLicenseManager.java")], check=True)
+                    str(production / "TerminalActivationGate.java"), str(production / "TerminalLicensePacket.java"), str(production / "TerminalLicenseChange.java"), str(production / "TerminalLicenseManager.java")], check=True)
     subprocess.run(["java", f"-Dykt.test.storage={root / 'storage'}", "-cp", str(root),
                     "com.lingluren.yikatong.terminal.LicensePersistenceTest"], check=True, timeout=20)

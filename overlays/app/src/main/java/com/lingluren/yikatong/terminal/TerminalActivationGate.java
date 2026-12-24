@@ -15,6 +15,11 @@ public final class TerminalActivationGate {
     }
     public synchronized State state(){return new State(generation,phase,attempts,error);}
     public synchronized long start(){if(state().busy()||state().authorized())return 0;generation++;phase="PREPARING";attempts=0;error=0;return generation;}
+    // Only a deliberate replacement can reopen a successful activation.
+    synchronized long startReplacement(){
+        if(state().busy())return 0;
+        generation++;phase="VERIFYING";attempts=0;error=0;return generation;
+    }
     public synchronized int fingerprint(long request,boolean available){
         if(request!=generation||!phase.equals("PREPARING"))return STALE;
         attempts++;if(available){phase="VERIFYING";return READY;}

@@ -11,6 +11,7 @@ import com.baidu.idl.main.facesdk.utils.PreferencesUtil;
 import com.baidu.vis.facecollect.license.AndroidLicenser;
 import com.example.authlibrary.BdFaceAuth;
 import java.io.File;
+import java.io.IOException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +49,140 @@ final class TerminalLicenseManager {
     private long backupGeneration;
     private java.util.concurrent.FutureTask<String> deviceRead;
     private TerminalLicensePacket packet;
+
+    private final TerminalLicenseChange change;
+    private volatile boolean replacing;
+    private volatile String replacementStatus="";
+    boolean replacing(){return replacing;}
+    String replacementStatus(){return replacementStatus;}
+    boolean replacementPending(){return change.pending()||change.interrupted();}
+    boolean canReplace(){
+        TerminalActivationGate.State state=gate.state();
+        return !replacing&&!change.interrupted()&&!replacementPending()&&!state.busy()
+                &&(state.authorized()||change.hasPrior());
+    }
+
+    synchronized boolean replace(String input,String proof){
+        if(proof==null||!proof.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("请重新验证维护权限");
+        String code=TerminalActivationGate.normalizeCode(input);
+        if(!canReplace())return false;
+        TerminalRuntime runtime=TerminalRuntime.get(context);
+        String owner=runtime.licenseOwner();
+        if(owner.isEmpty())throw new IllegalArgumentException("请先登录原景区账号");
+        if(code.equals(previouslyConfirmed()))throw new IllegalArgumentException("新激活码与原码相同");
+        replacing=true;replacementStatus="正在核对本机和原授权…";publish();
+        worker.execute(()->startChange(runtime,owner,code,proof));
+        return true;
+    }
+
+    private void startChange(TerminalRuntime runtime,String owner,String code,String proof){
+        String old="";
+        boolean paused=false,wasAuthorized=gate.state().authorized();
+        long request=0;
+        try{
+            PreferencesUtil.initPrefs(context);
+            String known=previouslyConfirmed();
+            if(known.isEmpty())known=savedCode();
+            if(known.isEmpty())known=sdkLicenseCandidate(algorithmId());
+            if(known.isEmpty())throw new IllegalArgumentException("本机未保存原码，请先找回原授权");
+            old=TerminalActivationGate.normalizeCode(known);
+            if(old.equals(code))throw new IllegalArgumentException("新激活码与原码相同");
+            String before=TerminalLicensePacket.checksum(old),after=TerminalLicensePacket.checksum(code);
+            TerminalLicensePacket key=packet();
+            TerminalLicensePacket.Reply check=runtime.replaceLicense(owner,before,code,after,key.locator,key.seal(code),proof,true);
+            if(!"ELIGIBLE".equals(check.state))throw new IllegalArgumentException("平台未确认原授权，请核对本机授权台账");
+            paused=runtime.beginLicenseChange(owner);
+            if(!paused)throw new IllegalArgumentException("请停止核验并关闭算法设置，确认原账号已登录");
+            ++backupGeneration;backupBusy=false;backupOwner="";
+            Context candidate=change.prepare(runtime.licenseScope(),before,after,proof);
+            request=gate.startReplacement();
+            if(request==0)throw new IllegalStateException();
+            final long id=request;
+            final String prior=old;
+            activationOwner=owner;
+            lastAttempt=System.currentTimeMillis();
+            replacementStatus="正在校验新激活码，请勿退出或重复操作";publish();
+            worker.schedule(()->{
+                if(gate.slow(id)){
+                    replacementStatus="仍在等待授权结果，请勿重复提交。如长时间无响应，请重新打开应用，不要清除数据。";publish();
+                }
+            },60,TimeUnit.SECONDS);
+            if(auth==null)auth=new BdFaceAuth();
+            TerminalLicenseChange.protectLogs();
+            auth.initLicenseOnLine(candidate,code,(result,ignored)->
+                worker.execute(()->finishChange(runtime,id,prior,wasAuthorized,result)));
+        }catch(Exception|LinkageError failure){
+            if(request!=0){finishChange(runtime,request,old,wasAuthorized,-2002);return;}
+            if(change.interrupted())change.restore(old,false);
+            if(paused)runtime.endLicenseChange(wasAuthorized);
+            replacing=false;
+            replacementStatus=failure instanceof IllegalArgumentException?failure.getMessage():"更换未开始，请核对网络、账号和可用存储后重试";
+            publish();
+        }
+    }
+
+    private void finishChange(TerminalRuntime runtime,long id,String old,boolean wasAuthorized,int error){
+        TerminalActivationGate.State state=gate.state();
+        if(!replacing||state.generation!=id||!state.busy())return;
+        String code="";
+        if(error==0)try{code=change.activateStaged(false);}
+        catch(TerminalLicenseChange.StorageFailure failure){
+            gate.finish(id,-2003);runtime.endLicenseChange(false);runtime.sdkAuthorization("ERROR");
+            replacementStatus=failure.getMessage();replacing=false;publish();return;
+        }
+        catch(Exception|LinkageError unavailable){error=-2003;}
+        if(error!=0){
+            boolean restored=change.restore(old,wasAuthorized);
+            gate.finish(id,restored?0:error);
+            runtime.endLicenseChange(restored);
+            if(!restored)runtime.sdkAuthorization("ERROR");
+            replacementStatus=(error==-2003?"未能确认新授权文件，请核对本机授权，暂勿更换其他码。":
+                "换码未完成。"+TerminalActivationGate.describe(error))+(restored?" 原授权仍可用。":"");
+            replacing=false;publish();return;
+        }
+        gate.finish(id,0);
+        runtime.endLicenseChange(true);
+        replacing=false;
+        authorizationSource="本机换码";
+        applyAuthorization(code);
+        publish();
+    }
+
+    // Retry the authenticated backup transaction, never the vendor activation.
+    private void sendReplacement(long version,int attempt){
+        if(version!=backupGeneration||!change.pending()||!gate.state().authorized())return;
+        TerminalRuntime runtime=TerminalRuntime.get(context);
+        String owner=runtime.licenseOwner();
+        backupBusy=true;
+        String reason="后台备份尚未确认，联网后请重试备份";
+        try{
+            if(owner.isEmpty()||!runtime.licenseScope().equals(change.scope())){
+                reason="请登录换码时的原景区账号后重试备份";
+                throw new IllegalStateException();
+            }
+            String code=previouslyConfirmed();
+            String checksum=TerminalLicensePacket.checksum(code);
+            TerminalLicensePacket key=packet();
+            TerminalLicensePacket.Reply receipt=runtime.replaceLicense(owner,change.previous(),code,
+                    checksum,key.locator,key.seal(code),change.proof(),false);
+            if(!"READY".equals(receipt.state)||receipt.number.isEmpty()||!checksum.equals(receipt.checksum)
+                    ||!code.equals(key.open(receipt.envelope,checksum))||!owner.equals(runtime.licenseOwner()))
+                throw new IllegalStateException();
+            if(!change.acknowledged())throw new IOException("备份确认保存失败");
+            backupOwner=owner;backupBusy=false;canBackUp=false;
+            replacementStatus="激活码已更换，后台备份已更新";
+            backupStatus="授权编号 "+receipt.number+"\n新码已备份，原机重装可找回。";
+            publish();return;
+        }catch(Exception|LinkageError failed){
+            if(failed instanceof IllegalArgumentException&&failed.getMessage()!=null)reason=failed.getMessage();
+        }
+        replacementStatus="本机新码已生效，"+reason;
+        backupStatus="请勿卸载应用或清除数据。重试备份不会再次激活。";
+        backupBusy=false;canBackUp=true;backupOwner="";
+        publish();
+        int[] delays={5,20,60,300};
+        if(attempt<delays.length)worker.schedule(()->sendReplacement(version,attempt+1),delays[attempt],TimeUnit.SECONDS);
+    }
 
     String backupStatus(){return backupStatus;}
     String recoveryMessage(){return recoveryMessage;}
@@ -132,7 +267,16 @@ final class TerminalLicenseManager {
 
     // Runs after SDK success and never blocks recognition, receipt delivery or logout.
     private void queueBackup(boolean manual){
-        if(!gate.state().authorized())return;
+        if(!gate.state().authorized()||replacing)return;
+        if(change.pending()){
+            if(backupBusy)return;
+            backupBusy=true;canBackUp=true;
+            replacementStatus="本机新码已生效，正在同步后台授权备份…";backupStatus="";
+            long version=++backupGeneration;
+            publish();
+            worker.execute(()->sendReplacement(version,0));
+            return;
+        }
         String owner=TerminalRuntime.get(context).licenseOwner();
         if(confirmedCode.isEmpty()){
             // A surviving vendor file may be valid after reinstall even when
@@ -222,7 +366,10 @@ final class TerminalLicenseManager {
         if(retry)worker.schedule(()->backup(version,owner,attempt+1),delays[attempt],TimeUnit.SECONDS);
     }
 
-    private TerminalLicenseManager(Context context){this.context=context;}
+    private TerminalLicenseManager(Context context){
+        this.context=context;change=new TerminalLicenseChange(context);
+        TerminalLicenseChange.protectLogs();
+    }
     TerminalActivationGate.State state(){return gate.state();}
     String hardwareFingerprintSummary(){return hardwareFingerprintSummary;}
 
@@ -255,7 +402,7 @@ final class TerminalLicenseManager {
         else if(current.authorized())worker.execute(()->queueBackup(false));
     }
     void refreshConfirmedAuthorization(){
-        if(!"FAILED".equals(gate.state().phase))return;
+        if(replacing||change.interrupted()||change.switched()||change.pending()||!"FAILED".equals(gate.state().phase))return;
         worker.execute(()->{
             if(!"FAILED".equals(gate.state().phase)||!nativeAuthorizationPassed())return;
             long request=gate.start();
@@ -270,7 +417,9 @@ final class TerminalLicenseManager {
     boolean start(String raw){
         return startWith(TerminalActivationGate.normalizeCode(raw),false);
     }
-    private boolean startWith(String code,boolean findOnly){
+    private synchronized boolean startWith(String code,boolean findOnly){
+        if(replacing||((change.pending()||change.interrupted())&&(code!=null||findOnly)))return false;
+        replacementStatus="";
         long request=gate.start();if(request==0)return false;
         lastAttempt=System.currentTimeMillis();recoveryMessage="";recoveryOwner="";authorizationSource="";persistenceWarning="";
         activationOwner=TerminalRuntime.get(context).licenseOwner();
@@ -278,6 +427,27 @@ final class TerminalLicenseManager {
         worker.execute(()->{
             try{
                 PreferencesUtil.initPrefs(context);
+                if(change.interrupted()||change.pending()||(change.switched()&&code==null&&!findOnly)){
+                    if(!gate.checkStoredLicense(request))return;
+                    String restored;
+                    try{
+                        restored=change.interrupted()?change.activateStaged(true):
+                            change.verify(change.active(),TerminalLicensePacket.checksum(previouslyConfirmed()),true);
+                    }catch(Exception|LinkageError failure){
+                        if(failure instanceof TerminalLicenseChange.StorageFailure){
+                            replacementStatus=failure.getMessage();
+                        }else if(change.interrupted()){
+                            change.restore(savedCode(),false);
+                            replacementStatus="上次换码中断，未更新后台备份。请重新核对原授权。";
+                        }else replacementStatus="新授权文件暂时无法确认，请检查本机授权，勿清除数据";
+                        if(gate.finish(request,-2003))TerminalRuntime.get(context).sdkAuthorization("ERROR");
+                        publish();return;
+                    }
+                    if(gate.finish(request,0)){
+                        replacementStatus="";authorizationSource="本机换码";applyAuthorization(restored);publish();
+                    }
+                    return;
+                }
                 if(code==null&&nativeAuthorizationPassed()){
                     acceptNativeAuthorization(request);
                     return;
@@ -286,7 +456,7 @@ final class TerminalLicenseManager {
                 String online=code==null?savedCode():code;
                 String batch=online.isEmpty()?PreferencesUtil.getString("activate_batch_key",""):"";
                 if(online.isEmpty()&&batch.isEmpty())batch=PreferencesUtil.getString("activate_batchline_key","");
-                File files=context.getFilesDir();
+                File files=change.active();
                 if(code==null&&hasLicensePair(files)){
                     verifyStoredLicense(request,files,online,batch);
                     return;
@@ -448,7 +618,8 @@ final class TerminalLicenseManager {
         if(!code.isEmpty())try{reportable=TerminalActivationGate.normalizeCode(code);}catch(IllegalArgumentException ignored){/* Keep the verified licensing state. */}
         TerminalRuntime runtime=TerminalRuntime.get(context);
         boolean sameOwner=activationOwner.equals(runtime.licenseOwner());
-        runtime.sdkAuthorization("AUTHORIZED",sameOwner?reportable:"");
+        // Do not publish a changed serial before its recovery backup is confirmed.
+        runtime.sdkAuthorization("AUTHORIZED",sameOwner&&!change.pending()?reportable:"");
         runtime.authorize();
         refreshHardwareFingerprint();
         if(!sameOwner){

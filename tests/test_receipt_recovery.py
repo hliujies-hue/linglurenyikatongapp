@@ -235,7 +235,7 @@ public class ReceiptRecoveryTest {
     JSONObject latestOutcome=new JSONObject(),reviewOutcome=new JSONObject(),uiProfile=new JSONObject();
     String currentSessionId(){return session==null?"":session.optString("sessionId");}
     String lastStatus="",lastSyncError="",syncStep="",overview="";
-    boolean hasSession=true,scanning,ready,signingIn,authorized,settingsOpen,loginExpired,platformSynced,rosterReady,pendingPeople,modelFailed,restoreContinuationQueued;
+    boolean hasSession=true,scanning,ready,changingLicense,signingIn,authorized,settingsOpen,loginExpired,platformSynced,rosterReady,pendingPeople,modelFailed,restoreContinuationQueued;
     String sessionRestoreBlock="";
     long pendingEvents,eventRevision,lastHeartbeat,lastHeartbeatWall,nextTick,nextDrainReleaseProbe,pausedSyncProbeAt,uploadCursor;
     String uploadSessionId="";

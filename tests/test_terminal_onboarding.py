@@ -92,7 +92,7 @@ public class TerminalOnboardingTest {
     private PlatformClient configClient,client;
     private JSONObject reviewOutcome,uiProfile;
     private String platformReachability="waiting";
-    private boolean signingIn,validAccount=true,reachableConfig=true,validLibrary=true;
+    private boolean changingLicense,signingIn,validAccount=true,reachableConfig=true,validLibrary=true;
     private boolean libraryResetPending,hasSession,loginExpired,ready,pendingPeople,platformSynced,rosterReady;
     private long nextTick,syncFailures,lastHeartbeat,lastHeartbeatWall;
     private String lastSyncError,overview;
@@ -148,6 +148,9 @@ public class TerminalOnboardingTest {
     static void check(boolean condition,String message){if(!condition)throw new AssertionError(message);}
     public static void main(String[] args){
         TerminalOnboardingTest merging=new TerminalOnboardingTest();
+        merging.changingLicense=true;merging.login();
+        check(merging.outcome.contains("更换")&&merging.calls.isEmpty(),"login ran during license change");
+        merging.changingLicense=false;
         merging.restoringRecords=true;merging.login();
         check(merging.outcome.contains("恢复")&&merging.calls.isEmpty(),"login ran while restoring");
         TerminalOnboardingTest settings=new TerminalOnboardingTest();

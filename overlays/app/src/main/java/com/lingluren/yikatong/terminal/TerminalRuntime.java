@@ -365,6 +365,50 @@ public final class TerminalRuntime {
         if(connection!=client||!owner.equals(licenseOwner()))throw new IllegalStateException("账号已切换，请重试");
         return new TerminalLicensePacket.Reply(result.getString("state"),result.optString("number"),result.optString("envelope"),result.optString("checksum"));
     }
+    // Drain already accepted recognition work before entering the vendor
+    // activation API. Heartbeats and original-session receipts keep running.
+    private volatile boolean changingLicense;
+    boolean beginLicenseChange(String owner) throws Exception {
+        synchronized(this){
+            if(changingLicense||settingsOpen||scanning||owner.isEmpty()||!owner.equals(licenseOwner()))return false;
+            changingLicense=true;settingsOpen=true;ready=false;pauseCamera();
+        }
+        try {
+            actor.submit(()->algorithms.call(()->Boolean.TRUE)).get();
+            presence.clearPendingSerial();
+            if(owner.equals(licenseOwner()))return true;
+        } catch(Exception e) {
+            endLicenseChange(authorized);throw e;
+        }
+        endLicenseChange(authorized);return false;
+    }
+    synchronized void endLicenseChange(boolean valid){
+        authorized=valid;ready=false;changingLicense=false;settingsOpen=false;
+        actor.execute(()->{nextTick=0;tick();});
+    }
+    String licenseScope(){
+        JSONObject s=session;
+        if(s==null||s.optString("origin").isEmpty()||s.optString("fingerprint").isEmpty())return "";
+        return s.optString("origin")+"|"+s.optString("fingerprint")+"|"+s.optString("username");
+    }
+    TerminalLicensePacket.Reply replaceLicense(String owner,String previous,String code,String checksum,
+            String locator,String envelope,String proof,boolean checkOnly) throws Exception {
+        JSONObject current=session;
+        PlatformClient connection=client;
+        if(owner.isEmpty()||connection==null||current==null||!owner.equals(current.optString("sessionId"))||!owner.equals(licenseOwner()))
+            throw new IllegalStateException("请重新登录原景区账号");
+        JSONObject body=TerminalProtocol.ref(current).put("previousChecksum",previous).put("license",code)
+            .put("checksum",checksum).put("locator",locator).put("envelope",envelope).put("replacementProof",proof).put("checkOnly",checkOnly);
+        JSONObject result;
+        try {
+            result=connection.request("/api/terminal/license/replace",body);
+        } catch(PlatformClient.ApiException e){
+            if(e.status==400||e.status==409||e.status==403)throw new IllegalArgumentException(e.getMessage());
+            throw e;
+        }
+        if(connection!=client||!owner.equals(licenseOwner()))throw new IllegalStateException("账号已切换，请重试");
+        return new TerminalLicensePacket.Reply(result.getString("state"),result.optString("number"),result.optString("envelope"),result.optString("checksum"));
+    }
     public String communicationStatus(){return presence.status();}
     public void retryConnection(){
         if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}
@@ -443,7 +487,8 @@ public final class TerminalRuntime {
     public boolean libraryReady(){return authorized&&!libraryResetPending&&engine.ready()&&!algorithms.stalled();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
     public long loadedFaces(){return loadedFaces;} public long loadTotal(){return loadTotal;} public long loadElapsed(){return loadElapsed;}
 
-    public void beginSettings(Done done){
+    public synchronized void beginSettings(Done done){
+        if(changingLicense){complete(done,"正在更换激活码，请稍候");return;}
         settingsOpen=true;ready=false;pauseCamera();
         actor.execute(()->{try{
             algorithms.call(()->{if(!ConfigUtils.isConfigExit(context)||!ConfigUtils.initConfig(context))throw new IllegalStateException("算法配置读取失败");return null;});
@@ -495,6 +540,7 @@ public final class TerminalRuntime {
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
     public synchronized void login(String origin,String username,String password,Done done){
+        if(changingLicense){complete(done,"正在更换激活码，请稍候");return;}
         if(restoringRecords){complete(done,"正在恢复原会话记录，请稍后再登录");return;}
         String restoring=sessionRestoreBlock;
         if(!restoring.isEmpty()){complete(done,restoring);return;}
@@ -1013,6 +1059,7 @@ public final class TerminalRuntime {
     public void exit(Done done){
         pauseCamera();ready=false;
         actor.execute(()->{try{
+            if(changingLicense){complete(done,"正在更换激活码，请稍候再退出");return;}
             if(restoringRecords){complete(done,"正在恢复原会话记录，完成核对后再退出");return;}
             if(session==null){complete(done,null);return;}
             if(!exitingSession()){
