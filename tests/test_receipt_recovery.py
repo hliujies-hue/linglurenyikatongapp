@@ -239,7 +239,9 @@ public class ReceiptRecoveryTest {
     String sessionRestoreBlock="";
     long pendingEvents,eventRevision,lastHeartbeat,lastHeartbeatWall,nextTick,nextDrainReleaseProbe,pausedSyncProbeAt,uploadCursor;
     String uploadSessionId="";
-    int syncFailures,prepareCalls;
+    int syncFailures,prepareCalls,personnelFailures;
+    boolean personnelInFlight,matchPending,newPhoto;
+    int startedPages;
     final Random jitter=new Random(1);
     final AtomicBoolean retryQueued=new AtomicBoolean();
     final Engine engine=new Engine();
@@ -269,6 +271,7 @@ public class ReceiptRecoveryTest {
             throw new IllegalStateException("old network failed after handover");
         }
         heartbeatCalls++;ready=allow;platformSynced=true;lastHeartbeat=SystemClock.elapsedRealtime();
+        if(newPhoto)pendingPeople=true;
     }
     int prepareYields,cleanupPages;
     boolean prepare(){
@@ -277,7 +280,7 @@ public class ReceiptRecoveryTest {
         session.put("resetDone",true);
         return true;
     }
-    void syncPeople(boolean cleanupOnly){if(cleanupOnly)cleanupPages++;}
+    void syncPeople(boolean cleanupOnly){if(cleanupOnly)cleanupPages++;else startedPages++;}
     __METHODS__
     static void check(boolean good,String message){if(!good)throw new AssertionError(message);}
     static void mergingWhileOnline(boolean failedRead)throws Exception {
@@ -574,6 +577,25 @@ public class ReceiptRecoveryTest {
         store.failCleanup=false;maintenance.nextTick=0;maintenance.tick();
         check(maintenance.ready&&maintenance.heartbeatCalls==2&&maintenance.lastSyncError.isEmpty(),"maintenance warning should clear after successful retention pass");
         maintenance.actor.shutdownNow();
+
+        store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest scanner=new ReceiptRecoveryTest(new PlatformClient(),store);
+        scanner.authorized=scanner.ready=scanner.platformSynced=scanner.rosterReady=scanner.scanning=true;
+        scanner.mockHealthyHeartbeat=scanner.newPhoto=true;
+        scanner.uiProfile.put("verificationDuringSync",true);
+        scanner.lastHeartbeat=SystemClock.now;
+        scanner.nextTick=SystemClock.now+19000;
+        try{
+            SystemClock.now+=4999;scanner.tick();
+            check(scanner.heartbeatCalls==0,"frequent frames must not trigger heartbeats");
+            SystemClock.now++;scanner.syncFailures=1;scanner.tick();
+            check(scanner.heartbeatCalls==0,"scanning must not override network backoff");
+            scanner.syncFailures=0;scanner.matchPending=true;scanner.tick();
+            check(scanner.heartbeatCalls==0,"an accepted live match should get the next actor turn");
+            scanner.matchPending=false;scanner.tick();
+            check(scanner.heartbeatCalls==1&&scanner.startedPages==1&&scanner.ready,
+                "new staff photo must start in the same heartbeat turn while scanning");
+        }finally{scanner.actor.shutdownNow();SystemClock.now=scanner.lastHeartbeat-5000;}
 
         store=new Store();client=new PlatformClient();
         ReceiptRecoveryTest unlicensed=new ReceiptRecoveryTest(client,store);

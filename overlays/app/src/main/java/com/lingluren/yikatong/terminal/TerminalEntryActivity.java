@@ -542,7 +542,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String reason=TerminalMessages.friendly(value);
         if(!authorized&&runtime.uiProfile().optBoolean("platformSynced"))reason="请完成本机算法授权，再开始核验";
         else if(reason==null||reason.trim().isEmpty())reason="正在检查平台连接和人员库，请稍候";
-        status.setText(runtime.ready()||hasAction?"":reason);
+        boolean background=runtime.ready()&&!hasAction&&runtime.uiProfile().optBoolean("backgroundPending");
+        status.setText(background?"已同步人员可联网核验，点击查看其他人员同步进度":runtime.ready()||hasAction?"":reason);
         status.setTextColor(INK);
         status.setOnClickListener(v->showSyncPage());
     }
@@ -1420,6 +1421,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String stamp=p.optString("serverTime");
         if(stamp.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}.*"))stamp=stamp.substring(0,19).replace('T',' ');
         syncDetail.setText("待同步人员任务  "+count(p,"pendingPeople")+"\n平台配置  "+(p.optBoolean("platformSynced")?"已同步":"等待同步")
+            +(p.optBoolean("deferredSync")?"\n后台正在核对新增会员":"")
             +"\n最近同步  "+(stamp.isEmpty()?"尚未获取":stamp));
         if(syncContinue!=null)syncContinue.setVisibility(runtime.ready()?android.view.View.VISIBLE:android.view.View.GONE);
         if(syncAuthorization!=null)syncAuthorization.setVisibility(authorization.authorized()?android.view.View.GONE:android.view.View.VISIBLE);

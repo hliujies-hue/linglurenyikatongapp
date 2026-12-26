@@ -54,7 +54,7 @@ class PolicyDeliveryTest {
     static class Handler {void post(Runnable action){action.run();}}
     static class Platform {
         long deletes,receipts;
-        boolean allow;
+        boolean allow,background;
         String sdkStatus="";
         String origin(){return "https://fixture.test";}
         JSONObject request(String endpoint,JSONObject body){
@@ -62,8 +62,9 @@ class PolicyDeliveryTest {
             sdkStatus=body.optString("sdkStatus");
             return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
                 .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",allow)
+                .put("verificationDuringSync",background).put("pendingSync",deletes+receipts)
                 .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
-                .put("appBlockedReason","此设备需要更新至 0.7.35").put("appConfig",new JSONObject().put("revision",2).put("forcedUpdateVersion","0.7.35"));
+                .put("appBlockedReason",allow?"":"此设备需要更新至 0.7.35").put("appConfig",new JSONObject().put("revision",2).put("forcedUpdateVersion","0.7.35"));
         }
     }
     final Store store=new Store();
@@ -75,6 +76,7 @@ class PolicyDeliveryTest {
     final String configOrigin="https://fixture.test";
     boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true,restoringRecords;
     int pauses,retries;
+    long personnelRetryAt;
     boolean scanning;
     void pauseCamera(){pauses++;scanning=false;}
     void retry(){retries++;}
@@ -130,6 +132,14 @@ class PolicyDeliveryTest {
         if(r.pausedSyncProbeAt!=15000)throw new AssertionError("unchanged backlog woke paused sync again");
         r.client.receipts=1;r.heartbeat(true);
         if(r.pausedSyncProbeAt!=0)throw new AssertionError("new receipt did not wake paused sync");
+        r.client.allow=true;r.heartbeat(true);
+        if(r.ready)throw new AssertionError("old platform must not grant verification with unfinished work");
+        r.client.background=true;r.heartbeat(true);
+        if(!r.ready||!r.pendingPeople||!r.uiProfile.optBoolean("verificationDuringSync")||!r.lastStatus.contains("已同步人员可联网核验"))
+            throw new AssertionError("capable platform did not retain live verification");
+        r.client.allow=false;r.heartbeat(true);
+        if(r.ready||r.uiProfile.optBoolean("verificationDuringSync"))throw new AssertionError("productionReady must always be required");
+        r.client.receipts=0;r.client.deletes=0;r.client.background=false;
         r.acceptAppConfig(r.configOrigin,new JSONObject().put("configGeneration",9).put("revision",1),true);
         r.acceptAppConfig(r.configOrigin,new JSONObject().put("configGeneration",8).put("revision",20).put("forcedUpdateVersion","0.7.35"),true);
         if(r.appConfig.optLong("configGeneration")!=9||r.appConfig.optLong("revision")!=1||!r.requiredUpdateVersion().isEmpty())

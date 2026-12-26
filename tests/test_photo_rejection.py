@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 source=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java').read_text(encoding='utf-8')
-methods=source[source.index('    private String photoRevision('):source.index('    public boolean hasReview(')]
+methods=source[source.index('    private boolean canSyncWhileVerifying('):source.index('    public boolean hasReview(')]
 methods+=source[source.index('    private boolean syncWorkDue('):source.index('    private void heartbeat(')]
 client_source=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/PlatformClient.java').read_text(encoding='utf-8')
 client_photo=client_source[client_source.index('    static long retryAfterSeconds('):client_source.index('    public JSONObject request(')]
@@ -17,12 +17,15 @@ engine_update=engine_source[engine_source.index('    public boolean reuse('):eng
 harness=r"""
 package com.lingluren.yikatong.terminal;
 import java.util.*;
+import java.util.concurrent.*;
 import java.net.URI;
 import javax.net.ssl.HttpsURLConnection;
 public class PhotoRejectionTest {
  String mode="STANDARD";
  String syncMode(){return mode;}
  static class JSONObject {
+  JSONObject(){}
+  JSONObject(String snapshot){put("origin","https://one.test");put("state","ACTIVE");}
   Map<String,Object> data=new HashMap<>();
   JSONObject put(String k,Object v){data.put(k,v);return this;}
   String getString(String k){if(!data.containsKey(k))throw new IllegalStateException(k);return data.get(k).toString();}
@@ -138,9 +141,11 @@ public class PhotoRejectionTest {
   static byte[] read(java.io.InputStream in,int limit)throws java.io.IOException{return new byte[]{(byte)in.read()};}
   __CLIENT_PHOTO__
   JSONArray tasks=new JSONArray(),lastAcks;int downloads,ackCalls;boolean loseAck,networkFailure,permanentSource,checkPhotoOrigin,transferFailure;
+  CountDownLatch downloading,release;
+  int pages;
   Set<Long> superseded=new HashSet<>();boolean wrongTaskId,unconfirmed;
   JSONObject request(String path,JSONObject body)throws Exception {
-   if(!path.endsWith("ack-batch"))return new JSONObject().put("items",tasks);
+   if(!path.endsWith("ack-batch")){pages++;return new JSONObject().put("items",tasks);}
    ackCalls++;lastAcks=body.getJSONArray("items");if(loseAck)throw new java.io.IOException("lost ack");
    JSONArray results=new JSONArray();
    for(JSONObject ack:lastAcks.rows){
@@ -154,6 +159,7 @@ public class PhotoRejectionTest {
   }
   byte[] photo(String u)throws Exception{
    downloads++;
+   if(downloading!=null){downloading.countDown();if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("actor did not make progress");}
    if(checkPhotoOrigin)return checkedPhoto(u);
    if(transferFailure)throw new java.io.IOException("connection reset");
    if(networkFailure||permanentSource)throw new PhotoException("photo source",permanentSource);
@@ -162,6 +168,19 @@ public class PhotoRejectionTest {
  }
  Store store=new Store();PlatformClient client=new PlatformClient();Algorithms algorithms=new Algorithms();TerminalFaceEngine engine=new TerminalFaceEngine();
  JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs,pausedSyncProbeAt;String lastPhotoIssue;
+ final JSONObject uiProfile=new JSONObject();
+ final Random jitter=new Random(42);
+ final ExecutorService actor=Executors.newSingleThreadExecutor(),personnel=Executors.newSingleThreadExecutor();
+ boolean signingIn,changingLicense,personnelInFlight;
+ volatile boolean matchPending;
+ long networkEpoch,lastPersonnelBatchMs,personnelRetryAt;
+ int personnelFailures;
+ String lastSyncError="";
+ boolean markLoginExpired(Throwable e){return false;}
+ boolean ready(){return ready;}
+ boolean libraryReady(){return engine.ready();}
+ boolean exitingSession(){return !"ACTIVE".equals(session.optString("state"));}
+ boolean hasCurrentNetwork(long epoch){return networkEpoch==epoch;}
  void emit(String s){}String safe(Throwable e){return e.getMessage();}
  __METHODS__
  static JSONObject task(long id,String revision,String hash,String op){return new JSONObject().put("taskId",id).put("userId",7L).put("receipt","receipt").put("grantGeneration",id).put("targetHash",hash).put("photoRevision",revision).put("operation",op).put("photoUrl","photo");}
@@ -234,7 +253,42 @@ public class PhotoRejectionTest {
         "photo work did not resume after recovery");
   SystemClock.now=0;
  }
+ void concurrentSync(String mode)throws Exception{
+  session.put("state","ACTIVE");
+  uiProfile.put("verificationDuringSync",true);
+  engine.bad=false;
+  client.downloading=new CountDownLatch(1);client.release=new CountDownLatch(1);
+  client.transferFailure="failed-photo".equals(mode);
+  set(photoTask(1,"first"),photoTask(2,"second"));
+  try{
+   actor.submit(()->{syncPeople(false);return null;}).get(2,TimeUnit.SECONDS);
+   check(client.downloading.await(2,TimeUnit.SECONDS),"background download did not start");
+   actor.submit(()->{
+    check(ready&&personnelInFlight,"concurrent verification disabled");
+    syncPeople(false);
+    if("match".equals(mode))matchPending=true;
+    if("network".equals(mode)){networkEpoch++;ready=false;}
+    if("logout".equals(mode)){session=new JSONObject().put("state","PAUSING");ready=false;}
+    if("revoked".equals(mode))uiProfile.put("verificationDuringSync",false);
+    return null;
+   }).get(2,TimeUnit.SECONDS);
+   client.release.countDown();
+   personnel.submit(()->{}).get(3,TimeUnit.SECONDS);
+   actor.submit(()->{}).get(2,TimeUnit.SECONDS);
+   check(!personnelInFlight&&client.pages==1,"overlapping personnel batches");
+   if("match".equals(mode)){
+    check(ready&&engine.faces.equals(Collections.singleton(1L))&&client.ackCalls==1&&client.downloads==1,"match should yield after the active photo");
+   }else if("failed-photo".equals(mode)){
+    check(ready&&personnelRetryAt>0&&client.ackCalls==1&&engine.faces.isEmpty(),"one bad photo blocked unrelated verification");
+   }else if("bulk".equals(mode)){
+    check(ready&&engine.faces.size()==2&&client.ackCalls==1&&client.downloads==2,"unnecessary single-item network pages");
+   }else{
+    check(engine.faces.isEmpty()&&client.ackCalls==0,"expired owner mutated local faces or submitted a failure");
+   }
+  }finally{client.release.countDown();actor.shutdownNow();personnel.shutdownNow();}
+ }
  public static void main(String[] args)throws Exception{
+  for(String mode:new String[]{"match","bulk","network","logout","revoked","failed-photo"})new PhotoRejectionTest().concurrentSync(mode);
   new NativeDelete().test();
   for(String operation:new String[]{"delete","push"})for(String failure:new String[]{"code","exception","linkage"})
    new NativeUpdate().test(operation+"-"+failure);

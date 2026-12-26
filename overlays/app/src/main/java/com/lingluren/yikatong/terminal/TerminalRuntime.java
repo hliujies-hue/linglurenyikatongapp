@@ -40,6 +40,11 @@ public final class TerminalRuntime {
     private final TerminalAlgorithmQueue algorithms=new TerminalAlgorithmQueue();
     private final TerminalAttemptGate gate=new TerminalAttemptGate();
     private final ScheduledExecutorService actor=Executors.newSingleThreadScheduledExecutor();
+    // Single-flight personnel transport. Only the actor starts/finishes a batch.
+    private final java.util.concurrent.ExecutorService personnel=Executors.newSingleThreadExecutor();
+    private boolean personnelInFlight;
+    private long personnelRetryAt;
+    private int personnelFailures;
     // A slow report must not enqueue unbounded work when the operator changes pages.
     private final java.util.concurrent.ExecutorService reads=new java.util.concurrent.ThreadPoolExecutor(
         1,1,0,TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<Runnable>(4));
@@ -218,7 +223,8 @@ public final class TerminalRuntime {
     private volatile boolean rosterReady;
     private volatile String syncStep="尚未开始同步";
     private long syncStepSince=SystemClock.elapsedRealtime();
-    private long lastSyncRequestMs,lastPersonnelBatchMs,lastPersonnelAckMs;
+    private long lastSyncRequestMs,lastPersonnelBatchMs;
+    private volatile long lastPersonnelAckMs;
     private void syncStep(String value){if(!value.equals(syncStep)){syncStep=value;syncStepSince=SystemClock.elapsedRealtime();}}
     private volatile long lastHeartbeat,lastHeartbeatWall,pendingEvents;
     private volatile TerminalPlatformClock platformClock;
@@ -618,9 +624,55 @@ public final class TerminalRuntime {
         }
         return true;
     }
+    private boolean canSyncWhileVerifying(){
+        return uiProfile.optBoolean("verificationDuringSync")&&ready()&&!signingIn&&!changingLicense&&!exitingSession();
+    }
     private void syncPeople(boolean cleanupOnly) throws Exception {
+        if(personnelInFlight)return;
         long started=SystemClock.elapsedRealtime();
-        try{syncPeopleBatch(cleanupOnly);}finally{lastPersonnelBatchMs=SystemClock.elapsedRealtime()-started;}
+        if(cleanupOnly||!canSyncWhileVerifying()){
+            try{syncPeopleBatch(cleanupOnly);}finally{lastPersonnelBatchMs=SystemClock.elapsedRealtime()-started;}
+            return;
+        }
+        if(matchPending||started<personnelRetryAt)return;
+        final JSONObject owner=session;
+        final JSONObject snapshot=new JSONObject(owner.toString());
+        final PlatformClient api=client;
+        final long network=networkEpoch;
+        final String mode=syncMode();
+        final TerminalSyncSchedule.Access access=new TerminalSyncSchedule.Access(actor,
+            ()->owner==session&&api==client&&network==networkEpoch&&hasCurrentNetwork(network)&&canSyncWhileVerifying(),
+            ()->matchPending);
+        personnelInFlight=true;
+        personnel.execute(()->{
+            Throwable failure=null;
+            try{
+                syncPeopleBatch(false,api,snapshot,mode,access);
+            }catch(Exception|LinkageError e){failure=e;}
+            final Throwable issue=failure;
+            actor.execute(()->{
+                personnelInFlight=false;
+                long now=SystemClock.elapsedRealtime();
+                lastPersonnelBatchMs=now-started;
+                if(owner!=session||api!=client||network!=networkEpoch||issue instanceof TerminalSyncSchedule.Expired){
+                    personnelFailures=0;personnelRetryAt=0;
+                    return;
+                }
+                if(issue==null){personnelFailures=0;personnelRetryAt=0;return;}
+                if(markLoginExpired(issue))return;
+                // A slow photo or a busy personnel API must not expire the
+                // separate live heartbeat. SDK, journal and protocol errors
+                // still require recovery before the next verification.
+                boolean transientFailure=issue instanceof PlatformClient.ApiException
+                    ? ((PlatformClient.ApiException)issue).status==429||((PlatformClient.ApiException)issue).status==503
+                    : issue instanceof java.io.IOException;
+                if(!transientFailure||!libraryReady())ready=false;
+                personnelFailures=Math.min(8,personnelFailures+1);
+                personnelRetryAt=now+TerminalSyncSchedule.delay(true,personnelFailures,jitter.nextInt(5000),mode);
+                lastSyncError=safe(issue);
+                emit((ready()?"已同步人员可联网核验，其他人员稍后重试":"人员同步暂未完成，核验已暂停")+"。"+lastSyncError);
+            });
+        });
     }
     private String photoRevision(JSONObject task) throws Exception {
         String revision=task.optString("photoRevision","");
@@ -637,7 +689,10 @@ public final class TerminalRuntime {
         emit("正在同步人员信息…");
     }
     private void syncPeopleBatch(boolean cleanupOnly) throws Exception {
-        String requestedMode=syncMode();
+        syncPeopleBatch(cleanupOnly,client,session,syncMode(),null);
+    }
+    private void syncPeopleBatch(boolean cleanupOnly,PlatformClient client,JSONObject session,
+                                 String requestedMode,TerminalSyncSchedule.Access access) throws Exception {
         int requestedLimit=TerminalSyncSchedule.batchLimit(requestedMode);
         JSONObject request=TerminalProtocol.ref(session).put("pageSize",requestedLimit);
         if(cleanupOnly)request.put("cleanupOnly",true);
@@ -645,17 +700,20 @@ public final class TerminalRuntime {
         JSONArray tasks=batch.getJSONArray("items");
         String mode=batch.optString("syncMode",requestedMode);
         boolean paused="PAUSE_NEW".equals(mode)&&"ACTIVE".equals(session.optString("state"));
-        if(tasks.length()>0){
-            ready=false;
-            pausedSyncProbeAt=0;
-        }else if(cleanupOnly){
-            ready=false;
-        }else if(paused){
-            pausedSyncProbeAt=SystemClock.elapsedRealtime()+TerminalSyncSchedule.PAUSED_EMPTY_PROBE_MILLIS;
-        }else{
-            pendingPeople=false;
-            pausedSyncProbeAt=0;
-        }
+        TerminalSyncSchedule.local(access,()->{
+            if(tasks.length()>0){
+                if(access==null)ready=false;
+                pausedSyncProbeAt=0;
+            }else if(cleanupOnly){
+                ready=false;
+            }else if(paused){
+                pausedSyncProbeAt=SystemClock.elapsedRealtime()+TerminalSyncSchedule.PAUSED_EMPTY_PROBE_MILLIS;
+            }else{
+                pendingPeople=false;
+                pausedSyncProbeAt=0;
+            }
+            return null;
+        });
         long batchStarted=SystemClock.elapsedRealtime();
         JSONArray receipts=new JSONArray();Exception failure=null;
         PlatformClient.PhotoDeferredException deferred=null;
@@ -666,19 +724,20 @@ public final class TerminalRuntime {
             String op=task.getString("operation");
             // An older platform may ignore cleanupOnly on the request.
             if((cleanupOnly||(deferred!=null&&deferred.pauseDownloads))&&!"DELETE".equals(op)&&!"DISCARD".equals(op))continue;
-            emit("正在同步人员，本批第"+(i+1)+"项；本地已保存特征："+store.faces());
+            if(access==null)emit("正在同步人员，本批第"+(i+1)+"项；本地已保存特征："+store.faces());
+            else if(i>0&&access.shouldYield()&&"UPSERT".equals(op))break;
             JSONObject ack=TerminalProtocol.ref(session);
             long taskId=task.getLong("taskId");
             ack.put("taskId",taskId).put("receipt",task.getString("receipt")).put("targetHash",task.getString("targetHash")).put("grantGeneration",task.getLong("grantGeneration"));
             try {
                 long user=task.getLong("userId");
                 if("UPSERT".equals(op)){
-                    String rejected=store.rejectedPhoto(session.getString("origin"),user,photoRevision(task));
+                    String rejected=TerminalSyncSchedule.local(access,()->store.rejectedPhoto(session.getString("origin"),user,photoRevision(task)));
                     if(!rejected.isEmpty()&&!PlatformClient.legacyPhotoSourceFailure(rejected)){
-                        rejectPhoto(task,ack,rejected);receipts.put(ack);continue;
+                        TerminalSyncSchedule.local(access,()->{rejectPhoto(task,ack,rejected);return null;});receipts.put(ack);continue;
                     }
                     String hash=task.getString("targetHash");
-                    if(!algorithms.call(()->engine.reuse(store,user,hash))){
+                    if(!TerminalSyncSchedule.local(access,()->algorithms.call(()->engine.reuse(store,user,hash)))){
                         byte[] photo;
                         try {photo=client.photo(task.getString("photoUrl"));}
                         catch(PlatformClient.PhotoFileUnavailableException e){
@@ -698,17 +757,23 @@ public final class TerminalRuntime {
                             if(e instanceof PlatformClient.PhotoException&&((PlatformClient.PhotoException)e).rejected)throw e;
                             ack.put("applied",false).put("error",safe(e));
                             receipts.put(ack);photoFailures.put(taskId,e);
-                            emit("人员照片暂未下载："+task.optString("personName","待核对人员")+"；"+safe(e)+"\n本项保留失败回执，继续本批其他任务，未达到就绪条件前不放行");
+                            if(access==null)emit("人员照片暂未下载："+task.optString("personName","待核对人员")+"；"+safe(e)+"\n本项保留失败回执，继续本批其他任务，未达到就绪条件前不放行");
                             continue;
                         }
-                        algorithms.call(()->{engine.upsert(store,user,hash,photo);return null;});
+                        try{
+                            TerminalSyncSchedule.local(access,()->algorithms.call(()->{engine.upsert(store,user,hash,photo);return null;}));
+                        }finally{java.util.Arrays.fill(photo,(byte)0);}
                     }
                 }
-                else if("DELETE".equals(op))algorithms.call(()->{engine.delete(store,user);return null;});
+                else if("DELETE".equals(op))TerminalSyncSchedule.local(access,()->algorithms.call(()->{engine.delete(store,user);return null;}));
                 else if(!"DISCARD".equals(op))throw new IllegalStateException("未知人员同步任务");
                 ack.put("applied",true);
+            }catch(TerminalSyncSchedule.Expired expired){
+                // No negative receipt for an interrupted local operation.
+                break;
             }catch(TerminalFaceEngine.PhotoRejectedException|PlatformClient.PhotoException e){
-                try{rejectPhoto(task,ack,safe(e));}
+                try{TerminalSyncSchedule.local(access,()->{rejectPhoto(task,ack,safe(e));return null;});}
+                catch(TerminalSyncSchedule.Expired expired){break;}
                 catch(Exception removal){ack.put("applied",false).put("error","照片拒绝结果或旧特征清理尚未完成："+safe(removal));receipts.put(ack);failure=removal;break;}
                 receipts.put(ack);continue;
             }catch(Exception e){
@@ -723,7 +788,7 @@ public final class TerminalRuntime {
         if(receipts.length()>0){
             long ackStarted=SystemClock.elapsedRealtime();
             try{
-                JSONArray results=confirmPeople(receipts);
+                JSONArray results=confirmPeople(receipts,client,session);
                 if(results.length()!=receipts.length())throw new IllegalStateException("平台批量回执数量不一致，保留本地特征并重试");
                 for(int i=0;i<results.length();i++){
                     JSONObject result=results.getJSONObject(i);
@@ -736,7 +801,7 @@ public final class TerminalRuntime {
                         &&result.optBoolean("photoFailureRecorded")&&result.optBoolean("retryRequired")){
                         // Still pending. A scheduled per-file retry must not pause healthy
                         // downloads or imply the old template has been removed.
-                        pendingPeople=true;
+                        TerminalSyncSchedule.local(access,()->{pendingPeople=true;return null;});
                     }else if(failure==null){
                         String message=matched?result.optString("message").trim():"";
                         throw new IllegalStateException(message.isEmpty()?"人员任务回执尚未确认，将自动重试":message);
@@ -749,6 +814,9 @@ public final class TerminalRuntime {
         if(deferred!=null)throw deferred;
     }
     private JSONArray confirmPeople(JSONArray receipts) throws Exception {
+        return confirmPeople(receipts,client,session);
+    }
+    private JSONArray confirmPeople(JSONArray receipts,PlatformClient client,JSONObject session) throws Exception {
         try {
             return client.request("/api/terminal/recovery/sync/ack-batch",
                 TerminalProtocol.ref(session).put("items",receipts)).getJSONArray("items");
@@ -914,10 +982,16 @@ public final class TerminalRuntime {
         long previousDeletes=previousOperations==null?0:previousOperations.optLong("delete");
         if((operations!=null&&operations.optLong("delete")>previousDeletes)||result.optLong("pendingReceipts")>uiProfile.optLong("pendingReceipts")){
             pausedSyncProbeAt=0;
+            if(operations!=null&&operations.optLong("delete")>previousDeletes)personnelRetryAt=0;
         }
         nextProfile.put("serverTime",result.optString("serverTime"))
             .put("accountRequiresExit",result.optBoolean("accountRequiresExit"))
             .put("accountBlockedReason",result.optString("accountBlockedReason"));
+        boolean allowBackground=result.optBoolean("productionReady")&&result.optBoolean("verificationDuringSync");
+        boolean queued=result.optLong("pendingSync")>0||result.optLong("pendingPeople")>0||result.optLong("pendingReceipts")>0;
+        nextProfile.put("verificationDuringSync",allowBackground)
+            .put("backgroundPending",allowBackground&&(queued||!result.optBoolean("rosterReady")))
+            .put("deferredSync",result.optBoolean("deferredSync"));
         uiProfile=nextProfile;
         feedback=messages;
         try{store.metadata("feedback",feedback.toString(),true);}
@@ -926,10 +1000,10 @@ public final class TerminalRuntime {
         platformClock=TerminalPlatformClock.fromHeartbeat(result.optString("serverTime"),received);
         lastHeartbeat=received;lastHeartbeatWall=System.currentTimeMillis();
         rosterReady=result.optBoolean("rosterReady");
-        pendingPeople=result.optLong("pendingSync")>0;
+        pendingPeople=queued;
         boolean currentConnection=hasCurrentNetwork(connection);
         readyNetworkEpoch=connection;
-        ready=allowReady&&!restoringRecords&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
+        ready=allowReady&&!restoringRecords&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&(!pendingPeople||allowBackground)&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
         if(!currentConnection&&canValidateRecognitionNetwork())main.post(this::refreshNetwork);
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
@@ -946,10 +1020,11 @@ public final class TerminalRuntime {
         else if(!result.optString("appBlockedReason").isEmpty())stage=result.optString("appBlockedReason");
         else if(!result.optString("accountBlockedReason").isEmpty())stage=result.optString("accountBlockedReason");
         else if(!authorized)stage="平台信息已同步，算法授权未就绪；可查看人员任务和核验记录";
+        else if(ready()&&allowBackground&&(pendingPeople||!rosterReady))stage="已同步人员可联网核验，其他人员"+("PAUSE_NEW".equals(syncMode())?"等待平台恢复下发，撤权与回执继续处理":"正在后台同步");
         else if(!rosterReady&&result.optJSONObject("roster")!=null)stage=result.getJSONObject("roster").optString("message",stage);
         else if(pendingPeople&&"PAUSE_NEW".equals(syncMode()))stage="平台已暂停下发新照片，撤权与回执继续处理；等待管理员恢复人员同步";
         else if(!canValidateRecognitionNetwork())stage=recognitionNetworkBlock();
-        syncStep(!authorized?"平台信息已同步，等待算法授权":ready()?"同步完成":!rosterReady?"等待平台生成人员清单":!engine.ready()?"加载本地特征":pendingPeople?"同步人员及回执":pendingEvents>0?"确认入园记录":"等待平台核验条件确认");
+        syncStep(!authorized?"平台信息已同步，等待算法授权":ready()?(pendingPeople||!rosterReady?"后台同步人员，已同步人员可联网核验":"同步完成"):!rosterReady?"等待平台生成人员清单":!engine.ready()?"加载本地特征":pendingPeople?"同步人员及回执":pendingEvents>0?"确认入园记录":"等待平台核验条件确认");
         emit(stage);
     }
     public boolean exitingSession(){
@@ -959,7 +1034,13 @@ public final class TerminalRuntime {
         return "DRAINING".equals(state)||"PAUSING".equals(state);
     }
     private void tick(){
-        if(!sessionRestoreBlock.isEmpty()||session==null||signingIn||SystemClock.elapsedRealtime()<nextTick)return;
+        if(!sessionRestoreBlock.isEmpty()||session==null||signingIn)return;
+        // The 1 s timer can wake an active scanner before an older idle poll.
+        // Never override a failed request's backoff, exit or receipt recovery.
+        long heartbeatAge=SystemClock.elapsedRealtime()-lastHeartbeat;
+        boolean activeScan=scanning&&ready()&&uiProfile.optBoolean("verificationDuringSync");
+        if(SystemClock.elapsedRealtime()<nextTick&&!(activeScan&&syncFailures==0&&heartbeatAge>=5000))return;
+        if(activeScan&&matchPending&&heartbeatAge<7000)return;
         boolean sdkWork=authorized&&!settingsOpen;
         boolean failed=false;
         String receiptProblem="";
@@ -996,6 +1077,10 @@ public final class TerminalRuntime {
                 emit("正在确认入园记录，剩余 "+pendingEvents+" 条");
                 return;
             }
+            if(personnelInFlight&&exitingSession()){
+                emit("等待本批人员同步结束后继续原账号退出");
+                return;
+            }
             if("DRAINING".equals(state)){
                 if(sdkWork&&!hasReview()&&pendingEvents==0&&engine.loading()&&!modelFailed&&!algorithms.stalled()&&SystemClock.elapsedRealtime()<nextDrainReleaseProbe&&!prepare())return;
                 finishDrain();return;
@@ -1017,12 +1102,20 @@ public final class TerminalRuntime {
                 return;
             }
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
-            if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(false);}
+            if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
             if(!sdkWork)return;
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
-            if(syncWorkDue(SystemClock.elapsedRealtime())){syncStep("下载人员并确认回执");syncPeople(false);}
-            syncStep("获取平台核验条件");if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready))heartbeat(true);
-            try{cleanupConfirmedRecords();lastSyncError="";}
+            boolean requested=syncWorkDue(SystemClock.elapsedRealtime());
+            if(requested){syncStep("下载人员并确认回执");syncPeople(false);}
+            syncStep("获取平台核验条件");
+            if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready)){
+                heartbeat(true);
+                // A staff photo correction can arrive during an idle period.
+                // Start its first page now, without waiting a second poll.
+                if(!requested&&ready()&&uiProfile.optBoolean("verificationDuringSync")&&syncWorkDue(SystemClock.elapsedRealtime()))
+                    syncPeople(false);
+            }
+            try{cleanupConfirmedRecords();if(personnelFailures==0)lastSyncError="";}
             catch(RuntimeException maintenanceError){
                 lastSyncError="本机历史记录整理未完成，原记录已保留："+safe(maintenanceError);
             }
