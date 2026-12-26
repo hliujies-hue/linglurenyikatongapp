@@ -42,7 +42,8 @@ class ScanResultFlowTest {
     final TerminalAttemptGate gate=new TerminalAttemptGate();
     boolean scanning,ready=true,review,newRoundPending;
     long viewEpoch,nextTick;
-    String presentedEventId="";
+    String presentedEventId="",presentedSession="";
+    long presentedEpoch=-1,presentedAt;
     void refreshNetwork(){}
     boolean ready(){return ready;}
     boolean hasReview(){return review;}

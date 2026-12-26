@@ -244,6 +244,10 @@ public class ReceiptRecoveryTest {
     int startedPages;
     final Random jitter=new Random(1);
     final AtomicBoolean retryQueued=new AtomicBoolean();
+    final AtomicBoolean frameQueued=new AtomicBoolean();
+    long presentedAt;
+    boolean pendingLiveAck;
+    boolean waitingForDecision(){return pendingLiveAck;}
     final Engine engine=new Engine();
     final Algorithms algorithms=new Algorithms();
     final Presence presence=new Presence();
@@ -379,6 +383,20 @@ public class ReceiptRecoveryTest {
         restarted.actor.submit(()->{}).get();
         check(!restarted.hasSession&&client.releaseCalls==1&&restarted.prepareCalls==1,"reviewed original session failed to exit without staff login/SDK");
         restarted.actor.shutdownNow();runtime.actor.shutdownNow();
+
+        // Journal polling must not race the bounded retry for a shown decision.
+        Store heldStore=new Store();PlatformClient heldClient=new PlatformClient();
+        ReceiptRecoveryTest held=new ReceiptRecoveryTest(heldClient,heldStore);
+        try{
+            heldStore.saved=PlatformClient.response(heldStore.event,"original-receipt","PASS");
+            held.latestOutcome=heldStore.saved;held.pendingEvents=1;held.pendingLiveAck=true;
+            held.presentedAt=SystemClock.now;heldClient.loseAck=true;
+            held.tick();
+            check(heldClient.eventAcks==0&&held.pendingEvents==1,"ordinary journal raced fast ACK");
+            held.presentedAt-=6000;
+            held.tick();
+            check(heldClient.eventAcks==1&&held.pendingEvents==1&&!held.ready,"outage never returned to journal recovery");
+        }finally{held.actor.shutdownNow();}
 
         // A transient ACK failure should not wait for the ordinary 15–20 second poll.
         Store quickStore=new Store();PlatformClient quickClient=new PlatformClient();

@@ -23,7 +23,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Runtime actor owns sessions/network/journal; algorithm queue alone owns native SDK calls. */
 public final class TerminalRuntime {
-    public interface Listener { void status(String text,boolean ready,boolean hasSession); boolean result(String text,String speech,boolean open,String type); void communication(String text); void diagnostics(String text); }
+    public interface Listener {
+        void status(String text,boolean ready,boolean hasSession);
+        boolean result(String text,String speech,boolean open,String type);
+        void communication(String text);
+        void diagnostics(String text);
+        default boolean canPromptRepeat(){return true;}
+    }
     public interface Done { void done(String error); }
     public interface RecordBackupDone { void done(String error,int incomplete); }
     public interface Stats { void done(JSONObject data,String error); }
@@ -232,7 +238,8 @@ public final class TerminalRuntime {
     private long lastLoadNotice;
     private volatile String overview="平台信息：等待同步";
     private String lastPhotoIssue="";
-    private volatile long lastGuidance,lastDiagnostics;
+    private long lastDiagnostics;
+    private String lastFrameHint="";
     private volatile String lastStatus="正在恢复设备状态";
     private volatile JSONObject session;
     private volatile JSONObject feedback=new JSONObject();
@@ -473,8 +480,22 @@ public final class TerminalRuntime {
     public boolean ready(){return !restoringRecords&&libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     public boolean waitingForDecision(){
-        return !restoringRecords&&scanning&&frameQueued.get()&&pendingEvents>0&&ready&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
-            &&!loginExpired&&!settingsOpen&&!algorithms.stalled()&&appBlockedReason().isEmpty();
+        if(restoringRecords||!scanning||pendingEvents!=1||!ready||networkIdentity==null||readyNetworkEpoch!=networkEpoch
+            ||loginExpired||settingsOpen||algorithms.stalled()||!appBlockedReason().isEmpty())return false;
+        if(frameQueued.get())return true;
+        // Keep only the current live preview while its displayed decision waits
+        // for ACK. ready(), frame() and canRescan() still require zero pending.
+        JSONObject outcome=latestOutcome,current=session;
+        String eventId=presentedEventId;
+        long now=SystemClock.elapsedRealtime();
+        return presentedEpoch==viewEpoch&&!eventId.isEmpty()&&eventId.equals(outcome.optString("eventId"))
+            &&outcome.optBoolean("persisted")&&!outcome.optBoolean("confirmed")&&outcome.optLong("sequence")>0
+            &&(!hasReview()||eventId.equals(reviewOutcome.optString("eventId")))
+            &&activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS&&verifyModes().allows(activeMode)
+            &&!signingIn&&!changingLicense&&current!=null&&"ACTIVE".equals(current.optString("state"))
+            &&presentedSession.equals(current.optString("sessionId"))&&!presentedSession.isEmpty()
+            &&libraryReady()&&platformSynced&&lastHeartbeat>0&&now>=lastHeartbeat&&now-lastHeartbeat<30000
+            &&hasCurrentNetwork(readyNetworkEpoch);
     }
     public void foreground(){
         refreshNetwork();
@@ -541,7 +562,7 @@ public final class TerminalRuntime {
         long epoch=viewEpoch;
         algorithms.offer(()->{
             if(epoch!=viewEpoch||!canRescan())return;
-            gate.reset();lastGuidance=0;showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
+            gate.reset();lastFrameHint="";showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
         });
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
@@ -1041,6 +1062,9 @@ public final class TerminalRuntime {
         boolean activeScan=scanning&&ready()&&uiProfile.optBoolean("verificationDuringSync");
         if(SystemClock.elapsedRealtime()<nextTick&&!(activeScan&&syncFailures==0&&heartbeatAge>=5000))return;
         if(activeScan&&matchPending&&heartbeatAge<7000)return;
+        // Let the bounded, saved-receipt retries run first. A second journal
+        // request competing with them could pause a healthy live preview.
+        if(!frameQueued.get()&&waitingForDecision()&&SystemClock.elapsedRealtime()-presentedAt<6000)return;
         boolean sdkWork=authorized&&!settingsOpen;
         boolean failed=false;
         String receiptProblem="";
@@ -1204,23 +1228,33 @@ public final class TerminalRuntime {
             try{
                 if(!scanning||!ready()||epoch!=viewEpoch||!engine.ready())return;
                 if(rearmUnjournaledAttempt){
-                    gate.reset();
+                    gate.rollbackUnjournaled();
                     rearmUnjournaledAttempt=false;
                 }
                 if(!hasCurrentNetwork(readyNetworkEpoch)){main.post(this::refreshNetwork);return;}
                 TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation);
                 long now=SystemClock.elapsedRealtime();
                 if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
-                if(now-lastDiagnostics>=800){
+                boolean continuous=activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS;
+                String info=!match.present?"请将面部移入取景框":match.failure.startsWith("GUIDE_")?guidance(match.failure):
+                    "NO_MATCH".equals(match.failure)?"本机未匹配到人脸，请正对镜头或检查照片同步进度":
+                    "LIVENESS_FAILED".equals(match.failure)?"活体检测未通过，请本人正对镜头，保持面部无遮挡":
+                    continuous&&gate.samePerson(match.user)?"已核验，请换人或点「同一人重扫」":"已检测到人脸，请正对镜头保持稳定";
+                if(!info.equals(lastFrameHint)||now-lastDiagnostics>=800){
+                    lastFrameHint=info;
                     lastDiagnostics=now;
-                    String info=!match.present?"请将面部移入取景框":match.failure.startsWith("GUIDE_")?
-                        guidance(match.failure):gate.waitingForChange()&&activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS?
-                        "请上一位离开取景框。需要复扫时，点击「重新核验」":"请正对镜头，保持面部无遮挡";
                     main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics(info);});
                 }
                 if(!match.present){gate.absent(now);return;}
                 if(match.failure.startsWith("GUIDE_")){gate.observing();return;}
-                if(!gate.decision(match.user,match.failure,now))return;
+                if(!gate.decision(match.user,match.failure,now)){
+                    if(continuous&&gate.repeatPending())main.post(()->{
+                        Listener l=listener;
+                        if(l!=null&&scanning&&epoch==viewEpoch&&ready()&&!hasReview()&&!matchPending
+                            &&l.canPromptRepeat()&&gate.claimRepeat())l.diagnostics("人员重复扫描");
+                    });
+                    return;
+                }
                 matchPending=true;
                 if(activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS)
                     showResult(epoch,"正在核验，请稍候","",false,"guidance");
@@ -1239,7 +1273,8 @@ public final class TerminalRuntime {
     // still be reviewed, but it must not announce a pass to the next visitor.
     private static final long LIVE_RESULT_WINDOW_MS=6000;
     // Both watchdogs and presentation run on main. A slow ACK is not a missing decision.
-    private String presentedEventId="";
+    private volatile String presentedEventId="",presentedSession="";
+    private volatile long presentedEpoch=-1,presentedAt;
     private void watchDecision(long epoch,long matchedAt,String eventId){
         main.postDelayed(()->{
             Listener view=listener;
@@ -1261,9 +1296,9 @@ public final class TerminalRuntime {
             long delay=error.retryAfterMillis;
             if(error.status!=503||!error.verificationNotStarted||delay!=1000
                 ||SystemClock.elapsedRealtime()-matchedAt>3000||epoch!=viewEpoch
-                ||!waitingForDecision()||!hasCurrentNetwork(connection))throw error;
+                ||!frameQueued.get()||!waitingForDecision()||!hasCurrentNetwork(connection))throw error;
             TimeUnit.MILLISECONDS.sleep(delay+jitter.nextInt(251));
-            if(epoch!=viewEpoch||!waitingForDecision()||!hasCurrentNetwork(connection)
+            if(epoch!=viewEpoch||!frameQueued.get()||!waitingForDecision()||!hasCurrentNetwork(connection)
                 ||SystemClock.elapsedRealtime()-matchedAt>=LIVE_RESULT_WINDOW_MS
                 ||!event.optString("eventId").equals(reviewOutcome.optString("eventId")))throw error;
             return client.request("/api/terminal/verify",event);
@@ -1376,6 +1411,9 @@ public final class TerminalRuntime {
             boolean shown=view!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(connection))
                 &&view.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);
             if(shown){
+                presentedEpoch=epoch;
+                presentedAt=SystemClock.elapsedRealtime();
+                presentedSession=event.optString("sessionId");
                 presentedEventId=event.optString("eventId");
                 actor.execute(()->{try{
                     store.clearReview(event.optString("sessionId"),event.optString("eventId"));
@@ -1446,6 +1484,7 @@ public final class TerminalRuntime {
     }
     public JSONObject outcome(){try{return new JSONObject(latestOutcome.toString());}catch(Exception e){return new JSONObject();}}
     public boolean voiceAllowed(){return feedback.optBoolean("voiceEnabled",true);}
+    public JSONObject feedbackMessage(String key){JSONObject messages=feedback.optJSONObject("messages");return messages==null?null:messages.optJSONObject(key);}
     private void cleanupConfirmedRecords(){
         TerminalPlatformClock clock=platformClock;
         if(clock!=null)store.cleanup(clock.at(SystemClock.elapsedRealtime()));

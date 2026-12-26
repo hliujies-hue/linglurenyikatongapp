@@ -23,7 +23,21 @@ class WeakNetworkTest {
         }
     }
     static void check(boolean good,String why){if(!good)throw new AssertionError(why);}
-    record JSONObject(String id){String optString(String key){return id;}}
+    record JSONObject(String id){
+        String optString(String key){return key.equals("state")?"ACTIVE":id;}
+        boolean optBoolean(String key){return key.equals("persisted")&&id.equals("one");}
+        long optLong(String key){return id.equals("one")?1:0;}
+    }
+    static class TerminalAppPolicy {
+        enum VerifyMode { SINGLE,CONTINUOUS; boolean allows(VerifyMode next){return this==next;} }
+    }
+    TerminalAppPolicy.VerifyMode activeMode=TerminalAppPolicy.VerifyMode.CONTINUOUS,allowed=activeMode;
+    TerminalAppPolicy.VerifyMode verifyModes(){return allowed;}
+    boolean signingIn,changingLicense,platformSynced=true,sdk=true;
+    JSONObject latestOutcome=new JSONObject("one"),session=new JSONObject("session1");
+    boolean hasReview(){return reviewOutcome!=null;}
+    boolean libraryReady(){return sdk;}
+    long lastHeartbeat=1;
     static class PlatformClient {
         static class ApiException extends Exception {
             static final int LOCAL_BUSY=-1;
@@ -98,6 +112,36 @@ class WeakNetworkTest {
     }
     public static void main(String[] args)throws Exception{
         for(int i=0;i<=12;i++)attempt(i);
+        for(int i=0;i<=18;i++){
+            WeakNetworkTest t=new WeakNetworkTest();SystemClock.now=800;
+            t.frameQueued.set(false);
+            t.presentedEpoch=t.viewEpoch;t.presentedSession="session1";t.presentedEventId="one";
+            check(t.waitingForDecision(),"saved result lost preview before review clear");
+            t.reviewOutcome=null;
+            check(t.waitingForDecision(),"saved result lost preview after review clear");
+            switch(i){
+                case 0:t.activeMode=TerminalAppPolicy.VerifyMode.SINGLE;break;
+                case 1:t.allowed=TerminalAppPolicy.VerifyMode.SINGLE;break;
+                case 2:t.viewEpoch++;break;
+                case 3:t.scanning=false;break;
+                case 4:t.networkEpoch++;break;
+                case 5:t.connected=false;break;
+                case 6:t.loginExpired=true;break;
+                case 7:t.signingIn=true;break;
+                case 8:t.session=new JSONObject("session2");break;
+                case 9:t.sdk=false;break;
+                case 10:t.settingsOpen=true;break;
+                case 11:t.restoringRecords=true;break;
+                case 12:t.pendingEvents=2;break;
+                case 13:t.reviewOutcome=new JSONObject("two");break;
+                case 14:t.presentedEventId="";break;
+                case 15:t.latestOutcome=new JSONObject("other");break;
+                case 16:t.platformSynced=false;break;
+                case 17:SystemClock.now=30001;break;
+                case 18:t.pendingEvents=0;break;
+            }
+            check(!t.waitingForDecision(),"kept stale ACK preview "+i);
+        }
         WeakNetworkTest restoring=new WeakNetworkTest();restoring.restoringRecords=true;
         try{restoring.verifyLive(1,1,0,restoring.reviewOutcome);throw new AssertionError("live call during restore");}
         catch(IllegalStateException expected){check(restoring.client.calls==0,"submitted event after restore reservation");}

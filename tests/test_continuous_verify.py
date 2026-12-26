@@ -20,6 +20,8 @@ methods = "".join([
     section(runtime, "    public void frame(", "    private void recognitionTimedOut("),
     section(runtime, "    public boolean canRescan(", "    private void connect("),
     section(runtime, "    private static String guidance(", "    private void localFeedback("),
+    section(activity, "    @Override public boolean canPromptRepeat(", "    private void refreshScanIndicator("),
+    section(activity, "    private void showRepeatedScan(", "    private void voiceSample("),
     section(activity, "    private void updateRescanButton(", "    private boolean syncPage,"),
     section(activity, "    private void updateScanReadiness(", "    @Override public void communication("),
     section(activity, "    @Override public boolean result(", "    private void renderResult("),
@@ -36,13 +38,17 @@ class ContinuousTest {
         int visibility=GONE; String text=""; boolean enabled;
         void setVisibility(int v){visibility=v;}
         void setText(String t){text=t;}
+        void setTextColor(int color){}
         void setEnabled(boolean value){enabled=value;}
         void setBackgroundColor(int color){}
         void setSymbol(String icon,int color){}
         void stop(){}
     }
     static final class Color { static final int WHITE=-1; }
-    static final class JSONObject { String optString(String key){return "";} }
+    static final class JSONObject {
+        String optString(String key){return "";}
+        String optString(String key,String fallback){return fallback;}
+    }
     static final class TerminalMessages {static String friendly(String v){return v;}}
     static final class SystemClock {static long now;static long elapsedRealtime(){return now;}}
     static final class TerminalFaceEngine {
@@ -73,13 +79,21 @@ class ContinuousTest {
     final Handler main=new Handler(),actor=new Handler();
     final Algorithms algorithms=new Algorithms();
     final ContinuousTest runtime=this;
-    interface Listener {void diagnostics(String s);}
-    final Listener listener=this::diagnostics;
+    interface Listener {void diagnostics(String s); boolean canPromptRepeat();}
+    final Listener listener=new Listener(){
+        public void diagnostics(String s){ContinuousTest.this.diagnostics(s);}
+        public boolean canPromptRepeat(){return ContinuousTest.this.canPromptRepeat();}
+    };
     final View resultView=new View(),diagnosticView=new View(),startButton=new View(),rescanButton=new View(),
         liveIcon=new View(),liveTitle=new View(),liveBanner=new View(),camera=new View(),cameraPreview=new View();
+    boolean repeatVisible;
     Runnable clearLiveResult;
     VerifyMode activeMode=VerifyMode.CONTINUOUS,scanMode=activeMode,allowed=VerifyMode.CHOOSE;
-    long lastDiagnostics,lastGuidance,readyNetworkEpoch,viewEpoch;
+    long lastDiagnostics,readyNetworkEpoch,viewEpoch;
+    String lastFrameHint="";
+    String speechUtterance="";
+    boolean ackInFlight;
+    int repeatCount;
     boolean waitingForLiveReceipt,matchPending,review,destroyed,rearmUnjournaledAttempt;
     boolean foreground=true,scanPage=true,scanning=true,authorized=true,ready=true;
     int pageResults,speeches;
@@ -89,12 +103,14 @@ class ContinuousTest {
     boolean libraryReady(){return true;}
     boolean hasCurrentNetwork(long connection){return true;}
     boolean loginExpired(){return false;}
-    boolean waitingForDecision(){return false;}
+    boolean waitingForDecision(){return ackInFlight;}
     boolean localVoice(){return true;}
     boolean voiceAllowed(){return true;}
-    void speakResult(String text){speeches++;}
+    void speakResult(String text){if(text.equals("人员重复扫描"))repeatCount++;else speeches++;}
     void stopSpeech(){}
     void updateStaffNotice(){}
+    void refreshScanIndicator(){}
+    JSONObject feedbackMessage(String key){check(key.equals("repeat"),"wrong repeat feedback");return null;}
     void setScanState(ScanState s){scanState=s;clearContinuousFeedback();}
     VerifyMode verifyModes(){return allowed;}
     JSONObject outcome(){return new JSONObject();}
@@ -121,11 +137,18 @@ class ContinuousTest {
         check(!rescanButton.enabled,"rescan available while waiting for actor");
         rescanCurrent();deliver();
         check(pageResults==0&&speeches==1&&liveBanner.visibility==0&&liveTitle.text.equals("核验通过"),"inline pass");
+        ready=false;ackInFlight=true;review=false;
+        updateScanReadiness("记录等待确认",false);
         main.timer.run();sample(2,2200);sample(2,2600);rescanCurrent();
+        check(scanState==ScanState.RUNNING&&journal.size()==1,"saved ACK paused the camera or started another event");
         check(waitingForLiveReceipt&&!rescanButton.enabled&&actor.queued==null,"early second verification");
+        ready=true;ackInFlight=false;
         ack();
         check(!waitingForLiveReceipt&&resultView.text.contains("下一位")&&rescanButton.enabled,"slow ACK did not restore UI");
-        sample(1,3200);sample(1,3600);check(actor.queued==null,"timer or early tap reset the gate");
+        speechUtterance="previous";sample(1,3000);sample(1,3300);sample(1,3600);
+        check(repeatCount==0,"interrupted previous speech");
+        speechUtterance="";sample(1,3650);sample(1,3700);
+        check(actor.queued==null&&repeatCount==1,"timer reset gate or repeat was not announced exactly once");
         sample(2,3800);sample(2,4000);deliver();ack();
         Runnable last=main.timer;
         sample(1,4300);sample(1,4500);
@@ -134,11 +157,17 @@ class ContinuousTest {
         check(liveBanner.visibility==View.VISIBLE&&journal.equals(List.of(1L,2L,1L)),"stale timer, A-B-A");
         rescanCurrent();sample(1,5000);sample(1,5200);deliver();ack();
         check(journal.equals(List.of(1L,2L,1L,1L)),"manual same-person recheck");
-        sample(0,5600);sample(0,7100);sample(-1,7200);sample(-1,7500);sample(-1,7800);deliver();ack();
-        check(liveTitle.text.equals("人员不存在")&&pageResults==0,"no-match inline");
+        main.timer.run();sample(1,5500);sample(1,5800);sample(1,6100);sample(1,6400);
+        check(repeatCount==2&&actor.queued==null,"manual rescan did not re-enable repeat reminder");
+        sample(-1,6500);
+        check(diagnosticView.text.contains("照片同步")&&actor.queued==null,"unknown guidance delayed");
+        sample(-1,6800);sample(-1,7100);deliver();ack();
+        check(liveTitle.text.equals("未匹配到会员")&&pageResults==0,"no-match inline");
         main.timer.run();sample(-1,8000);sample(-1,8400);sample(-1,8900);
         check(actor.queued==null&&journal.size()==5,"unknown duplicated");
-        ready=false;updateScanReadiness("离线",false);sample(3,9100);sample(3,9400);
+        sample(1,8910);sample(1,9120);sample(1,9510);
+        check(actor.queued==null&&repeatCount==2,"A-unknown-A created a new event or announcement");
+        ready=false;updateScanReadiness("离线",false);sample(3,9700);sample(3,10000);
         check(actor.queued==null&&scanState==ScanState.UNAVAILABLE&&!rescanButton.enabled,"offline");
         ready=true;updateScanReadiness("",true);
         check(scanState==ScanState.PAUSED,"reconnect auto-opened camera");
