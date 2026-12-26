@@ -1402,12 +1402,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }else if(!runtime.ready()){
             text="等待平台确认";
         }else{
-            JSONObject info=runtime.uiProfile();
-            long people=info.optLong("pendingPeople");
-            text="连续核验中";
-            if(info.optBoolean("backgroundPending")){
-                text+=people>0?" · 后台同步 "+people+" 人":" · 后台同步中";
-            }else text+=" · 在线";
+            text="连续核验中 · 在线";
         }
         scanIndicator.setText(text);
         scanIndicator.setBackgroundColor(color);

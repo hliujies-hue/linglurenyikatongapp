@@ -1011,7 +1011,6 @@ public final class TerminalRuntime {
         boolean allowBackground=result.optBoolean("productionReady")&&result.optBoolean("verificationDuringSync");
         boolean queued=result.optLong("pendingSync")>0||result.optLong("pendingPeople")>0||result.optLong("pendingReceipts")>0;
         nextProfile.put("verificationDuringSync",allowBackground)
-            .put("backgroundPending",allowBackground&&(queued||!result.optBoolean("rosterReady")))
             .put("deferredSync",result.optBoolean("deferredSync"));
         uiProfile=nextProfile;
         feedback=messages;
@@ -1128,7 +1127,14 @@ public final class TerminalRuntime {
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
             if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
             if(!sdkWork)return;
+            boolean restoringLibrary=!libraryReady()||!session.optBoolean("resetDone");
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
+            // Recheck the freshly restored library before requesting photos.
+            // Only a fresh positive platform response can unlock background mode.
+            if(restoringLibrary&&pendingPeople&&pendingEvents==0){
+                syncStep("获取平台核验条件");
+                heartbeat(true);
+            }
             boolean requested=syncWorkDue(SystemClock.elapsedRealtime());
             if(requested){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");

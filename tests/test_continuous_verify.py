@@ -16,6 +16,13 @@ def section(source, start, end):
     return source[source.index(start):source.index(end, source.index(start))]
 
 
+indicator = section(activity, "    private void refreshScanIndicator()", "    private void updateRescanButton()")
+assert "pendingPeople" not in indicator and "后台同步" not in indicator
+assert "连续核验中 · 在线" in indicator and "等待平台确认" in indicator
+startup = section(runtime, "boolean restoringLibrary=", "boolean requested=syncWorkDue")
+assert startup.index("prepare()") < startup.index("heartbeat(true)") and "pendingEvents==0" in startup
+assert "syncPeople(" not in startup
+
 methods = "".join([
     section(runtime, "    public void frame(", "    private void recognitionTimedOut("),
     section(runtime, "    public boolean canRescan(", "    private void connect("),
