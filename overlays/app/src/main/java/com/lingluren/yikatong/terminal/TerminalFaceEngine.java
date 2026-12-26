@@ -151,10 +151,21 @@ public final class TerminalFaceEngine {
         }
     }
     public static final class Match {
-        public final boolean present;public final long user;public final String failure;
-        Match(boolean present,long user,String failure){this.present=present;this.user=user;this.failure=failure;}
+        public final boolean present;public final long user,unknown;public final String failure;
+        Match(boolean present,long user,String failure){this(present,user,failure,0);}
+        Match(boolean present,long user,String failure,long unknown){
+            this.present=present;this.user=user;this.failure=failure;this.unknown=unknown;
+        }
     }
-    public Match identify(TerminalStore store,byte[] nv21,int width,int height,int rotation) {
+    private final TerminalUnknownFrames unknownFrames=new TerminalUnknownFrames((a,b)->
+        search.compare(BDFaceSDKCommon.FeatureType.BDFACE_FEATURE_TYPE_LIVE_PHOTO,a,b,false));
+    private final android.os.Handler expiry=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable clearUnknown=unknownFrames::clear;
+    public void forgetUnknown(){
+        expiry.removeCallbacks(clearUnknown);
+        unknownFrames.clear();
+    }
+    public Match identify(TerminalStore store,byte[] nv21,int width,int height,int rotation,boolean continuous) {
         require();BDFaceImageInstance image=new BDFaceImageInstance(nv21,height,width,BDFaceSDKCommon.BDFaceImageType.BDFACE_IMAGE_TYPE_YUV_NV21,rotation,0);
         try {
             FaceInfo[] faces=detect(image);
@@ -174,12 +185,30 @@ public final class TerminalFaceEngine {
             if(!finite(score)||score<threshold)return new Match(true,0,"LIVENESS_FAILED");
             float minimum=SingleBaseConfig.getBaseConfig().getLiveThreshold();
             if(!finite(minimum)||minimum<=0||minimum>100)throw new IllegalStateException("识别阈值无效");
-            List<? extends Feature> found=search.search(BDFaceSDKCommon.FeatureType.BDFACE_FEATURE_TYPE_LIVE_PHOTO,minimum,1,feature(image,faces[0]),true);
-            if(found==null||found.isEmpty()){diagnostics+=" · 未找到达到识别阈值 "+minimum+" 的人员";return new Match(true,0,"NO_MATCH");}
-            float similarity=found.get(0).getScore();
-            diagnostics+=String.format(java.util.Locale.US," · 匹配：%.2f / %.2f",similarity,minimum);
-            if(!finite(similarity)||similarity<minimum)return new Match(true,0,"NO_MATCH");
-            long user=store.userForFace(found.get(0).getId());diagnostics+=user>0?" · 本地人员已匹配":" · 检索编号未映射到本地人员";return new Match(true,user,user>0?"":"NO_MATCH");
+            byte[] probe=feature(image,faces[0]);
+            try{
+                List<? extends Feature> found=search.search(BDFaceSDKCommon.FeatureType.BDFACE_FEATURE_TYPE_LIVE_PHOTO,minimum,1,probe,true);
+                if(found!=null&&!found.isEmpty()){
+                    float similarity=found.get(0).getScore();
+                    diagnostics+=String.format(java.util.Locale.US," · 匹配：%.2f / %.2f",similarity,minimum);
+                    if(finite(similarity)&&similarity>=minimum){
+                        long user=store.userForFace(found.get(0).getId());
+                        if(user>0){
+                            forgetUnknown();
+                            diagnostics+=" · 本地人员已匹配";
+                            return new Match(true,user,"");
+                        }
+                    }
+                }
+                diagnostics+=" · 未找到匹配人员";
+                long token=0;
+                if(continuous){
+                    token=unknownFrames.observe(probe,minimum,android.os.SystemClock.elapsedRealtime());
+                    expiry.removeCallbacks(clearUnknown);
+                    expiry.postDelayed(clearUnknown,1500);
+                }
+                return new Match(true,0,"NO_MATCH",token);
+            }finally{java.util.Arrays.fill(probe,(byte)0);}
         }finally{image.destory();}
     }
 }

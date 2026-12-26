@@ -56,6 +56,8 @@ class ScanResultFlowTest {
         void drain(){while(!waiting.isEmpty())waiting.remove().run();}
     }
     final Queue algorithms=new Queue();
+    static class Engine {void forgetUnknown(){}}
+    final Engine engine=new Engine();
     __START__
     record JSONObject(String sessionId,String eventId) {
         String optString(String key){return "eventId".equals(key)?eventId:sessionId;}

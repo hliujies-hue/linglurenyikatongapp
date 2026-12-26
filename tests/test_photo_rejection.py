@@ -166,6 +166,8 @@ public class PhotoRejectionTest {
    return new byte[0];
   }
  }
+ static class Gate {void memberUpdated(long id){}}
+ Gate gate=new Gate();
  Store store=new Store();PlatformClient client=new PlatformClient();Algorithms algorithms=new Algorithms();TerminalFaceEngine engine=new TerminalFaceEngine();
  JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs,pausedSyncProbeAt;String lastPhotoIssue;
  final JSONObject uiProfile=new JSONObject();

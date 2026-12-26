@@ -13,24 +13,29 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
     public interface Error {void show(String text);}
     public interface State {void changed(boolean running);}
     private final Activity activity;private final TerminalRuntime runtime;private final TextureView view;private final Error error;
-    private final android.content.SharedPreferences lensPreferences;
+    // The activity owns one selection for this foreground session.
+    public static final class Lens {
+        private int selectedId=-1,facing=Camera.CameraInfo.CAMERA_FACING_BACK;
+        public void reset(){selectedId=-1;facing=Camera.CameraInfo.CAMERA_FACING_BACK;}
+    }
+    private final Lens lens;
     private State stateListener;
-    private Camera camera;private boolean wanted,previewOnly,receivedFrame;private int rotation,bufferWidth,bufferHeight,selectedId=-1;
-    public TerminalCamera(Activity activity,TerminalRuntime runtime,TextureView view,Error error){this.activity=activity;this.runtime=runtime;this.view=view;this.error=error;lensPreferences=activity.getSharedPreferences("terminal_camera",android.content.Context.MODE_PRIVATE);selectedId=lensPreferences.getInt("selectedId",-1);view.setSurfaceTextureListener(this);}
+    private Camera camera;private boolean wanted,previewOnly,receivedFrame;private int rotation,bufferWidth,bufferHeight;
+    public TerminalCamera(Activity activity,TerminalRuntime runtime,TextureView view,Lens lens,Error error){this.activity=activity;this.runtime=runtime;this.view=view;this.error=error;this.lens=lens;view.setSurfaceTextureListener(this);}
     public void setStateListener(State listener){stateListener=listener;}
     public boolean preview(){previewOnly=true;wanted=true;if(view.isAvailable())open(view.getSurfaceTexture());return wanted;}
     public boolean start(){previewOnly=false;wanted=true;if(view.isAvailable())open(view.getSurfaceTexture());return wanted;}
     private void open(SurfaceTexture texture){
         if(camera!=null||!wanted)return;
         try{
-            int count=Camera.getNumberOfCameras(),id=selectedId;
+            int count=Camera.getNumberOfCameras(),id=lens.selectedId;
             if(count==0){stop();error.show("未检测到摄像头，请检查设备硬件或外接摄像头连接");return;}
-            int preferred=lensPreferences.getInt("facing",Camera.CameraInfo.CAMERA_FACING_BACK);
+            int preferred=lens.facing;
             if(id>=0&&id<count){Camera.CameraInfo selected=new Camera.CameraInfo();Camera.getCameraInfo(id,selected);if(selected.facing!=preferred)id=-1;}
             if(id<0||id>=count){id=-1;for(int i=0;i<count;i++){Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(i,info);if(info.facing==preferred){id=i;break;}}}
             boolean fallback=id<0;
             if(fallback){id=0;for(int i=0;i<count;i++){Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(i,info);if(info.facing==Camera.CameraInfo.CAMERA_FACING_BACK){id=i;break;}}}
-            selectedId=id;Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(id,info);camera=Camera.open(id);
+            Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(id,info);camera=Camera.open(id);
             Camera.Parameters p=camera.getParameters();Camera.Size best=null;long distance=Long.MAX_VALUE;
             for(Camera.Size size:p.getSupportedPreviewSizes()){long d=Math.abs((long)size.width*size.height-640L*480);if(d<distance){distance=d;best=size;}}
             if(best==null)throw new IllegalStateException("摄像头没有可用预览尺寸");
@@ -53,7 +58,7 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
                 }
             });
             camera.startPreview();
-            boolean hadPreference=lensPreferences.contains("facing");rememberLens(id,info.facing);
+            boolean hadPreference=lens.selectedId>=0;rememberLens(id,info.facing);
             if(fallback&&hadPreference)android.widget.Toast.makeText(activity,"上次选择的摄像头当前不可用，已切换至"+(front?"前置":"后置")+"摄像头",android.widget.Toast.LENGTH_LONG).show();
         }catch(SecurityException e){stop();error.show("相机权限已关闭，请在系统应用权限中开启后重新核验");}
         catch(Exception e){stop();error.show("摄像头无法打开，请检查相机权限或关闭其他占用相机的应用");}
@@ -62,18 +67,18 @@ public final class TerminalCamera implements TextureView.SurfaceTextureListener 
         try{
             int count=Camera.getNumberOfCameras();
             Camera.CameraInfo current=new Camera.CameraInfo();
-            if(selectedId>=0&&selectedId<count)Camera.getCameraInfo(selectedId,current);
+            if(lens.selectedId>=0&&lens.selectedId<count)Camera.getCameraInfo(lens.selectedId,current);
             else current.facing=Camera.CameraInfo.CAMERA_FACING_BACK;
             for(int i=0;i<count;i++){Camera.CameraInfo next=new Camera.CameraInfo();Camera.getCameraInfo(i,next);
-                if(next.facing!=current.facing){stop();selectedId=i;rememberLens(i,next.facing);return true;}}
+                if(next.facing!=current.facing){stop();rememberLens(i,next.facing);return true;}}
             stop();error.show("未检测到另一方向的摄像头，无法切换前后置；可重新开始使用当前摄像头");
         }catch(RuntimeException e){stop();error.show("读取前后置摄像头信息失败，请重新进入核验页面");}
         return false;
     }
-    private void rememberLens(int id,int facing){lensPreferences.edit().putInt("selectedId",id).putInt("facing",facing).apply();}
+    private void rememberLens(int id,int facing){lens.selectedId=id;lens.facing=facing;}
     public String lensName(){
-        if(selectedId<0)return "后置优先";
-        try{Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(selectedId,info);return info.facing==Camera.CameraInfo.CAMERA_FACING_FRONT?"前置":"后置";}
+        if(lens.selectedId<0)return "后置优先";
+        try{Camera.CameraInfo info=new Camera.CameraInfo();Camera.getCameraInfo(lens.selectedId,info);return info.facing==Camera.CameraInfo.CAMERA_FACING_FRONT?"前置":"后置";}
         catch(RuntimeException e){return "未打开";}
     }
     private void fitPreview(){

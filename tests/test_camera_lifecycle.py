@@ -40,7 +40,7 @@ import android.hardware.Camera;import android.app.Activity;import android.view.T
 public class CameraLifecycleTest {
  static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
  public static void main(String[] args){
-  TerminalRuntime runtime=new TerminalRuntime();String[] error={""};TerminalCamera camera=new TerminalCamera(new Activity(),runtime,new TextureView(),s->error[0]=s);
+  TerminalRuntime runtime=new TerminalRuntime();String[] error={""};TerminalCamera camera=new TerminalCamera(new Activity(),runtime,new TextureView(),new TerminalCamera.Lens(),s->error[0]=s);
   java.util.List<Boolean> running=new java.util.ArrayList<>();camera.setStateListener(running::add);
   check(camera.start(),"start");Camera old=Camera.last;Camera.ErrorCallback delayedError=old.error;Camera.PreviewCallback delayedFrame=old.preview;
   old.preview.onPreviewFrame(null,old);old.preview.onPreviewFrame(new byte[0],old);
@@ -56,19 +56,26 @@ public class CameraLifecycleTest {
   Camera.deny=true;check(!camera.start()&&error[0].contains("权限"),"revoked permission feedback");Camera.deny=false;
   Camera.unsupported=true;check(!camera.start()&&Camera.last.released&&error[0].contains("NV21"),"unsupported format closes camera");Camera.unsupported=false;
   check(camera.preview(),"preview");Camera.last.preview.onPreviewFrame(new byte[1],Camera.last);check(runtime.frames==2,"preview must not submit recognition frames");camera.stop();
-  Camera.count=2;TerminalCamera dual=new TerminalCamera(new Activity(),runtime,new TextureView(),s->error[0]=s);
+  Camera.count=2;TerminalCamera dual=new TerminalCamera(new Activity(),runtime,new TextureView(),new TerminalCamera.Lens(),s->error[0]=s);
   check(dual.start()&&Camera.opened==1,"default rear even when camera zero is front");Camera rear=Camera.last;
   check(dual.selectOtherLens()&&rear.released,"switch releases rear before opening front");
   check(dual.start()&&Camera.opened==0,"manual switch front");
   check(dual.selectOtherLens()&&dual.start()&&Camera.opened==1,"switch back rear");dual.stop();
-  Camera.count=1;TerminalCamera single=new TerminalCamera(new Activity(),runtime,new TextureView(),s->error[0]=s);
+  Camera.count=1;TerminalCamera single=new TerminalCamera(new Activity(),runtime,new TextureView(),new TerminalCamera.Lens(),s->error[0]=s);
   check(single.start()&&!single.selectOtherLens()&&Camera.last.released&&error[0].contains("另一方向"),"single camera fallback and explicit message");
-  Camera.count=2;Activity remembered=new Activity();TerminalCamera first=new TerminalCamera(remembered,runtime,new TextureView(),s->error[0]=s);
+  Camera.count=2;Activity remembered=new Activity();
+  remembered.getSharedPreferences("terminal_camera",0).edit().putInt("selectedId",0).putInt("facing",Camera.CameraInfo.CAMERA_FACING_FRONT).apply();
+  TerminalCamera.Lens lens=new TerminalCamera.Lens();
+  TerminalCamera first=new TerminalCamera(remembered,runtime,new TextureView(),lens,s->error[0]=s);
+  check(first.preview()&&Camera.opened==1,"old front preference should not override default rear");first.stop();
   check(first.start()&&first.selectOtherLens()&&first.start()&&Camera.opened==0,"select front");first.stop();
-  TerminalCamera restarted=new TerminalCamera(remembered,runtime,new TextureView(),s->error[0]=s);check(restarted.start()&&Camera.opened==0,"remember front across camera recreation");restarted.stop();
-  remembered.getSharedPreferences("terminal_camera",0).edit().putInt("selectedId",1).putInt("facing",Camera.CameraInfo.CAMERA_FACING_BACK).apply();Camera.count=1;
-  TerminalCamera fallback=new TerminalCamera(remembered,runtime,new TextureView(),s->error[0]=s);check(fallback.start()&&Camera.opened==0&&android.widget.Toast.last.contains("上次选择"),"missing preferred lens falls back with notice");fallback.stop();
-  System.out.println("PASS: lens persistence/fallback, stale callbacks, cleanup exceptions, restart, permission, missing camera, NV21 and preview-only gate (fake Android)");
+  TerminalCamera nextPage=new TerminalCamera(remembered,runtime,new TextureView(),lens,s->error[0]=s);
+  check(nextPage.start()&&Camera.opened==0,"same visit must keep chosen front");nextPage.stop();
+  lens.reset();
+  check(nextPage.preview()&&Camera.opened==1,"foreground restart did not reset to rear");nextPage.stop();
+  Camera.count=1;
+  TerminalCamera fallback=new TerminalCamera(remembered,runtime,new TextureView(),lens,s->error[0]=s);check(fallback.start()&&Camera.opened==0&&android.widget.Toast.last.contains("上次选择"),"missing preferred lens falls back with notice");fallback.stop();
+  System.out.println("PASS: per-visit rear default, front selection/fallback, stale callbacks, cleanup exceptions, restart, permission, missing camera, NV21 and preview-only gate (fake Android)");
  }
 }'''
 }

@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalEntryActivity.java').read_text()
-method=s[s.index('    @Override public void onBackPressed()'):s.index('    @Override protected void onResume()')]
+method=s[s.index('    @Override public void onBackPressed()'):s.index('    @Override protected void onRestart()')]
 source='''class BackBase {public void onBackPressed(){throw new AssertionError("unexpected app exit");}}
 public class DiagnosticBackTest extends BackBase {
  boolean diagnosticsPage=true,scanPage,resultPage,syncPage,maintenancePage,activationPage;

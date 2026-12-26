@@ -46,7 +46,7 @@ public class ReceiptRecoveryTest {
         boolean stalled(){return false;}
         boolean offer(Runnable r){r.run();return true;}
     }
-    static class Gate {void reset(){}void interruptFrames(){}}
+    static class Gate {void reset(){}void interruptFrames(){}boolean vacant(){return false;}}
     final Gate gate=new Gate();
     long viewEpoch,readyNetworkEpoch;
     boolean newRoundPending;
@@ -55,6 +55,7 @@ public class ReceiptRecoveryTest {
     void refreshNetwork(){}
     String appBlockedReason(){return "";}
     static class Engine {
+        void forgetUnknown(){}
         boolean loading(){return false;}
         boolean ready(){return true;}
     }

@@ -28,7 +28,7 @@ public final class TerminalRuntime {
         boolean result(String text,String speech,boolean open,String type);
         void communication(String text);
         void diagnostics(String text);
-        default boolean canPromptRepeat(){return true;}
+        default boolean canPromptRepeat(boolean returning){return true;}
     }
     public interface Done { void done(String error); }
     public interface RecordBackupDone { void done(String error,int incomplete); }
@@ -535,7 +535,7 @@ public final class TerminalRuntime {
         activeMode=mode;
         return startCamera(newRound);
     }
-    public synchronized void pauseCamera(){scanning=false;viewEpoch++;}
+    public synchronized void pauseCamera(){scanning=false;viewEpoch++;engine.forgetUnknown();}
     private synchronized boolean startCamera(boolean newRound){
         // A camera interruption must not consume a requested verification round.
         if(newRound)newRoundPending=true;
@@ -557,12 +557,13 @@ public final class TerminalRuntime {
         }
         return true;
     }
+    public boolean visitorLeft(){return gate.vacant();}
     public boolean canRescan(){return scanning&&!matchPending&&ready()&&!hasReview();}
     public void nextAttempt(){
         long epoch=viewEpoch;
         algorithms.offer(()->{
             if(epoch!=viewEpoch||!canRescan())return;
-            gate.reset();lastFrameHint="";showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
+            engine.forgetUnknown();gate.reset();lastFrameHint="";showResult(epoch,"已开始新一轮，请正对镜头保持稳定","",false,"guidance");
         });
     }
     private void connect() throws Exception {client=new PlatformClient(session.getString("origin"));client.token(session.optString("accessToken"));}
@@ -739,6 +740,7 @@ public final class TerminalRuntime {
         JSONArray receipts=new JSONArray();Exception failure=null;
         PlatformClient.PhotoDeferredException deferred=null;
         java.util.Map<Long,java.io.IOException> photoFailures=new java.util.LinkedHashMap<>();
+        java.util.Map<Long,Long> appliedUsers=new java.util.HashMap<>();
         for(int i=0;i<tasks.length()&&i<requestedLimit;i++){
             if(i>0&&SystemClock.elapsedRealtime()-batchStarted>TerminalSyncSchedule.batchBudgetMillis(mode))break;
             JSONObject task=tasks.getJSONObject(i);
@@ -788,6 +790,7 @@ public final class TerminalRuntime {
                 }
                 else if("DELETE".equals(op))TerminalSyncSchedule.local(access,()->algorithms.call(()->{engine.delete(store,user);return null;}));
                 else if(!"DISCARD".equals(op))throw new IllegalStateException("未知人员同步任务");
+                if("UPSERT".equals(op))appliedUsers.put(taskId,user);
                 ack.put("applied",true);
             }catch(TerminalSyncSchedule.Expired expired){
                 // No negative receipt for an interrupted local operation.
@@ -818,6 +821,10 @@ public final class TerminalRuntime {
                     boolean matched=result.optLong("taskId")==taskId;
                     if(matched&&result.optBoolean("acknowledged")){
                         if(result.optBoolean("superseded"))photoFailures.remove(taskId);
+                        else if(appliedUsers.containsKey(taskId)){
+                            long updated=appliedUsers.get(taskId);
+                            TerminalSyncSchedule.local(access,()->{gate.memberUpdated(updated);return null;});
+                        }
                     }else if(matched&&!receipt.optString("photoFailureProof").isEmpty()
                         &&result.optBoolean("photoFailureRecorded")&&result.optBoolean("retryRequired")){
                         // Still pending. A scheduled per-file retry must not pause healthy
@@ -1238,32 +1245,33 @@ public final class TerminalRuntime {
                     rearmUnjournaledAttempt=false;
                 }
                 if(!hasCurrentNetwork(readyNetworkEpoch)){main.post(this::refreshNetwork);return;}
-                TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation);
+                boolean continuous=activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS;
+                TerminalFaceEngine.Match match=engine.identify(store,copy,width,height,rotation,continuous);
                 long now=SystemClock.elapsedRealtime();
                 if(!scanning||epoch!=viewEpoch||!ready()||hasReview())return;
-                boolean continuous=activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS;
+                if(!match.present)gate.absent(now);
                 String info=!match.present?"请将面部移入取景框":match.failure.startsWith("GUIDE_")?guidance(match.failure):
-                    "NO_MATCH".equals(match.failure)?"本机未匹配到人脸，请正对镜头或检查照片同步进度":
+                    "NO_MATCH".equals(match.failure)?"正在比对人员，请正对镜头":
                     "LIVENESS_FAILED".equals(match.failure)?"活体检测未通过，请本人正对镜头，保持面部无遮挡":
-                    continuous&&gate.samePerson(match.user)?"已核验，请换人或点「同一人重扫」":"已检测到人脸，请正对镜头保持稳定";
+                    "已检测到人脸，请正对镜头保持稳定";
                 if(!info.equals(lastFrameHint)||now-lastDiagnostics>=800){
                     lastFrameHint=info;
                     lastDiagnostics=now;
                     main.post(()->{Listener l=listener;if(l!=null&&scanning&&epoch==viewEpoch)l.diagnostics(info);});
                 }
-                if(!match.present){gate.absent(now);return;}
+                if(!match.present)return;
                 if(match.failure.startsWith("GUIDE_")){gate.observing();return;}
-                if(!gate.decision(match.user,match.failure,now)){
+                if(!gate.decision(match.user,match.failure,now,match.unknown)){
                     if(continuous&&gate.repeatPending())main.post(()->{
                         Listener l=listener;
                         if(l!=null&&scanning&&epoch==viewEpoch&&ready()&&!hasReview()&&!matchPending
-                            &&l.canPromptRepeat()&&gate.claimRepeat())l.diagnostics("人员重复扫描");
+                            &&l.canPromptRepeat(gate.returning())&&gate.claimRepeat())l.diagnostics("人员重复扫描");
                     });
                     return;
                 }
                 matchPending=true;
                 if(activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS)
-                    showResult(epoch,"正在核验，请稍候","",false,"guidance");
+                    showResult(epoch,"NO_MATCH".equals(match.failure)?"人员不存在":"正在核验，请稍候","",false,"guidance");
                 // At most one decision waits for the actor. No SDK thread ever waits for network.
                 actor.execute(()->acceptMatch(epoch,now,match));handedOff=true;
             }catch(Exception|LinkageError e){
@@ -1417,6 +1425,7 @@ public final class TerminalRuntime {
             boolean shown=view!=null&&scanning&&epoch==viewEpoch&&(!open||hasCurrentNetwork(connection))
                 &&view.result(TerminalDecisionText.normalize(text),TerminalDecisionText.normalize(speech),open,type);
             if(shown){
+                if(activeMode==TerminalAppPolicy.VerifyMode.CONTINUOUS)gate.presented(open);
                 presentedEpoch=epoch;
                 presentedAt=SystemClock.elapsedRealtime();
                 presentedSession=event.optString("sessionId");

@@ -1,61 +1,122 @@
 package com.lingluren.yikatong.terminal;
-/** One stable decision per presentation; 1.5 seconds without a face rearms. */
+
+/** Stabilize a presentation. Only a live PASS can arm a repeat reminder. */
 public final class TerminalAttemptGate {
-    private boolean consumed,unknownReported,repeatReported,repeatReady;
-    private boolean hasPrevious,previousConsumed,previousUnknown,previousRepeat;
-    private long previousUser;
-    private long absentSince=-1,lastAbsent=-1,candidateSince=-1,lastSample=-1,candidateUser;
+    private static final long LEAVE_MS=1500, REPEAT_MS=3000;
+    private long absentSince=-1,lastAbsent=-1,candidateSince=-1,lastSample=-1;
     private int samples;
-    private long consumedUser;
+    private long candidateUser,candidateUnknown;
     private String candidateFailure="";
-    public boolean face(long now){absentSince=-1;if(consumed)return false;consumed=true;return true;}
-    public boolean observing(){absentSince=-1;clearCandidate();return !consumed;}
-    public boolean samePerson(long user){return consumed&&user>0&&user==consumedUser;}
-    private synchronized void clearCandidate(){candidateSince=-1;lastSample=-1;samples=0;candidateFailure="";candidateUser=0;repeatReady=false;}
-    public synchronized boolean repeatPending(){return repeatReady&&!repeatReported;}
-    // Only consume the reminder after the previous on-screen result and speech
-    // have finished. This never starts a new presentation or writes an event.
+    private long lastPassed,repeatAt=-1;
+    private boolean repeatReady,returning;
+    private static final class Presentation {
+        long user,unknown;
+        boolean consumed;
+        String failure="";
+        void copy(Presentation p){user=p.user;unknown=p.unknown;consumed=p.consumed;failure=p.failure;}
+        void clear(){user=unknown=0;consumed=false;failure="";}
+    }
+    private final Presentation current=new Presentation(),previous=new Presentation();
+    private boolean hasPrevious,updateDuringDecision;
+
+    public synchronized boolean face(long now){
+        absentSince=-1;
+        if(current.consumed)return false;
+        current.consumed=true;
+        return true;
+    }
+    public synchronized boolean observing(){absentSince=-1;clearCandidate();return !current.consumed;}
+    public synchronized boolean samePerson(long user){return user>0&&user==lastPassed;}
+    public synchronized boolean vacant(){return absentSince>=0&&lastAbsent-absentSince>=LEAVE_MS;}
+    public synchronized boolean returning(){return returning;}
+    private void clearCandidate(){candidateSince=lastSample=-1;samples=0;candidateFailure="";candidateUser=candidateUnknown=0;repeatReady=returning=false;}
+    public synchronized boolean repeatPending(){
+        return repeatReady&&(repeatAt<0||lastSample-repeatAt>=REPEAT_MS);
+    }
+    // Always called after the prior live result and any speech have finished.
+    // Time alone cannot trigger a reminder. The camera must see this person again.
     public synchronized boolean claimRepeat(){
         if(!repeatPending())return false;
-        repeatReported=true;return true;
+        repeatAt=lastSample;returning=false;
+        return true;
+    }
+    public synchronized void presented(boolean passed){
+        if(!hasPrevious)return;
+        hasPrevious=false;
+        if(passed&&current.user>0&&current.failure.isEmpty()){
+            lastPassed=current.user;
+            repeatAt=-1;
+        }else if(updateDuringDecision){
+            current.clear();
+            clearCandidate();
+        }
+        updateDuringDecision=false;
+    }
+    // A changed, acknowledged enrollment can invalidate a denial on this
+    // handset. Never let somebody else's sync re-arm the current visitor.
+    public synchronized void memberUpdated(long user){
+        if(user>0&&user==current.user&&user!=lastPassed){
+            if(hasPrevious){updateDuringDecision=true;return;}
+            current.clear();
+            clearCandidate();
+        }
     }
     public synchronized boolean decision(long user,String failure,long now){
+        return decision(user,failure,now,0);
+    }
+    public synchronized boolean decision(long user,String failure,long now,long unknown){
         absentSince=-1;
         boolean matched=user>0&&failure.isEmpty();
-        if(!matched&&unknownReported){clearCandidate();return false;}
-        if(candidateSince<0||user!=candidateUser||!failure.equals(candidateFailure)||now-lastSample>1500){
-            repeatReady=false;
-            candidateSince=now;samples=0;candidateUser=user;candidateFailure=failure;
+        boolean noMatch="NO_MATCH".equals(failure);
+        // For the very first denial, unstable optional comparison scores
+        // must not delay a valid no-match. Later denials require a stable switch.
+        boolean comparing=noMatch&&"NO_MATCH".equals(current.failure);
+        if(candidateSince<0||user!=candidateUser||(comparing&&unknown!=candidateUnknown)||
+                !failure.equals(candidateFailure)||now-lastSample>LEAVE_MS){
+            clearCandidate();
+            candidateSince=now;candidateUser=user;candidateUnknown=unknown;candidateFailure=failure;
         }
         lastSample=now;samples++;
+        long elapsed=now-candidateSince;
         if(matched&&samePerson(user)){
-            repeatReady=samples>=3&&now-candidateSince>=600;
+            boolean stayed=current.user==user;
+            repeatReady=repeatReady||samples>=(stayed?3:2)&&elapsed>=(stayed?600:200);
+            if(repeatReady&&!stayed){
+                current.clear();current.consumed=true;current.user=user;returning=true;
+                repeatAt=-1;
+            }
             return false;
         }
-        if(samples<(matched?2:3)||now-candidateSince<(matched?200:600))return false;
-        // A stable rejection is reportable once even directly after A. Never
-        // erase A's lock on an intermittent mismatch or a failed liveness test.
-        previousUser=consumedUser;previousConsumed=consumed;
-        previousUnknown=unknownReported;previousRepeat=repeatReported;hasPrevious=true;
-        consumed=true;unknownReported=!matched;
-        if(matched){consumedUser=user;repeatReported=false;}
-        clearCandidate();return true;
+        if(matched&&current.user==user)return false;
+        if(!matched&&current.consumed&&current.user==0){
+            // A failed liveness probe is not a second admission. A subsequent
+            // live unknown, or a different stable unknown, deserves its own answer.
+            if(!noMatch||("NO_MATCH".equals(current.failure)&&current.unknown==unknown))return false;
+        }
+        boolean quick=matched||(noMatch&&unknown>0);
+        if(samples<(quick?2:3)||elapsed<(quick?200:600))return false;
+        previous.copy(current);hasPrevious=true;updateDuringDecision=false;
+        current.consumed=true;current.user=matched?user:0;
+        current.failure=failure;current.unknown=unknown;
+        clearCandidate();
+        return true;
     }
-    // No further SDK frame can start until the actor has either journaled this
-    // decision or requested rollback. Never release A because B timed out.
+    // Only an attempt that never reached the journal may be rolled back.
     public synchronized void rollbackUnjournaled(){
         if(!hasPrevious)return;
-        consumedUser=previousUser;consumed=previousConsumed;
-        unknownReported=previousUnknown;repeatReported=previousRepeat;hasPrevious=false;
+        current.copy(previous);hasPrevious=false;
         interruptFrames();
     }
-    public void absent(long now){
+    public synchronized void absent(long now){
         clearCandidate();
-        if(absentSince<0||now-lastAbsent>1500)absentSince=now;
+        if(absentSince<0||now-lastAbsent>LEAVE_MS)absentSince=now;
         lastAbsent=now;
-        if(now-absentSince>=500)unknownReported=false;
-        if(now-absentSince>=1500){consumed=false;consumedUser=0;repeatReported=false;}
+        if(now-absentSince>=500&&current.user==0&&!current.failure.isEmpty())current.clear();
+        if(vacant()){
+            // A gap ends this presentation, not the last successful admission.
+            current.clear();repeatAt=-1;hasPrevious=false;
+        }
     }
-    public void interruptFrames(){absentSince=-1;clearCandidate();}
-    public synchronized void reset(){hasPrevious=false;consumed=false;consumedUser=0;unknownReported=false;repeatReported=false;interruptFrames();}
+    public synchronized void interruptFrames(){absentSince=lastAbsent=-1;clearCandidate();}
+    public synchronized void reset(){hasPrevious=false;previous.clear();current.clear();lastPassed=0;repeatAt=-1;interruptFrames();}
 }
