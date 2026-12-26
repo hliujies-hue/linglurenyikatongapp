@@ -49,7 +49,8 @@ public class TerminalOnboardingTest {
     private static final class Gate {void reset(){}}
     private static final class Home {
         final HomeRuntime runtime=new HomeRuntime();
-        boolean authorized;
+        boolean authorized,checkingAuthorization;
+        Runnable pendingStart;
         static final class HomeRuntime {
             boolean libraryReady,libraryFailed,ready,loginExpired;
             String requiredUpdateVersion(){return "";}
@@ -220,7 +221,8 @@ public class TerminalOnboardingTest {
         activation.finish(request,0);
         home.authorized=true;
         check(home.authorizationStatus(activation.state()).equals("已授权")
-            && home.homeAction().equals("查看同步进度"),"authorization alone opened admission");
+            && home.homeAction().equals("开始核验")&&!home.runtime.ready()
+            && home.libraryStatus(activation.state()).equals("准备中"),"startup replaced the admission action or granted access");
         home.runtime.libraryFailed=true;
         check(home.libraryStatus(activation.state()).equals("加载失败"),"native model failure was displayed as preparation");
         home.runtime.libraryFailed=false;

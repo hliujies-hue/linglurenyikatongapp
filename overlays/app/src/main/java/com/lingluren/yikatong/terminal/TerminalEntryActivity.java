@@ -540,6 +540,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private LinearLayout page(String title){return page(title,true);}
     private LinearLayout page(String title,boolean navigation){
+        cancelPendingStart();
         dismissModeDialog();
         if(replacementDialog!=null)replacementDialog.dismiss();
         replaceActivation=null;
@@ -977,7 +978,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private String libraryStatus(TerminalActivationGate.State state){
         if(!state.authorized())return "待授权";
         if(runtime.libraryFailed())return "加载失败";
-        return runtime.libraryReady()?"已就绪":"尚未就绪";
+        return runtime.libraryReady()?"已就绪":"准备中";
     }
     private void refreshAlgorithmStatus(TerminalActivationGate.State state){
         if(homeChips!=null){
@@ -992,10 +993,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
     }
     @Override public void changed(TerminalActivationGate.State state){
-        if(destroyed)return;authorized=state.authorized();updateLicenseBackup();renderActivation(state);
+        if(destroyed)return;authorized=state.authorized();
+        checkingAuthorization=state.busy()&&!"SLOW".equals(state.phase);
+        updateLicenseBackup();renderActivation(state);
         refreshAlgorithmStatus(state);
         if(syncPage)updateSync();
         if(accountPage&&startButton!=null)startButton.setText(homeAction());
+        progressPendingStart();
     }
     private boolean loginAllowed(){
         return runtime.sessionRestoreBlock().isEmpty()&&!loginSubmitted&&!runtime.signingIn();
@@ -1081,8 +1085,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             chips.addView(cell,new LinearLayout.LayoutParams(0,-2,1));
         }
         state.addView(chips);
-        refreshAlgorithmStatus(authorization);state.setFocusable(true);
-        state.setOnClickListener(v->showSyncPage());
+        refreshAlgorithmStatus(authorization);
 
         LinearLayout workspace=card(root);
         workspace.setPadding(dp(12),dp(12),dp(12),dp(4));
@@ -1107,13 +1110,15 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         camera=new TerminalCamera(this,runtime,preview,currentLens,error->{lastCameraError=error;guide.setText(error);});
         if(supportsRecognition&&cameraAllowed())camera.preview();
         startButton=action(workspace,homeAction(),()->{
+            if(pendingStart!=null){cancelPendingStart();return;}
             if(!runtime.requiredUpdateVersion().isEmpty()){showAppUpdate();return;}
             if(runtime.loginExpired()&&!runtime.exitingSession()){showReauthentication();return;}
             if(runtime.hasReview()){showRecoveryReview();return;}
             if(runtime.accountRequiresExit()){showMaintenance();return;}
-            if(!authorized){showActivation();return;}
             if(!runtime.recognitionNetworkBlock().isEmpty()){showDiagnostics();return;}
-            if(!runtime.ready()){showSyncPage();return;}
+            if(!authorized&&checkingAuthorization){waitForStart(null);return;}
+            if(!authorized){showActivation();return;}
+            if(!runtime.ready()){waitForStart(null);return;}
             if(cameraAllowed())showScan();else requestCamera(true);
         },true);
         LinearLayout metrics=card(root);label(metrics,"今日入园概况");
@@ -1256,7 +1261,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(runtime.loginExpired()&&!runtime.exitingSession()){showReauthentication();return;}
         if(runtime.hasReview()){showRecoveryReview();return;}
         if(runtime.accountRequiresExit()){showMaintenance();return;}
-        if(!runtime.ready()){showSyncPage();return;}
+        if(!runtime.ready()){waitForStart(requested);return;}
         VerifyMode allowed=runtime.verifyModes();
         if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE){chooseVerifyMode();return;}
         if(!allowed.allows(requested)){
@@ -1497,14 +1502,78 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(syncAuthorization!=null)syncAuthorization.setVisibility(authorization.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
     }
     private LinearLayout dialogInput(EditText input){LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);input.setTextSize(16);input.setMinimumHeight(dp(52));box.setPadding(dp(24),dp(8),dp(24),dp(8));input.setBackground(background(0xfff3f7fc,0xffdbe6f3));input.setPadding(dp(14),dp(12),dp(14),dp(12));box.addView(input,new LinearLayout.LayoutParams(-1,-2));return box;}
+    // Only an explicit tap can reserve a start. A fresh decision and the
+    // camera guard are still required after local startup finishes.
+    private Runnable pendingStart;
+    private boolean checkingAuthorization;
+    private void refreshStartAction(){
+        if(accountPage&&startButton!=null)startButton.setText(homeAction());
+        if(resultPage)updateContinueVerification();
+    }
+    private void cancelPendingStart(){
+        if(pendingStart==null)return;
+        main.removeCallbacks(pendingStart);
+        pendingStart=null;
+        if(previewGuide!=null&&"正在准备核验".contentEquals(previewGuide.getText()))
+            previewGuide.setText(cameraAllowed()?"相机预览":"开始核验后可授权相机");
+        refreshStartAction();
+    }
+    private void progressPendingStart(){
+        if(pendingStart!=null)pendingStart.run();
+    }
+    private String startProblem(){
+        if(runtime.startNetworkGeneration()<0)return "请先连接网络再开始核验";
+        if(runtime.libraryFailed())return "人员库启动失败，请在维护中检查设备";
+        if(!runtime.appBlockedReason().isEmpty())return "平台已暂停核验，请联系管理员";
+        if(runtime.verifyModes()==VerifyMode.UNAVAILABLE)return "平台未开放核验模式，请联系管理员";
+        if(runtime.exitingSession())return "当前账号正在退出";
+        return "";
+    }
+    private void waitForStart(VerifyMode requested){
+        if(destroyed||!foreground||(!accountPage&&!resultPage)||pendingStart!=null)return;
+        final int owner=pageVersion;
+        final String session=runtime.currentSessionId();
+        final long network=runtime.startNetworkGeneration(),until=SystemClock.elapsedRealtime()+15000;
+        if(session.isEmpty()||!runtime.hasSession()){showLogin();return;}
+        pendingStart=new Runnable(){
+            @Override public void run(){
+                if(pendingStart!=this)return;
+                if(destroyed||!foreground||owner!=pageVersion||(!accountPage&&!resultPage)
+                        ||!runtime.hasSession()||!session.equals(runtime.currentSessionId())
+                        ||!runtime.requiredUpdateVersion().isEmpty()||runtime.loginExpired()
+                        ||runtime.hasReview()||runtime.accountRequiresExit()||(!authorized&&!checkingAuthorization)){
+                    cancelPendingStart();
+                    return;
+                }
+                String problem=startProblem();
+                if(problem.isEmpty()&&network!=runtime.startNetworkGeneration())problem="网络已切换，请重新开始核验";
+                if(problem.isEmpty()&&SystemClock.elapsedRealtime()>=until)
+                    problem="暂时无法启动核验，请检查网络或在维护中查看设备状态";
+                if(!problem.isEmpty()){
+                    cancelPendingStart();
+                    Toast.makeText(TerminalEntryActivity.this,problem,Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if(!authorized||!runtime.ready())return;
+                cancelPendingStart();
+                if(!cameraAllowed()){requestCamera(true);return;}
+                if(requested==null)showScan();else showScan(requested);
+            }
+        };
+        if(previewGuide!=null)previewGuide.setText("正在准备核验");
+        refreshStartAction();
+        main.postDelayed(pendingStart,15000);
+        progressPendingStart();
+        if(pendingStart!=null)runtime.retry();
+    }
     private String homeAction(){
         if(!runtime.requiredUpdateVersion().isEmpty())return "更新 APP 后继续核验";
         if(runtime.loginExpired()&&!runtime.exitingSession())return "重新验证后继续核验";
         if(runtime.hasReview())return "查看上一笔核验结果";
         if(runtime.accountRequiresExit())return "账号规则已变更，前往同步退出";
-        if(!authorized)return "算法授权";
+        if(!authorized&&!checkingAuthorization)return "算法授权";
         if(!runtime.recognitionNetworkBlock().isEmpty())return "查看核验要求";
-        return runtime.ready()?"开始核验":"查看同步进度";
+        return pendingStart==null?"开始核验":"取消启动";
     }
     private void addStaffNotice(LinearLayout parent){
         staffNotice=notice(parent);
@@ -1764,8 +1833,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         if(camera==null||!runtime.startCamera(newRound,scanMode)){
             setScanState(ScanState.UNAVAILABLE);
-            if(status!=null)status.setText("当前设备未就绪，请查看同步状态");
-            if(scanPage&&resultView!=null){resultView.setText("暂时无法开始核验");diagnosticView.setText(TerminalMessages.friendly(lastState)+"。请返回首页查看同步或连接状态。");}
+            if(status!=null)status.setText("当前设备暂时无法核验");
+            if(scanPage&&resultView!=null){resultView.setText("暂时无法开始核验");diagnosticView.setText("请检查网络，在维护中查看设备状态。");}
             return;
         }
         setScanState(ScanState.STARTING);cameraPreview.setVisibility(android.view.View.VISIBLE);
@@ -2081,6 +2150,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         if(!runtime.hasSession()&&!baiduSettingsOpen&&(accountPage||scanPage||resultPage||syncPage||maintenancePage||activationPage)){showLogin();return;}
         if(accountPage){JSONObject p=runtime.uiProfile();refreshAlgorithmStatus(license.state());if(homeChips!=null)homeChips[1].setText(connectionLabel());if(homeAccount!=null)homeAccount.setText(p.optString("scenicName","等待景区同步")+" · "+p.optString("accountName","等待账号同步"));if(startButton!=null){startButton.setText(homeAction());startButton.setEnabled(true);}}
+        progressPendingStart();
         if(resultPage){
             updateResultReceipt();
             updateContinueVerification();
@@ -2352,10 +2422,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         else {
             continueVerification=pageActionPair("继续核验","返回首页",()->{
                 if(!resultPage)return;
+                if(pendingStart!=null){cancelPendingStart();return;}
                 if(!runtime.requiredUpdateVersion().isEmpty()){showAppUpdate();return;}
                 if(runtime.loginExpired()){showReauthentication();return;}
                 if(runtime.ready()&&!runtime.hasReview())showScan();
-                else if(!runtime.hasReview())showSyncPage();
+                else if(!runtime.hasReview())waitForStart(null);
             },this::showAccount,true)[0];
             updateContinueVerification();
         }
@@ -2370,7 +2441,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 !displayedOutcome.optString("eventId").isEmpty()&&!displayedOutcome.optBoolean("confirmed"))){
             label="本次记录确认中";
             enabled=false;
-        }else if(!runtime.ready())label="查看同步进度";
+        }else if(pendingStart!=null)label="取消启动";
         else if(scanMode==VerifyMode.SINGLE&&runtime.verifyModes()==VerifyMode.CONTINUOUS)label="开始连续核验";
         continueVerification.setText(label);
         continueVerification.setEnabled(enabled);
@@ -2395,12 +2466,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     @Override protected void onRestart(){super.onRestart();currentLens.reset();}
     @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(resumeRecordQuery!=null){Runnable resume=resumeRecordQuery;resumeRecordQuery=null;resume.run();}if(runtime.hasSession())license.refreshConfirmedAuthorization();resumeRestoredAccount();changed(license.state());updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){if(previewGuide!=null)previewGuide.setText("相机预览");camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
+        cancelPendingStart();
         dismissModeDialog();
         foreground=false;cancelUpdateCheck();stopSpeech();if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();
     }
     @Override protected void onDestroy() {
         if(replacementDialog!=null)replacementDialog.dismiss();
+        cancelPendingStart();
         destroyed=true;if(reauthDialog!=null)reauthDialog.dismiss();if(appUpdater!=null)appUpdater.close();if(scanStartupTimeout!=null)main.removeCallbacks(scanStartupTimeout);resetBrandImages();if(brandImages!=null)brandImages.close();if(speechTimeout!=null)main.removeCallbacks(speechTimeout);stopSpeech();if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);adminWorker.shutdownNow();pageVersion++;if(license!=null)license.detach(this);runtime.detach(this);if(camera!=null)camera.stop();if(speech!=null){speech.stop();speech.shutdown();}super.onDestroy();
     }
 }

@@ -477,6 +477,7 @@ public final class TerminalRuntime {
         if(active==null)emit("网络已断开，核验已暂停；待确认记录保留");
         else {emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");if(hasSession)retry();}
     }
+    long startNetworkGeneration(){return networkIdentity==null?-1:networkEpoch;}
     public boolean ready(){return !restoringRecords&&libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
     public String overview(){return overview;}
     public boolean waitingForDecision(){
