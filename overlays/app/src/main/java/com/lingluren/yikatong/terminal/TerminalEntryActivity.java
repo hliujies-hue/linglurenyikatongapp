@@ -519,7 +519,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String identity=(item.optString("name")+"  "+item.optString("identity")).trim();
         if(identity.isEmpty())identity="未匹配到人员";
         String place=(item.optString("scenicName",runtime.uiProfile().optString("scenicName",""))+"  "+item.optString("deviceName")).trim();
-        String receipt=item.has("confirmed")?(item.optBoolean("confirmed")?"平台已确认":"等待平台确认"):"确认状态未知";
+        String receipt=item.optBoolean("manual")?"无需设备回执":item.has("confirmed")?(item.optBoolean("confirmed")?"平台已确认":"等待平台确认"):"确认状态未知";
         String id=item.optString("id");
         String detailText=item.optString("time")+"\n"+identity+"\n"+place+"\n"+receipt+(id.isEmpty()?"":"\n记录编号 "+id)+"\n"+TerminalDecisionText.normalize(item.optString("text"));
         LinearLayout detail=new LinearLayout(this);detail.setOrientation(LinearLayout.VERTICAL);detail.setPadding(dp(10),0,0,0);
@@ -1179,9 +1179,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         },true);
         LinearLayout metrics=card(root);label(metrics,"今日入园概况");
         String[] keys={"passedPeople","passed","denied","notEffective"};
-        TextView[] values=metricCells(metrics,new String[]{"通过人数","通过人次","拒绝人次","待生效"},
+        TextView[] values=metricCells(metrics,new String[]{"通过人数","通过次数","拒绝人次","待生效"},
             new String[]{"person","chart","close","clock"},new int[]{0xff00a870,BLUE,0xffed454f,0xffe88700});
-        TextView scope=text("正在读取景区共享统计…",14,MUTED);scope.setPadding(0,dp(8),0,0);metrics.addView(scope);
+        TextView scope=text("正在读取本账号统计…",14,MUTED);scope.setPadding(0,dp(8),0,0);metrics.addView(scope);
         LinearLayout summary=card(root);label(summary,"最近核验记录");
         LinearLayout recent=new LinearLayout(this);recent.setOrientation(LinearLayout.VERTICAL);summary.addView(recent);
         recent.addView(text("正在读取记录…",15,MUTED));
@@ -1228,7 +1228,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 if(!requestScope.equals(displayedScope)||requestScope.isEmpty()){
                     displayedScope=requestScope;recentKey=wantedKey="";
                     for(TextView value:values)value.setText("—");
-                    scope.setText(requestScope.isEmpty()?"请先验证账号":"正在读取景区共享统计…");
+                    scope.setText(requestScope.isEmpty()?"请先验证账号":"正在读取本账号统计…");
                     recent.removeAllViews();
                     recent.addView(text(requestScope.isEmpty()?"登录后可查看记录":"正在读取记录…",15,MUTED));
                 }
@@ -1251,7 +1251,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                             String value=String.valueOf(counts.optLong(keys[i]));
                             values[i].setText(value);key+="/"+value;
                         }
-                        scope.setText(date+"  ·  同景区设备共享");refreshRecent(requestScope,key);
+                        scope.setText(date+"  ·  本账号核验及归属补录");refreshRecent(requestScope,key);
                     }
                 });
             }
@@ -2036,7 +2036,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout dateBox=card(root),quick=new LinearLayout(this);dateBox.addView(quick,new LinearLayout.LayoutParams(-1,-2));String[] names={"今日","7天","30天","自定义"};Button[] shortcuts=new Button[4];
         LinearLayout secondRow=compact()?new LinearLayout(this):quick;
         if(secondRow!=quick){LinearLayout.LayoutParams dateRow=new LinearLayout.LayoutParams(-1,-2);dateRow.topMargin=dp(8);dateBox.addView(secondRow,dateRow);}
-        LinearLayout summary=card(root);label(summary,"数据统计");TextView period=text("今日 · "+today,11,MUTED);summary.addView(period);TextView[] metrics=metricCells(summary,new String[]{"通过人数","拒绝记录","通过人次","待生效"},
+        LinearLayout summary=card(root);label(summary,"数据统计");TextView period=text("今日 · "+today,11,MUTED);summary.addView(period);TextView[] metrics=metricCells(summary,new String[]{"通过人数","拒绝记录","通过次数","待生效"},
             new String[]{"person","close","chart","clock"},new int[]{0xff00a870,0xffed454f,BLUE,0xffe88700});String[] keys={"passedPeople","denied","passed","notEffective"};
         LinearLayout filters=card(root),filterRow=new LinearLayout(this);boolean stackedFilters=compact();
         filterRow.setOrientation(stackedFilters?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);filters.addView(filterRow,new LinearLayout.LayoutParams(-1,-2));
@@ -2171,7 +2171,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         query.performClick();
     }
     private void showStatistics(){
-        LinearLayout root=page("景区入园统计");pageBack=this::showMaintenance;int version=pageVersion;status.setText("按所选日期查询景区入园人数，多个设备共享平台统计。");
+        LinearLayout root=page("景区入园统计");pageBack=this::showMaintenance;int version=pageVersion;status.setText("仅统计本账号核验通过和归属本账号的人工补录。");
         LinearLayout filters=card(root);label(filters,"选择日期范围");
         Button from=new Button(this),to=new Button(this);
         from.setText(runtime.platformDay());to.setText(from.getText());styleButton(from,false);styleButton(to,false);
@@ -2211,7 +2211,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             query.setEnabled(false);from.setEnabled(false);to.setEnabled(false);for(int i=0;i<quick.getChildCount();i++)quick.getChildAt(i).setEnabled(false);query.setText("正在查询…");results.removeAllViews();status.setText("正在读取平台统计…");
             runtime.statistics(start,end,(data,error)->{if(destroyed||version!=pageVersion)return;query.setEnabled(true);query.setText("查询入园人数");from.setEnabled(true);to.setEnabled(true);for(int i=0;i<quick.getChildCount();i++)quick.getChildAt(i).setEnabled(true);
                 if(error!=null){status.setText(TerminalMessages.friendly(error));return;}
-                status.setText(start+" 至 "+end);LinearLayout total=card(results);label(total,"每日去重人数合计");TextView number=text(data.optLong("totalDailyPeople")+" 人",28,BLUE);number.setTypeface(null,android.graphics.Typeface.BOLD);total.addView(number);TextView explanation=text(data.optString("countingDescription"),13,MUTED);explanation.setPadding(0,dp(12),0,0);total.addView(explanation);
+                status.setText(start+" 至 "+end+" · 本账号核验及归属补录");LinearLayout total=card(results);label(total,"每日去重人数合计");TextView number=text(data.optLong("totalDailyPeople")+" 人",28,BLUE);number.setTypeface(null,android.graphics.Typeface.BOLD);total.addView(number);TextView explanation=text(data.optString("countingDescription"),13,MUTED);explanation.setPadding(0,dp(12),0,0);total.addView(explanation);
                 JSONArray items=data.optJSONArray("items");if(items==null||items.length()==0){LinearLayout empty=card(results);empty.addView(text("所选日期暂无入园记录，可调整日期后查询。",14,MUTED));}
             if(items!=null&&items.length()>0){
                 LinearLayout list=card(results);label(list,"按日明细");
