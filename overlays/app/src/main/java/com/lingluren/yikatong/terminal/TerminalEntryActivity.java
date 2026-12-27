@@ -691,7 +691,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         liveBanner=null;liveTitle=null;scanIndicator=null;liveIcon=null;rescanButton=null;
         dismissSessionDialog();
         pageBack=null;
-        setupStep=null;setupSession="";waitingForSetting=false;
+        setupStep=null;setupSession="";grantAttempted=false;grantButton=null;helperButton=null;
         heardButton=null;testEngine="";
         refreshPermissions=null;engineCheck=null;
         previewGuide=null;connectionState=null;registrationState=null;retryReceipt=null;loginRestoreMessage="";
@@ -861,12 +861,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         fields.put(Item.INSTALL,permissionRow(other,"安装更新","仅在手动安装新版本时需要",()->settings.open(Item.INSTALL)));
         divider(other);
         menu(other,"打开应用信息",this::openAppPermissions);
-        root.addView(text("「本人已确认」由使用者在引导中确认。请以系统页面的实际开关为准。",14,MUTED));
+        root.addView(text("省电策略和自启动仅供维护时查看，请以系统设置为准。",14,MUTED));
         refreshPermissions=()->{
             for(java.util.Map.Entry<Item,TextView> entry:fields.entrySet()){
                 TerminalPermissionSettings.State value=settings.read(entry.getKey());
-                entry.getValue().setText(value==TerminalPermissionSettings.State.REVIEW?
-                        (manuallyConfirmed(entry.getKey())?"本人已确认":"去设置"):value.label);
+                entry.getValue().setText(value.label);
                 entry.getValue().setTextColor(value==TerminalPermissionSettings.State.REVIEW?BLUE:
                         value==TerminalPermissionSettings.State.ALLOWED||value==TerminalPermissionSettings.State.ENABLED||
                         value==TerminalPermissionSettings.State.EXEMPT||value==TerminalPermissionSettings.State.UNRESTRICTED?
@@ -877,21 +876,17 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         updateVoiceStatus();
     }
     private boolean cameraAllowed(){return Build.VERSION.SDK_INT<23||checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED;}
-    private boolean setupLocked,waitingForSetting;
+    private boolean setupLocked;
     private Step setupStep;
     private String setupSession="",testEngine="";
     private Button heardButton;
     private android.content.SharedPreferences setupPreferences(){
         return getSharedPreferences("terminal_permissions",MODE_PRIVATE);
     }
-    private boolean manuallyConfirmed(Item item){
-        return setupPreferences().getBoolean("checked_"+item.name(),false);
-    }
     private Step nextSetupStep(){
         TerminalPermissionSettings reader=new TerminalPermissionSettings(this);
         return TerminalSetup.next(new TerminalSetup.Checks(){
             public TerminalPermissionSettings.State state(Item item){return reader.read(item);}
-            public boolean confirmed(Item item){return manuallyConfirmed(item);}
             public boolean testVoice(){return localVoice()&&runtime.voiceAllowed();}
             public boolean heard(){
                 String engine=selectedEngine();
@@ -911,15 +906,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         showSetup(step);
         return true;
     }
-    private String setupHelp(Step step){
-        if(!TerminalPermissionSettings.isXiaomi()){
-            if(step==Step.AUTOSTART)return "请在应用信息中允许自启动。若手机未提供此项，检查后返回确认。";
-            if(step==Step.BATTERY)return "在电池优化中选择所有应用，找到年票核验端，设置为不优化。";
-        }
-        if(step==Step.NOTIFICATIONS&&new TerminalPermissionSettings(this).read(Item.NOTIFICATIONS)==TerminalPermissionSettings.State.CHANNEL_OFF)
-            return "通知总开关已打开。请打开「核验端数据同步」通知。";
-        return step.help;
-    }
     private void showSetup(Step step){
         setupLocked=true;
         operationsSession="";
@@ -934,7 +920,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         progress.setPadding(0,0,0,dp(10));
         box.addView(progress);
         label(box,step.title);
-        TextView help=text(setupHelp(step),16,INK);
+        TextView help=text(step.help,16,INK);
         help.setLineSpacing(dp(5),1);
         help.setPadding(0,0,0,dp(14));
         box.addView(help);
@@ -956,65 +942,98 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 if(setupOwner(step,owner))showSpeechAccess(this::showAccount);
             });
         }else{
-            action(box,step==Step.CAMERA?"允许使用相机":"去设置",()->openSetupStep(step,owner),true);
-            action(box,"重新检查",()->{if(setupOwner(step,owner))showAccount();},false);
+            grantButton=action(box,"重新申请",()->requestSetupGrant(step,owner),true);
+            helperButton=action(box,"管理员处理",()->{
+                if(setupOwner(step,owner))new TerminalPermissionSettings(this).open(step.item);
+            },false);
+            helperButton.setVisibility(android.view.View.GONE);
+            main.post(()->requestSetupGrant(step,owner));
         }
-        LinearLayout note=card(root);
-        label(note,"设置完成后进入核验首页");
-        note.addView(text("已通过的项目自动跳过。设置期间人员同步和核验记录补传照常进行。",14,MUTED));
-        if(step!=Step.VOICE)main.post(()->{
-            if(!setupOwner(step,owner)||waitingForSetting||sessionDialog!=null||
-                    !runtime.requiredUpdateVersion().isEmpty())return;
-            showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
-                    .setTitle(step.title).setMessage(setupHelp(step))
-                    .setPositiveButton(step==Step.CAMERA?"去允许":"去设置",(d,w)->openSetupStep(step,owner))
-                    .setNegativeButton("返回引导",null).create());
-        });
+        TextView note=text("设置期间，人员同步和记录补传照常进行。",14,MUTED);
+        note.setPadding(dp(4),dp(8),dp(4),dp(8));
+        root.addView(note);
     }
-    private void openSetupStep(Step step,int owner){
-        if(!setupOwner(step,owner)||waitingForSetting)return;
+    private static final int GRANT_CAMERA=220,GRANT_NOTICES=221;
+    private Button grantButton,helperButton;
+    private int grantOwner=-1;
+    private boolean grantAttempted;
+
+    private String grantPermission(Step step){
+        return step==Step.CAMERA?Manifest.permission.CAMERA:Manifest.permission.POST_NOTIFICATIONS;
+    }
+    private boolean canRequestGrant(Step step){
+        if(Build.VERSION.SDK_INT<23||step==Step.VOICE)return false;
+        String permission=grantPermission(step);
+        if(step==Step.NOTIFICATIONS&&Build.VERSION.SDK_INT<33)return false;
+        return TerminalSetup.canPrompt(step,Build.VERSION.SDK_INT,
+                checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED,
+                setupPreferences().getBoolean("denied_"+permission,false),
+                shouldShowRequestPermissionRationale(permission));
+    }
+    private void grantHelp(Step step){
+        boolean retry=canRequestGrant(step);
+        grantButton.setEnabled(true);
+        helperButton.setVisibility(retry?android.view.View.GONE:android.view.View.VISIBLE);
+        grantButton.setText(retry?"重新申请":"重新检查");
+        status.setText(retry?"还没有允许，请点「重新申请」。":
+                "系统无法再弹出授权窗口，请联系管理员协助开启"+(step==Step.CAMERA?"相机。":"通知。"));
+    }
+    private void requestSetupGrant(Step step,int owner){
+        if(!setupOwner(step,owner)||grantOwner>=0||!runtime.requiredUpdateVersion().isEmpty())return;
         if(nextSetupStep()!=step){showAccount();return;}
-        waitingForSetting=true;
-        if(step==Step.CAMERA&&Build.VERSION.SDK_INT>=23&&(!setupPreferences().getBoolean("cameraAsked",false)||
-                shouldShowRequestPermissionRationale(Manifest.permission.CAMERA))){
-            requestCamera(false);
+        grantAttempted=true;
+        if(!canRequestGrant(step)){
+            grantHelp(step);
             return;
         }
-        if(!new TerminalPermissionSettings(this).open(step.item))waitingForSetting=false;
+        if(Build.VERSION.SDK_INT>=23){
+            grantOwner=owner;
+            grantButton.setEnabled(false);
+            status.setText("");
+            try{
+                requestPermissions(new String[]{grantPermission(step)},step==Step.CAMERA?GRANT_CAMERA:GRANT_NOTICES);
+            }catch(RuntimeException unavailable){
+                grantOwner=-1;
+                grantButton.setEnabled(true);
+                helperButton.setVisibility(android.view.View.VISIBLE);
+                status.setText("暂时无法申请权限，请重试或联系管理员。");
+            }
+        }
+    }
+    private void setupGrantResult(int request,int[] grants){
+        Step step=request==GRANT_CAMERA?Step.CAMERA:Step.NOTIFICATIONS;
+        int owner=grantOwner;
+        grantOwner=-1;
+        if(destroyed||owner!=pageVersion||setupStep!=step||!setupSession.equals(runtime.currentSessionId()))return;
+        if(grants.length>0)setupPreferences().edit().putBoolean("denied_"+grantPermission(step),
+                grants[0]!=PackageManager.PERMISSION_GRANTED).apply();
+        // The OS may deliver this before onResume. Never enter the home page
+        // based on a dialog result alone or immediately reopen a dismissed prompt.
+        main.post(this::resumeSetup);
     }
     private void completeSetupStep(Step step,int owner){
-        if(!setupOwner(step,owner))return;
-        if(step==Step.VOICE){
-            if(heardButton==null||heardButton.getVisibility()!=android.view.View.VISIBLE||
-                    testEngine.isEmpty()||!testEngine.equals(selectedEngine()))return;
-            setupPreferences().edit().putString("heardEngine",testEngine).apply();
-        }else if(!step.answer.isEmpty()&&new TerminalPermissionSettings(this).read(step.item)==TerminalPermissionSettings.State.REVIEW){
-            setupPreferences().edit().putBoolean("checked_"+step.item.name(),true).apply();
-        }
+        if(step!=Step.VOICE||!setupOwner(step,owner)||heardButton==null||
+                heardButton.getVisibility()!=android.view.View.VISIBLE||testEngine.isEmpty()||
+                !testEngine.equals(selectedEngine()))return;
+        setupPreferences().edit().putString("heardEngine",testEngine).apply();
         showAccount();
     }
     private void resumeSetup(){
-        if(!foreground||destroyed||!runtime.hasSession())return;
+        if(!foreground||destroyed||!runtime.hasSession()||grantOwner>=0)return;
         Step step=setupStep;
         if(step==null){
             if(accountPage&&!runtime.exitingSession()&&!runtime.loginExpired())requireSetup();
             return;
         }
-        int owner=pageVersion;
-        if(!setupOwner(step,owner))return;
+        if(!setupOwner(step,pageVersion))return;
         if(nextSetupStep()!=step){showAccount();return;}
-        if(!waitingForSetting)return;
-        waitingForSetting=false;
-        TerminalPermissionSettings.State state=new TerminalPermissionSettings(this).read(step.item);
-        if(state!=TerminalPermissionSettings.State.REVIEW||step.answer.isEmpty()){
-            status.setText("尚未完成，请按下方提示重新设置。");
-            return;
+        if(step!=Step.VOICE){
+            if(grantAttempted)grantHelp(step);
+            else {
+                int owner=pageVersion;
+                main.post(()->{if(!grantAttempted)requestSetupGrant(step,owner);});
+            }
         }
-        String answer=step==Step.AUTOSTART&&!TerminalPermissionSettings.isXiaomi()?"已检查自启动":step.answer;
-        showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
-                .setTitle("完成这一步了吗？").setMessage(setupHelp(step)+"\n\n手机不提供开关状态，请按实际设置确认。")
-                .setPositiveButton(answer,(d,w)->completeSetupStep(step,owner))
-                .setNegativeButton("重新设置",(d,w)->openSetupStep(step,owner)).create());
     }
     private void openAppPermissions(){
         try{startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName())));}
@@ -2262,8 +2281,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){
         super.onRequestPermissionsResult(request,permissions,grants);
+        if(request==GRANT_CAMERA||request==GRANT_NOTICES){setupGrantResult(request,grants);return;}
         if(request!=200)return;
-        if(setupStep==Step.CAMERA){main.post(this::resumeSetup);return;}
         if(refreshPermissions!=null)refreshPermissions.run();
         int owner=requestedScanPage;requestedScanPage=-1;
         if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED){

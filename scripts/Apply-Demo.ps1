@@ -101,7 +101,7 @@ foreach($screen in @($app.SelectNodes('activity'))) {
  if($screen.GetAttribute('name',$android) -eq 'com.baidu.liantian.LiantianActivity') { $lhFound=$true }
 }
 if(-not $lhFound) { throw 'Baidu fingerprint Activity missing. Restore the complete original Demo manifest before building.' }
-# Android 11+ hides TTS services unless explicitly declared (targetSdk 31).
+# Android 11+ hides TTS services unless explicitly declared.
 $queries = $xml.manifest.SelectSingleNode('queries')
 if($null -eq $queries) {
  $queries = $xml.CreateElement('queries')

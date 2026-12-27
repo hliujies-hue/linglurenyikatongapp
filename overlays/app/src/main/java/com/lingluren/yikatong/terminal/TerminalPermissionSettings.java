@@ -22,7 +22,7 @@ final class TerminalPermissionSettings {
     enum State {
         ALLOWED("已允许"), DENIED("未允许"), BLOCKED("受限制"), CHANNEL_OFF("渠道已关"),
         ENABLED("已开启"), DISABLED("未开启"), OPTIMIZED("系统优化中"),
-        EXEMPT("已豁免"), UNRESTRICTED("系统未限制"), REVIEW("需确认");
+        EXEMPT("已豁免"), UNRESTRICTED("系统未限制"), REVIEW("去设置");
         final String label;
         State(String label) { this.label = label; }
     }
@@ -47,6 +47,8 @@ final class TerminalPermissionSettings {
                 case NOTIFICATIONS:
                     NotificationManager manager = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
                     if (manager == null || Build.VERSION.SDK_INT < 24) return State.REVIEW;
+                    if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) return State.DISABLED;
                     if (!manager.areNotificationsEnabled()) return State.DISABLED;
                     if (Build.VERSION.SDK_INT >= 26) {
                         NotificationChannel channel = manager.getNotificationChannel(TerminalSyncService.CHANNEL);

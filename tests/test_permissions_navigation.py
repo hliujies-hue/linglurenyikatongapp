@@ -42,7 +42,7 @@ source = """
 public class PermissionNavigationTest {
     PermissionNavigationTest runtime=this,app=this;
     static class Build {static String BRAND="Redmi",MANUFACTURER="Xiaomi"; static class VERSION {static int SDK_INT=34;}}
-    static class android {static class Manifest {static class permission {static final String CAMERA="camera";}}}
+    static class android {static class Manifest {static class permission {static final String CAMERA="camera",POST_NOTIFICATIONS="notify";}}}
     static class PackageManager {static int PERMISSION_GRANTED=0;}
     static class Context {static int NOTIFICATION_SERVICE=0,ACTIVITY_SERVICE=1,POWER_SERVICE=2;}
     static class NotificationChannel {int importance=1;int getImportance(){return importance;}}
@@ -57,7 +57,7 @@ public class PermissionNavigationTest {
     static class ActivityManager {boolean restricted=true;boolean isBackgroundRestricted(){return restricted;}}
     static class PowerManager {boolean exempt;boolean isIgnoringBatteryOptimizations(String pkg){return exempt;}}
     static class TextToSpeech {static final int ERROR_NETWORK=-6,ERROR_NETWORK_TIMEOUT=-7,ERROR_NOT_INSTALLED_YET=-9,ERROR_OUTPUT=-5;}
-    final String name="pkg";int camera=-1;
+    final String name="pkg";int camera=-1,notifications=0;
     boolean install,failed,foreground,destroyed,expired,exit,active=true;
     String operationsSession="mine",session="mine";
     int pageVersion=6,returnFromSettingsPage=6;
@@ -67,7 +67,7 @@ public class PermissionNavigationTest {
     ActivityManager am=new ActivityManager();
     PowerManager pm=new PowerManager();
     Object getSystemService(int id){if(failed)throw new SecurityException();return id==0?nm:id==1?am:pm;}
-    int checkSelfPermission(String key){return camera;}
+    int checkSelfPermission(String key){return key.equals("camera")?camera:notifications;}
     boolean canRequestPackageInstalls(){return install;}
     PermissionNavigationTest getPackageManager(){return this;}
     boolean hasSession(){return active;} boolean exitingSession(){return exit;} boolean loginExpired(){return expired;}
@@ -85,7 +85,9 @@ public class PermissionNavigationTest {
         t.check(Item.CAMERA,State.DENIED);t.camera=0;t.check(Item.CAMERA,State.ALLOWED);
         t.check(Item.INSTALL,State.DENIED);t.install=true;t.check(Item.INSTALL,State.ALLOWED);
         t.check(Item.BACKGROUND,State.BLOCKED);t.am.restricted=false;t.check(Item.BACKGROUND,State.UNRESTRICTED);
-        t.check(Item.NOTIFICATIONS,State.ENABLED);t.nm.channel.importance=0;t.check(Item.NOTIFICATIONS,State.CHANNEL_OFF);
+        t.check(Item.NOTIFICATIONS,State.ENABLED);
+        t.notifications=-1;t.check(Item.NOTIFICATIONS,State.DISABLED);t.notifications=0;
+        t.nm.channel.importance=0;t.check(Item.NOTIFICATIONS,State.CHANNEL_OFF);
         t.nm.enabled=false;t.check(Item.NOTIFICATIONS,State.DISABLED);
         t.failed=true;t.check(Item.NOTIFICATIONS,State.REVIEW);t.failed=false;
         Build.BRAND=Build.MANUFACTURER="Android";

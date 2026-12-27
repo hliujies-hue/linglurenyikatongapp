@@ -5,7 +5,7 @@ if(signingFile.exists()) signingFile.withInputStream { signing.load(it) }
 apply plugin: 'com.android.application'
 
 android {
-    compileSdkVersion 29
+    compileSdkVersion 34
     useLibrary 'android.test.runner', false
     useLibrary 'android.test.base', false
 //    buildToolsVersion "33.0.1"
@@ -13,9 +13,9 @@ android {
         applicationId "com.lingluren.yikatong.terminal"
         testInstrumentationRunner "com.lingluren.yikatong.terminal.TerminalScaleRunner"
         minSdkVersion 21
-        targetSdkVersion 31
-        versionCode 208
-        versionName "0.7.89-guide"
+        targetSdkVersion 33
+        versionCode 209
+        versionName "0.7.90-access"
 
         ndk {
             moduleName "facesdk"

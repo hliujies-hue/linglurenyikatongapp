@@ -1,5 +1,13 @@
 # 核验端需求与进度台账
 
+## YKT-OPS-094　2026-12-27　检票员直接使用系统授权弹窗
+
+- 208 的小米人工确认可被随意点击，不能作为真实系统授权。检票员不再承担辨认系统设置层级的工作。对相机和 Android 13 以上的通知使用系统运行时请求，只认返回后系统实读状态；首次拒绝停在引导页，不循环请求，不擅自打开设置。关闭通知渠道等无法再次弹窗的场景留给管理员处理。语音沿用真实试听，更新权限不在启动时申请。
+- 使用 Android 34 平台编译应用模块并以 API 33 为目标，使通知弹窗可由程序在登录后请求。兼容下限仍为 API 21，厂商模块和原签名保留。关联核对登录、恢复、息屏服务、相机、免打扰、语音、升级和会话退出。核验与后台同步、回执独立。
+- 最新明确要求优先于 093。小米省电策略、自启动只放在维护页的 APP权限管理，不提醒、不拦截，不保存或采信“已设置”。系统后台限制在维护页展示。相机／通知在支持的系统上按需直接弹授权框，系统拒绝后不反复请求，只有用户主动点击管理员处理才打开相应设置。已通过的项目和当前引擎已确认的试听自动跳过。具体入口 TerminalSetup.next / canPrompt、TerminalPermissionSettings.read 和 TerminalEntryActivity.requestSetupGrant / setupGrantResult / resumeSetup。参照 [Android 通知权限](https://developer.android.com/develop/ui/views/notifications/notification-permission?hl=zh-cn) 和小米的[自启动](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1624)、[省电策略](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1628)说明。
+- 基于终端 7ea9567e0eeaadd3e99a87dcdf85b0836d69985b。本地正式签名构建 209 / 0.7.90-access，minSdk 21，targetSdk 33，测试脚本 32/32，含 test_setup_checklist.py 的 API 21–36 授权分支模拟、通知渠道关闭、权限撤销、引导与维护隔离。Lint 0 错误，432 条警告，Android Gradle 插件提示未在 compileSdk 34 上充分验证，另有旧工具链及 META-INF 提示。testReleaseUnitTest 没有源文件，未计入。SHA-256 476DEAAFC588F66285E0545318A5AB854C350947283381A81ADB2005BBEBF890，签名 v1/v2 和原证书校验通过。
+- 已按允许仅覆盖原小米测试机，安装前两次核实待同步、待回执、待确认均为 0。机内哈希匹配。已有授权，冷启动保留原账号，直接进入七步沟·检票口首页，平台在线、人员库就绪，23:58 正式平台收到一台 209 上报，1426 名本地人员、待确认 0。12 月 27 日该账号核验 39、通过 22、拒绝 17、待生效 0。未代点系统授权、未改开关、未制造核验记录。用户自行测试，不清除已有权限，未在真机做首次安装、拒绝授权和语音引擎更换。未上传平台，线上最新与强更仍为 0.7.81-download。证据 output/YKT-OPS-084/apk209.log、app209-tests.log、apk209-verify.log、screens/install209.txt、screens/209-apk.txt、live209.log。
+
 ## YKT-OPS-093　2026-12-27　登录后必须完成使用前设置
 
 - 最新确认优先于 092。登录成功、原会话恢复时，先按顺序检查相机、同步通知、息屏省电、自启动、可读的后台限制与已启用的播报。未完成时不构建首页，不开相机预览，不显示底部导航。返回键退出到后台，回执、补传、心跳与退出流程继续。强更及原账号恢复保护不变。安装更新仍仅在安装时申请。

@@ -20,6 +20,7 @@ if($DeferTests) {
 }
 $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 if(-not (Test-Path (Join-Path $env:ANDROID_HOME 'platforms\android-29\android.jar'))) { throw 'Android platform 29 missing' }
+if(-not (Test-Path (Join-Path $env:ANDROID_HOME 'platforms\android-34\android.jar'))) { throw 'Android platform 34 missing' }
 [IO.File]::WriteAllText((Join-Path $work 'local.properties'),'sdk.dir='+$env:ANDROID_HOME.Replace('\','/')+"`n",(New-Object Text.UTF8Encoding($false)))
 & (Join-Path $PSScriptRoot 'Apply-Demo.ps1')
 if($QueueJob) { & (Join-Path $PSScriptRoot 'Apply-QueuedBuild.ps1') -JobFile $QueueJob }
