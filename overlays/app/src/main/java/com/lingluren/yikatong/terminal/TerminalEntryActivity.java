@@ -42,7 +42,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private TextView[] maintenanceMetrics;
     private TextView brandHeading,brandSubtitle,brandSupport,appNotice,deviceNameView;
     private TextView previewGuide,connectionState,registrationState;
-    private Button syncStart,retryReceipt;
+    private Button retryReceipt;
     private boolean pageOpenedWithSession;
     private String loginRestoreMessage="";
     private ImageView brandIcon,brandDevice;
@@ -664,7 +664,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         liveBanner=null;liveTitle=null;scanIndicator=null;liveIcon=null;rescanButton=null;
         dismissSessionDialog();
         pageBack=null;
-        previewGuide=null;connectionState=null;registrationState=null;syncStart=null;retryReceipt=null;loginRestoreMessage="";
+        previewGuide=null;connectionState=null;registrationState=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="景区工作人员登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
         if(home||login||"设备维护".equals(title)||"核验记录".equals(title))operationsSession="";
         // A tap queued on a previous tab can race the release notification.
@@ -1595,7 +1595,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         TerminalActivationGate.State authorization=license.state();
         long total=runtime.loadTotal(),loaded=runtime.loadedFaces();JSONObject p=runtime.uiProfile();long local=p.optLong("localFaces");
         boolean loadedReady=runtime.libraryReady(),failed=runtime.libraryFailed();loadRing.setState(loadedReady&&!runtime.loginExpired(),failed||runtime.loginExpired());loadRing.setProgress(loadedReady?local:loaded,loadedReady?local:total);
-        loadText.setText(runtime.loginExpired()?"登录已失效\n请先重新验证当前账号":!authorization.authorized()?"算法授权："+authorizationStatus(authorization)+"\n授权后处理人员特征":failed?"本地特征加载失败\n请打开设备诊断查看原因":loadedReady?(p.has("localFaces")?"当前本地特征："+local+" 人\n"+(local==0?"暂无可检索人员特征":"本地检索库已就绪"):"算法已就绪\n本地人数等待平台状态刷新"):(loaded+" / "+total+" 人\n加载用时 "+runtime.loadElapsed()/1000+" 秒"));
+        loadText.setText(runtime.loginExpired()?"登录已失效\n请先重新验证当前账号":!authorization.authorized()?"算法授权："+authorizationStatus(authorization)+"\n授权后处理人员特征":failed?"本地特征加载失败\n请在维护页打开连接与诊断":loadedReady?(p.has("localFaces")?"当前本地特征："+local+" 人\n"+(local==0?"暂无可检索人员特征":"本地检索库已就绪"):"算法已就绪\n本地人数等待平台状态刷新"):(loaded+" / "+total+" 人\n加载用时 "+runtime.loadElapsed()/1000+" 秒"));
         JSONObject ops=p.optJSONObject("syncOperations");
         if(syncValues!=null){syncValues[0].setText(count(ops,"upsert"));syncValues[1].setText(count(ops,"delete"));syncValues[2].setText(count(p,"pendingReceipts"));syncValues[3].setText(count(p,"pendingEvents"));}
         String stamp=p.optString("serverTime");
@@ -1603,7 +1603,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         syncDetail.setText("待同步人员任务  "+count(p,"pendingPeople")+"\n平台配置  "+(p.optBoolean("platformSynced")?"已同步":"等待同步")
             +(p.optBoolean("deferredSync")?"\n后台正在核对新增会员":"")
             +"\n最近同步  "+(stamp.isEmpty()?"尚未获取":stamp));
-        refreshSyncStart();
         if(syncAuthorization!=null)syncAuthorization.setVisibility(authorization.authorized()?android.view.View.GONE:android.view.View.VISIBLE);
     }
     private LinearLayout dialogInput(EditText input){LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);input.setTextSize(16);input.setMinimumHeight(dp(52));box.setPadding(dp(24),dp(8),dp(24),dp(8));input.setBackground(background(0xfff3f7fc,0xffdbe6f3));input.setPadding(dp(14),dp(12),dp(14),dp(12));box.addView(input,new LinearLayout.LayoutParams(-1,-2));return box;}
@@ -1817,21 +1816,15 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             });
         }));dialog.show();
     }
-    private boolean allowedSyncStart(){
-        return authorized&&runtime.canStartScan()&&!runtime.hasReview()&&!runtime.accountRequiresExit()
-            &&runtime.verifyModes()!=VerifyMode.UNAVAILABLE;
-    }
-    private void refreshSyncStart(){
-        if(syncStart!=null)syncStart.setEnabled(allowedSyncStart());
-    }
-    private void addSyncStart(LinearLayout box){
+    private void addSyncAction(LinearLayout box){
         final int owner=pageVersion;
         final String session=runtime.currentSessionId();
-        syncStart=action(box,"开始核验",()->{
-            if(destroyed||!foreground||owner!=pageVersion||!session.equals(runtime.currentSessionId())||!allowedSyncStart())return;
-            if(cameraAllowed())showScan();else requestCamera(true);
+        action(box,"立即同步",()->{
+            if(destroyed||!foreground||!syncPage||owner!=pageVersion||session.isEmpty()
+                ||!session.equals(runtime.currentSessionId()))return;
+            // The runtime coalesces retries and preserves the original receipt queue.
+            runtime.retry();
         },true);
-        refreshSyncStart();
     }
     private void showSyncPage(){
         showSyncPage(maintenancePage?this::showMaintenance:this::showAccount);
@@ -1839,13 +1832,12 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void showSyncPage(Runnable parent){
         LinearLayout root=page("人员同步");syncPage=true;pageBack=parent;status.setText(TerminalMessages.friendly(lastState));
         LinearLayout loading=card(root);label(loading,"本机人员库");LinearLayout progress=new LinearLayout(this);progress.setGravity(android.view.Gravity.CENTER_VERTICAL);loadRing=new TerminalProgressView(this);int ring=compact()?76:96;progress.addView(loadRing,new LinearLayout.LayoutParams(dp(ring),dp(ring)));loadText=text("",compact()?16:17,INK);loadText.setPadding(dp(16),0,0,0);progress.addView(loadText,new LinearLayout.LayoutParams(0,-2,1));loading.addView(progress);
-        addSyncStart(loading);
+        addSyncAction(loading);
         LinearLayout changes=card(root);label(changes,"同步进度");syncValues=new TextView[4];String[] labels={"待写入人员","待删除人员","人员待回执","核验待确认"};for(int i=0;i<labels.length;i++)syncValues[i]=row(changes,labels[i],"读取中…");
         syncDetail=text("",13,MUTED);syncDetail.setPadding(0,dp(12),0,0);changes.addView(syncDetail);
         syncAuthorization=action(root,"算法授权",()->showActivation(()->showSyncPage(parent)),true);updateSync();
         changes.addView(text("人员回执用于确认名单更新。核验记录由本机自动补传，请勿重复刷脸。",14,MUTED));
         if(runtime.loginExpired())action(root,"重新验证当前账号",this::showReauthentication,false);
-        action(root,"立即同步",runtime::retry,false);action(root,"设备诊断",()->showDiagnostics(()->showSyncPage(parent)),false);
         action(root,"返回核验首页",this::showAccount,false);
     }
     private String deviceTime(long time){if(time<=0)return "尚无记录";SimpleDateFormat fmt=new SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA);fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));return fmt.format(new java.util.Date(time));}
@@ -2050,7 +2042,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void resumeGrantedScan(){
         if(!foreground||grantedScanPage<0)return;
         int owner=grantedScanPage;grantedScanPage=-1;
-        if(owner==pageVersion&&(accountPage||resultPage||syncPage||maintenancePage)&&cameraAllowed()
+        if(owner==pageVersion&&(accountPage||resultPage)&&cameraAllowed()
                 &&permissionSession.equals(runtime.currentSessionId())&&permissionNetwork==runtime.startNetworkGeneration())showScan();
     }
     @Override protected void onPostResume(){super.onPostResume();resumeGrantedScan();}

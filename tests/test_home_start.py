@@ -8,7 +8,7 @@ src = (root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/Termin
 home = src[src.index("    private void showAccount()"):src.index("        LinearLayout metrics=card(root)")]
 click = home[home.index("startButton=action(workspace,homeAction(),()->{") + len("startButton=action(workspace,homeAction(),()->{"):home.rindex("        },true);")]
 methods = src[src.index("    private Runnable pendingStart;"):src.index("    private void addStaffNotice(")]
-methods += src[src.index("    private boolean allowedSyncStart("):src.index("    private void showSyncPage(")]
+methods += src[src.index("    private void addSyncAction("):src.index("    private void showSyncPage(")]
 methods += src[src.index("    private void resumeGrantedScan("):src.index("    @Override protected void onPostResume(")]
 scan = src[src.index("    private void showScan(VerifyMode requested)"):src.index("    private boolean syncPage")]
 con = src[src.index('continueVerification=pageActionPair("继续核验"'):src.index("    @Override public void onBackPressed()")]
@@ -17,7 +17,10 @@ assert "waitForStart(requested)" in scan and "waitForStart(null)" in con
 assert 'menu(sync,"查看人员同步与核验回执",this::showSyncPage)' in src
 maintenance = src[src.index("    private void showMaintenance()"):src.index("    private void startScanning()")]
 assert "addSyncStart(" not in maintenance and '"开始核验"' not in maintenance
-assert 'addSyncStart(loading);' in src and 'refreshSyncStart();' in src
+sync = src[src.index("    private void addSyncAction("):src.index("    private String deviceTime(")]
+assert 'addSyncAction(loading);' in sync and sync.count('"立即同步"')==1
+assert '"设备诊断"' not in sync and '"开始核验"' not in sync and '"返回核验首页"' in sync
+assert "showScan(" not in sync and "requestCamera(" not in sync
 for view, key in [("maintenanceAccount", "accountName"), ("maintenanceScenic", "scenicName")]:
     assert view + '=miniRow(' in src and view + '=null;' in src
     assert view + '.setText(profile.optString("' + key + '"' in maintenance
@@ -62,9 +65,9 @@ public class TerminalEntryActivity {
     }
     static class LinearLayout {}
     static class Button {boolean enabled;Runnable tap;void setEnabled(boolean value){enabled=value;}}
-    Button syncStart;
+    Button syncAction;
     Button action(LinearLayout parent,String title,Runnable tap,boolean primary){
-        ok(primary&&title.equals("开始核验"));Button b=new Button();b.tap=tap;return b;
+        ok(primary&&title.equals("立即同步"));Button b=new Button();b.tap=tap;syncAction=b;return b;
     }
     boolean syncPage,maintenancePage;
     String permissionSession="";
@@ -101,21 +104,27 @@ public class TerminalEntryActivity {
         a=new TerminalEntryActivity();a.waitForStart(VerifyMode.SINGLE);a.runtime.precheck=true;
         a.progressPendingStart();ok(a.launches==1&&a.page.equals("SINGLE")&&a.main.task==null);
         SystemClock.t+=24000;a.runtime.ready=true;a.progressPendingStart();ok(a.launches==1);
-        for(boolean maintain:new boolean[]{true,false}){
-            a=new TerminalEntryActivity();a.accountPage=false;a.maintenancePage=maintain;a.syncPage=!maintain;
-            a.addSyncStart(new LinearLayout());ok(!a.syncStart.enabled);
-            a.runtime.precheck=true;a.refreshSyncStart();ok(a.syncStart.enabled);
-            a.runtime.review=true;a.refreshSyncStart();a.syncStart.tap.run();ok(!a.syncStart.enabled&&a.launches==0);
-            a.runtime.review=false;a.runtime.mode=VerifyMode.UNAVAILABLE;a.refreshSyncStart();ok(!a.syncStart.enabled);
-            a.runtime.mode=VerifyMode.CHOOSE;a.refreshSyncStart();a.syncStart.tap.run();ok(a.launches==1);
-            a.camera=false;a.syncStart.tap.run();ok(a.permissions==1);
-            a.camera=true;a.permissionSession=a.runtime.session;a.permissionNetwork=a.runtime.network;
-            a.grantedScanPage=a.pageVersion;a.foreground=false;a.resumeGrantedScan();ok(a.launches==1);
-            a.foreground=true;a.resumeGrantedScan();a.resumeGrantedScan();ok(a.launches==2);
-            a.grantedScanPage=a.pageVersion;a.runtime.network++;a.resumeGrantedScan();ok(a.launches==2);
+        // Personnel sync never requests the camera, even with a ready library.
+        a=new TerminalEntryActivity();a.accountPage=false;a.syncPage=true;
+        a.addSyncAction(new LinearLayout());a.camera=false;a.syncAction.tap.run();
+        ok(a.runtime.retries==1&&a.launches==0&&a.permissions==0);
+        a.runtime.ready=true;a.camera=true;a.syncAction.tap.run();
+        ok(a.runtime.retries==2&&a.launches==0&&a.permissions==0);
+        a.foreground=false;a.syncAction.tap.run();a.foreground=true;
+        a.runtime.session="other";a.syncAction.tap.run();a.runtime.session="one";
+        a.pageVersion++;a.syncAction.tap.run();ok(a.runtime.retries==2);
+        a.permissionSession=a.runtime.session;a.permissionNetwork=a.runtime.network;
+        a.grantedScanPage=a.pageVersion;a.resumeGrantedScan();ok(a.launches==0);
+        a.syncPage=false;a.maintenancePage=true;a.grantedScanPage=a.pageVersion;
+        a.resumeGrantedScan();ok(a.launches==0);
+        for(boolean home:new boolean[]{true,false}){
+            a=new TerminalEntryActivity();a.accountPage=home;a.resultPage=!home;a.runtime.ready=true;
+            a.permissionSession=a.runtime.session;a.permissionNetwork=a.runtime.network;
+            a.grantedScanPage=a.pageVersion;a.foreground=false;a.resumeGrantedScan();ok(a.launches==0);
+            a.foreground=true;a.resumeGrantedScan();a.resumeGrantedScan();ok(a.launches==1);
+            a.grantedScanPage=a.pageVersion;a.runtime.network++;a.resumeGrantedScan();ok(a.launches==1);
             a.runtime.network--;a.grantedScanPage=a.pageVersion;a.runtime.session="other";
-            a.resumeGrantedScan();a.syncStart.tap.run();ok(a.launches==2);
-            a.runtime.session="one";a.pageVersion++;a.syncStart.tap.run();ok(a.launches==2);
+            a.resumeGrantedScan();ok(a.launches==1);
         }
         a=new TerminalEntryActivity();a.authorized=false;a.checkingAuthorization=true;a.tap();a.runtime.ready=true;a.progressPendingStart();
         ok(a.launches==0);a.authorized=true;a.checkingAuthorization=false;a.progressPendingStart();ok(a.launches==1);
