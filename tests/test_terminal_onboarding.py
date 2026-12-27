@@ -6,7 +6,7 @@ import tempfile
 terminal = Path(__file__).resolve().parents[1] / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
 source = (terminal / "TerminalRuntime.java").read_text(encoding="utf-8")
 begin = source.index("    public synchronized void login(")
-end = source.index("    private void ensureSharedLibrary(", begin)
+end = source.index("\n    }", begin) + len("\n    }")
 login = source[begin:end]
 begin = source.index("    void probePlatform(")
 end = source.index("    private String terminalRateProof(", begin)
@@ -19,6 +19,7 @@ status_labels = activity[activity.index("    private String authorizationStatus(
 primary_action = activity[activity.index("    private String homeAction("):activity.index("    private void addStaffNotice(")]
 on_primary_click = activity[activity.index("        startButton=action(workspace,homeAction()"):activity.index("        LinearLayout metrics=card(root)")]
 assert on_primary_click.index("if(!authorized){showActivation();return;}") < on_primary_click.index("if(cameraAllowed())showScan()")
+assert on_primary_click.index("if(!authorized){showActivation();return;}") < on_primary_click.index("if(!runtime.canStartScan())")
 
 harness = r"""
 package com.lingluren.yikatong.terminal;

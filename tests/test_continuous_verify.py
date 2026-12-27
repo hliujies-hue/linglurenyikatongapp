@@ -24,10 +24,10 @@ assert startup.index("prepare()") < startup.index("heartbeat(true)") and "pendin
 assert "syncPeople(" not in startup
 
 methods = "".join([
-    section(runtime, "    public void frame(", "    private void recognitionTimedOut("),
+    section(runtime, "    public void frame(", "    private volatile long nextPrecheckFrame"),
     section(runtime, "    public boolean visitorLeft(", "    private void connect("),
     section(runtime, "    private static String guidance(", "    private void localFeedback("),
-    section(activity, "    @Override public boolean canPromptRepeat(", "    private void refreshScanIndicator("),
+    section(activity, "    @Override public boolean canPromptRepeat(", "    private void updateRescanButton("),
     section(activity, "    private void showRepeatedScan(", "    private void voiceSample("),
     section(activity, "    private void updateRescanButton(", "    private boolean syncPage,"),
     section(activity, "    private void updateScanReadiness(", "    @Override public void communication("),
@@ -95,7 +95,7 @@ class ContinuousTest {
         public void diagnostics(String s){ContinuousTest.this.diagnostics(s);}
         public boolean canPromptRepeat(boolean returning){return ContinuousTest.this.canPromptRepeat(returning);}
     };
-    final View resultView=new View(),diagnosticView=new View(),startButton=new View(),rescanButton=new View(),
+    final View resultView=new View(),diagnosticView=new View(),startButton=new View(),rescanButton=new View(),scanIndicator=new View(),
         liveIcon=new View(),liveTitle=new View(),liveBanner=new View(),camera=new View(),cameraPreview=new View();
     boolean nextVisitorPending,local=true,platform=true,mutedNext;int nextCount;
     Runnable clearLiveResult;
@@ -107,9 +107,16 @@ class ContinuousTest {
     int repeatCount;
     boolean waitingForLiveReceipt,matchPending,review,destroyed,rearmUnjournaledAttempt;
     boolean foreground=true,scanPage=true,scanning=true,authorized=true,ready=true;
+    boolean preparing,precheckVisible;
+    String scanSession="original",session="original";
+    long scanNetwork=7,network=7;
     int pageResults,speeches;
     final List<Long> journal=new ArrayList<>();
     boolean ready(){return ready;}
+    boolean preparingScan(){return preparing&&!ready;}
+    String currentSessionId(){return session;}
+    long startNetworkGeneration(){return network;}
+    void precheckFrame(byte[] bytes,int width,int height,int rotation){}
     boolean hasReview(){return review;}
     boolean libraryReady(){return true;}
     boolean hasCurrentNetwork(long connection){return true;}
@@ -124,7 +131,6 @@ class ContinuousTest {
     }
     void stopSpeech(){speechUtterance="";}
     void updateStaffNotice(){}
-    void refreshScanIndicator(){}
     JSONObject feedbackMessage(String key){
         check(key.equals("repeat")||key.equals("nextVisitor"),"wrong feedback");
         return mutedNext&&key.equals("nextVisitor")?new JSONObject():null;
@@ -151,6 +157,41 @@ class ContinuousTest {
     void ack(){review=false;updateScanReadiness("",true);}
     static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
     __METHODS__
+    void cold(VerifyMode mode){
+        scanMode=activeMode=mode;
+        ready=false;preparing=true;
+        updateScanReadiness("正在加载本地特征 563 / 1282",false);
+        check(scanState==ScanState.RUNNING&&precheckVisible&&resultView.text.contains("暂勿放行"),"precheck prompt");
+        check(startButton.enabled&&!rescanButton.enabled&&scanIndicator.text.contains("人脸预检"),"pause and rescan");
+        check(!result("核验通过","请放行",true,"pass")&&!result("人员不存在","",false,"noMatch"),"stale decision during precheck");
+        diagnostics("请正对镜头");
+        updateScanReadiness("正在加载本地特征 660 / 1282",false);
+        check(diagnosticView.text.equals("请正对镜头")&&scanIndicator.text.indexOf("1282")==-1,"overwrote live guide with sync text");
+        sample(1,1000);sample(1,1300);sample(-1,25000);sample(-1,26000);
+        check(actor.queued==null&&pageResults==0&&speeches==0&&scanState==ScanState.RUNNING,"early decision or camera interruption");
+        preparing=false;ready=true;
+        updateScanReadiness("",true);
+        check(scanState==ScanState.RUNNING&&!precheckVisible&&resultView.text.equals(mode==VerifyMode.SINGLE?"正在核验":"连续核验中"),"same-page promotion");
+        sample(1,27000);check(actor.queued==null,"stale frame counted");
+        sample(1,27200);deliver();
+        check(journal.equals(List.of(1L)),"fresh admission without second start");
+    }
+    void interruptedCold(){
+        ready=false;preparing=true;updateScanReadiness("",false);
+        preparing=false;updateScanReadiness("网络已断开",false);
+        check(scanState==ScanState.UNAVAILABLE&&!startButton.enabled,"network loss");
+        preparing=true;updateScanReadiness("",false);
+        check(scanState==ScanState.PAUSED&&startButton.enabled,"manual resume missing");
+        ready=true;updateScanReadiness("",true);
+        check(scanState==ScanState.PAUSED,"restoration automatically opened the camera");
+        scanState=ScanState.RUNNING;network++;
+        updateScanReadiness("迟到的心跳",true);
+        check(scanState==ScanState.PAUSED&&!result("通过","",true,"pass"),"route change kept the old camera");
+        scanState=ScanState.STARTING;network--;session="new";
+        updateScanReadiness("已连接",true);
+        check(scanState==ScanState.PAUSED&&!result("通过","",true,"pass"),"session change kept the previous camera");
+        System.out.println("PASS: precheck guides, manual pause, session with single and continuous transitions, fresh frames only");
+    }
     void run(){
         sample(1,1000);sample(-2,1200);sample(1,1400);
         check(actor.queued==null,"multi-face must interrupt stability");
@@ -290,7 +331,11 @@ class ContinuousTest {
         setScanState(ScanState.PAUSED);showNextVisitorIfReady();check(nextCount==2,"background voice");
         System.out.println("PASS: slow receipt, speech sequencing, local and platform mute, targeted member updates");
     }
-    public static void main(String[] args){new ContinuousTest().run();new ContinuousTest().delayed();new ContinuousTest().stress();}
+    public static void main(String[] args){
+        new ContinuousTest().cold(VerifyMode.SINGLE);new ContinuousTest().cold(VerifyMode.CONTINUOUS);
+        new ContinuousTest().interruptedCold();
+        new ContinuousTest().run();new ContinuousTest().delayed();new ContinuousTest().stress();
+    }
 }
 """
 with tempfile.TemporaryDirectory(prefix="ykt-continuous-") as work:

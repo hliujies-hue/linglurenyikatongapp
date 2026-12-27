@@ -17,6 +17,8 @@ scan = activity[activity.index('private void showScan(VerifyMode requested)'):ac
 assert 'startScanning(true);' in scan and 'new ScrollView' not in scan
 assert 'if(cameraAllowed())showScan();else requestCamera(true);' in activity
 assert 'runtime.startCamera(newRound,scanMode)' in activity
+assert 'if(!runtime.canStartScan()){waitForStart(requested);return;}' in scan
+assert 'add("重新识别当前人员").setEnabled(runtime.ready())' in scan
 assert 'verifyLive(epoch,connection,matchedAt,TerminalProtocol.liveRequest(event,mode.name()))' in runtime
 assert 'event.put("verifyMode"' not in runtime and 'store.recordVerificationFailure(event,reason)' in runtime
 assert 'if(!verifyModes().allows(mode))return false;' in runtime
@@ -46,12 +48,13 @@ class ScanResultFlowTest {
     static class SystemClock {static long now;static long elapsedRealtime(){return now;}}
     static final long LIVE_RESULT_WINDOW_MS=6000;
     final TerminalAttemptGate gate=new TerminalAttemptGate();
-    boolean scanning,ready=true,review,newRoundPending;
+    boolean scanning,ready=true,review,newRoundPending,precheck;
     long viewEpoch,nextTick;
     String presentedEventId="",presentedSession="";
     long presentedEpoch=-1,presentedAt;
     void refreshNetwork(){}
     boolean ready(){return ready;}
+    boolean canStartScan(){return ready||precheck;}
     boolean hasReview(){return review;}
     VerifyMode activeMode=VerifyMode.SINGLE,available=VerifyMode.SINGLE;
     VerifyMode verifyModes(){return available;}
@@ -98,6 +101,15 @@ class ScanResultFlowTest {
         check(!gate.decision(0,"NO_MATCH",at+700),"same presentation submitted twice");
     }
     public static void main(String[] args){
+        ScanResultFlowTest cold=new ScanResultFlowTest();
+        cold.ready=false;
+        check(!cold.startCamera(true,VerifyMode.SINGLE),"unavailable camera opened");
+        cold.precheck=true; cold.review=true;
+        check(!cold.startCamera(true,VerifyMode.SINGLE),"precheck opened despite pending review");
+        cold.review=false;
+        check(cold.startCamera(true,VerifyMode.SINGLE)&&cold.scanning&&!cold.ready(),"precheck cannot start during load");
+        cold.pauseCamera();cold.ready=true;
+        check(!cold.scanning,"pause during precheck rearmed itself");
         ScanResultFlowTest auto=new ScanResultFlowTest();
         check(!auto.startCamera(true,VerifyMode.CONTINUOUS),"continuous bypassed policy");
         auto.available=VerifyMode.CHOOSE;

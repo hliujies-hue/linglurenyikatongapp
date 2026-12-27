@@ -55,6 +55,21 @@ public final class TerminalFaceEngine {
     }
     public void restoreBatch(TerminalStore store,Progress progress){
         if(restore==null||ready)return;
+        try {
+            restoreNextSlice(store);
+            progress.update(restore.loaded(),restore.total(),android.os.SystemClock.elapsedRealtime()-restoreStarted);
+            if(restore.done()){
+                store.endFaceRestore();
+                ready=true;
+                restore=null;
+            }
+        } catch(RuntimeException|LinkageError failed){
+            store.endFaceRestore();
+            invalidateLibrary();
+            throw failed;
+        }
+    }
+    private void restoreNextSlice(TerminalStore store){
         restore.step((id,limit)->{
             final Cursor cursor=store.faceBatch(id,limit);
             return new TerminalIndexRestore.Rows(){
@@ -64,9 +79,6 @@ public final class TerminalFaceEngine {
                 public void close(){cursor.close();}
             };
         },(id,bytes)->indexLedger.restore(nativeIndex,id,bytes),android.os.SystemClock::elapsedRealtime,128,40);
-        progress.update(restore.loaded(),restore.total(),android.os.SystemClock.elapsedRealtime()-restoreStarted);
-        ready=restore.done();
-        if(ready)restore=null;
     }
     public void applySettings(){
         BaseConfig c=SingleBaseConfig.getBaseConfig();
@@ -165,24 +177,37 @@ public final class TerminalFaceEngine {
         expiry.removeCallbacks(clearUnknown);
         unknownFrames.clear();
     }
+    private Match checkFace(BDFaceImageInstance image,FaceInfo[] faces){
+        if(faces==null||faces.length==0){diagnostics="未检测到人脸";return new Match(false,0,"");}
+        diagnostics="正在检测人脸质量";
+        if(faces.length!=1)return new Match(true,0,"GUIDE_SINGLE_FACE");
+        FaceInfo f=faces[0];BaseConfig c=SingleBaseConfig.getBaseConfig();
+        if(Math.abs(f.yaw)>c.getGesture()||Math.abs(f.roll)>c.getGesture()||Math.abs(f.pitch)>c.getGesture())return new Match(true,0,"GUIDE_POSE");
+        if(f.bluriness>c.getBlur())return new Match(true,0,"GUIDE_BLUR");
+        if(f.illum<c.getIllumination())return new Match(true,0,"GUIDE_LIGHT");
+        if(!quality(f))return new Match(true,0,"GUIDE_OCCLUSION");
+        float threshold=c.getRgbLiveScore();
+        if(!finite(threshold)||threshold<=0||threshold>1)throw new IllegalStateException("活体阈值无效");
+        float score=live.silentLive(BDFaceSDKCommon.LiveType.BDFACE_SILENT_LIVE_TYPE_RGB,image,f.landmarks,threshold);
+        diagnostics=String.format(java.util.Locale.US,"RGB活体：%.3f / %.3f",score,threshold);
+        if(!finite(score)||score<threshold)return new Match(true,0,"LIVENESS_FAILED");
+        return null;
+    }
+    // Guidance only. No template, candidate, or decision survives a precheck.
+    String precheck(byte[] nv21,int width,int height,int rotation){
+        if(!loading()&&!ready)throw new IllegalStateException("算法尚未就绪");
+        BDFaceImageInstance image=new BDFaceImageInstance(nv21,height,width,BDFaceSDKCommon.BDFaceImageType.BDFACE_IMAGE_TYPE_YUV_NV21,rotation,0);
+        try{
+            Match issue=checkFace(image,detect(image));
+            return issue==null?"PRECHECK_OK":issue.present?issue.failure:"NO_FACE";
+        }finally{image.destory();}
+    }
     public Match identify(TerminalStore store,byte[] nv21,int width,int height,int rotation,boolean continuous) {
         require();BDFaceImageInstance image=new BDFaceImageInstance(nv21,height,width,BDFaceSDKCommon.BDFaceImageType.BDFACE_IMAGE_TYPE_YUV_NV21,rotation,0);
         try {
             FaceInfo[] faces=detect(image);
-            if(faces==null||faces.length==0){diagnostics="未检测到人脸";return new Match(false,0,"");}
-            diagnostics="正在检测人脸质量";
-            if(faces.length!=1)return new Match(true,0,"GUIDE_SINGLE_FACE");
-            FaceInfo f=faces[0];BaseConfig c=SingleBaseConfig.getBaseConfig();
-            if(Math.abs(f.yaw)>c.getGesture()||Math.abs(f.roll)>c.getGesture()||Math.abs(f.pitch)>c.getGesture())return new Match(true,0,"GUIDE_POSE");
-            if(f.bluriness>c.getBlur())return new Match(true,0,"GUIDE_BLUR");
-            if(f.illum<c.getIllumination())return new Match(true,0,"GUIDE_LIGHT");
-            if(!quality(f))return new Match(true,0,"GUIDE_OCCLUSION");
-            // Always enforce RGB liveness; the generic Demo's disable switch cannot bypass admission.
-            float threshold=SingleBaseConfig.getBaseConfig().getRgbLiveScore();
-            if(!finite(threshold)||threshold<=0||threshold>1)throw new IllegalStateException("活体阈值无效");
-            float score=live.silentLive(BDFaceSDKCommon.LiveType.BDFACE_SILENT_LIVE_TYPE_RGB,image,faces[0].landmarks,threshold);
-            diagnostics=String.format(java.util.Locale.US,"RGB活体：%.3f / %.3f",score,threshold);
-            if(!finite(score)||score<threshold)return new Match(true,0,"LIVENESS_FAILED");
+            Match issue=checkFace(image,faces);
+            if(issue!=null)return issue;
             float minimum=SingleBaseConfig.getBaseConfig().getLiveThreshold();
             if(!finite(minimum)||minimum<=0||minimum>100)throw new IllegalStateException("识别阈值无效");
             byte[] probe=feature(image,faces[0]);

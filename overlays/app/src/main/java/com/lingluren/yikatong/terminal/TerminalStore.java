@@ -25,6 +25,8 @@ public final class TerminalStore extends SQLiteOpenHelper {
     private MigrationListener migration;
     void migrationListener(MigrationListener listener){migration=listener;}
     private final TerminalStorageCrypto crypto;
+    private boolean facePagesAvailable;
+    private TerminalFacePageCache facePages;
     public TerminalStore(Context context) { this(context,"terminal-v2.db"); }
     TerminalStore(Context context,String database) { super(context,database,null,3);crypto=new TerminalStorageCrypto(context.getApplicationContext(),database); }
     @Override public void onConfigure(SQLiteDatabase db) { db.setForeignKeyConstraintsEnabled(true);try(Cursor secure=db.rawQuery("PRAGMA secure_delete=ON",null)){secure.moveToFirst();} }
@@ -70,6 +72,12 @@ public final class TerminalStore extends SQLiteOpenHelper {
             try(Cursor checkpoint=db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)",null)){if(checkpoint.moveToFirst()&&checkpoint.getInt(0)!=0)throw new IllegalStateException("加密迁移日志整理未完成，请重启应用重试；原记录已保留");}
             db.execSQL("INSERT INTO crypto_state(name,value) VALUES('compacted',1)");
         }
+        // Optional, rebuildable data only. Opening a v3 store never depends on
+        // creating this table and no session, event or face data is migrated.
+        try{
+            db.execSQL("CREATE TABLE IF NOT EXISTS face_pages_v1(slot INTEGER PRIMARY KEY,page INTEGER NOT NULL,sealed BLOB NOT NULL)");
+            facePagesAvailable=true;
+        }catch(android.database.SQLException unavailable){facePagesAvailable=false;}
     }
     private void migrateTable(SQLiteDatabase db,String table,String[] columns){
         long after=0;
@@ -356,20 +364,82 @@ public final class TerminalStore extends SQLiteOpenHelper {
         if(getWritableDatabase().insertWithOnConflict("metadata",null,values,SQLiteDatabase.CONFLICT_REPLACE)==-1)throw new IllegalStateException("无法保存照片拒绝结果，请检查本机存储");
     }
     public String metadata(String name,String fallback){try(Cursor c=getReadableDatabase().rawQuery("SELECT value FROM metadata WHERE name=?",new String[]{name})){return c.moveToFirst()?crypto.open(c.getString(0),"metadata:"+name):fallback;}}
-    public void metadata(String name,String value,boolean write){ContentValues v=new ContentValues();v.put("name",name);v.put("value",seal(value,"metadata:"+name));if(getWritableDatabase().insertWithOnConflict("metadata",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1)throw new IllegalStateException("本机状态保存失败");}
-    public void clearFaces(){getWritableDatabase().delete("faces",null,null);}
+    public void metadata(String name,String value,boolean write){
+        ContentValues v=new ContentValues();v.put("name",name);v.put("value",seal(value,"metadata:"+name));
+        if("library_origin".equals(name)||"library_id".equals(name))clearFacePages();
+        if(getWritableDatabase().insertWithOnConflict("metadata",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1)throw new IllegalStateException("本机状态保存失败");
+    }
+    private void discardFaceRestore(){
+        if(facePages!=null){facePages.discard();facePages=null;}
+    }
+    @Override public synchronized void close(){discardFaceRestore();super.close();}
+    void endFaceRestore(){
+        if(facePages!=null){facePages.finish();facePages=null;}
+    }
+    private void clearFacePages(){
+        discardFaceRestore();
+        removeFacePages(null,null);
+    }
+    private void removeFacePages(String where,String[] args){
+        SQLiteDatabase db=getWritableDatabase();
+        if(!facePagesAvailable)return;
+        try{db.delete("face_pages_v1",where,args);}
+        catch(android.database.SQLException unusable){
+            // Only the disposable cache may be discarded. A failed purge must
+            // not turn a user or library deletion into an apparent success.
+            db.execSQL("DROP TABLE IF EXISTS face_pages_v1");
+            facePagesAvailable=false;
+        }
+    }
+    public void clearFaces(){clearFacePages();getWritableDatabase().delete("faces",null,null);}
     public long faces(){return DatabaseUtils.queryNumEntries(getReadableDatabase(),"faces");}
+    private TerminalFacePageCache beginFaceRestore(SQLiteDatabase db){
+        if(!facePagesAvailable)return null;
+        try(Cursor binding=db.rawQuery("SELECT (SELECT value FROM metadata WHERE name='library_origin'),(SELECT value FROM metadata WHERE name='library_id')",null)){
+            if(!binding.moveToFirst()||binding.isNull(0)||binding.isNull(1)
+                ||!binding.getString(0).startsWith("enc1:")||!binding.getString(1).startsWith("enc1:"))return null;
+            return new TerminalFacePageCache(binding.getString(0),binding.getString(1),new TerminalFacePageCache.Storage(){
+                private int written;
+                public byte[] read(int page){
+                    try(Cursor c=db.rawQuery("SELECT sealed FROM face_pages_v1 WHERE slot=? AND page=? AND length(sealed)<=18000",
+                            new String[]{String.valueOf(page%TerminalFacePageCache.SLOTS),String.valueOf(page)})){
+                        return c.moveToFirst()?c.getBlob(0):null;
+                    }
+                }
+                public void write(int page,byte[] sealed){
+                    // Keep space available for the durable journal on small devices.
+                    if(written++%32==0&&new java.io.File(db.getPath()).getUsableSpace()<256L*1024*1024)
+                        throw new IllegalStateException("存储空间不足，跳过加载缓存");
+                    ContentValues v=new ContentValues();
+                    v.put("slot",page%TerminalFacePageCache.SLOTS);v.put("page",page);v.put("sealed",sealed);
+                    if(db.insertWithOnConflict("face_pages_v1",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1)
+                        throw new IllegalStateException("无法写入加载缓存");
+                }
+                public byte[] encrypt(byte[] plain,String field){return crypto.encrypt(plain,field);}
+                public byte[] decrypt(byte[] sealed,String field){return crypto.decrypt(sealed,field);}
+            });
+        }catch(RuntimeException|java.security.NoSuchAlgorithmException unavailable){return null;}
+    }
     public Cursor faceBatch(int afterId,int limit){
         if(afterId<0||limit<1||limit>128)throw new IllegalArgumentException("无效的人员加载批次");
-        return new android.database.CursorWrapper(getReadableDatabase().rawQuery("SELECT local_id,feature,user_id,target_hash FROM faces WHERE local_id>? ORDER BY local_id LIMIT ?",new String[]{String.valueOf(afterId),String.valueOf(limit)})){
-            @Override public byte[] getBlob(int column){return column==1?crypto.decrypt(super.getBlob(1),"feature:"+getLong(2)+":"+getString(3)):super.getBlob(column);}
+        SQLiteDatabase db=getReadableDatabase();
+        if(afterId==0){discardFaceRestore();facePages=beginFaceRestore(db);}
+        final TerminalFacePageCache pages=facePages;
+        return new android.database.CursorWrapper(db.rawQuery("SELECT local_id,feature,user_id,target_hash FROM faces WHERE local_id>? ORDER BY local_id LIMIT ?",new String[]{String.valueOf(afterId),String.valueOf(limit)})){
+            @Override public byte[] getBlob(int column){
+                if(column!=1)return super.getBlob(column);
+                if(pages==null)return crypto.decrypt(super.getBlob(1),"feature:"+getLong(2)+":"+getString(3));
+                return pages.feature(getInt(0),getLong(2),getString(3),super.getBlob(1));
+            }
         };
     }
     public int faceId(long user){try(Cursor c=getReadableDatabase().rawQuery("SELECT local_id FROM faces WHERE user_id=?",new String[]{Long.toString(user)})){return c.moveToFirst()?c.getInt(0):0;}}
     public long userForFace(int id){try(Cursor c=getReadableDatabase().rawQuery("SELECT user_id FROM faces WHERE local_id=?",new String[]{Integer.toString(id)})){return c.moveToFirst()?c.getLong(0):0;}}
     public int saveFace(long user,String hash,byte[] feature){
         ContentValues v=new ContentValues();v.put("user_id",user);v.put("target_hash",hash);v.put("feature",encrypt(feature,"feature:"+user+":"+hash));
+        discardFaceRestore();
         int id=faceId(user);if(id==0){long next=getWritableDatabase().insertOrThrow("faces",null,v);if(next>Integer.MAX_VALUE)throw new IllegalStateException("本地人脸编号达到上限");return (int)next;}
+        removeFacePage(id);
         getWritableDatabase().update("faces",v,"local_id=?",new String[]{Integer.toString(id)});return id;
     }
     private static final String BACKUP_QUERY="SELECT sequence,event_id,payload,response,confirmed_at,created_at,recovery_lookup,response_result,response_reason FROM events WHERE session_id=?";
@@ -639,5 +709,14 @@ public final class TerminalStore extends SQLiteOpenHelper {
             return c.moveToFirst()?crypto.decrypt(c.getBlob(0),"feature:"+user+":"+hash):null;
         }
     }
-    public void deleteFace(long user){getWritableDatabase().delete("faces","user_id=?",new String[]{Long.toString(user)});}
+    private void removeFacePage(int id){
+        if(!facePagesAvailable||id<=0)return;
+        int page=TerminalFacePageCache.pageFor(id);
+        removeFacePages("slot=? AND page=?",new String[]{String.valueOf(page%TerminalFacePageCache.SLOTS),String.valueOf(page)});
+    }
+    public void deleteFace(long user){
+        discardFaceRestore();
+        removeFacePage(faceId(user));
+        getWritableDatabase().delete("faces","user_id=?",new String[]{Long.toString(user)});
+    }
 }

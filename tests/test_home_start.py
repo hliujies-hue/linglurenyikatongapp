@@ -8,11 +8,16 @@ src = (root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/Termin
 home = src[src.index("    private void showAccount()"):src.index("        LinearLayout metrics=card(root)")]
 click = home[home.index("startButton=action(workspace,homeAction(),()->{") + len("startButton=action(workspace,homeAction(),()->{"):home.rindex("        },true);")]
 methods = src[src.index("    private Runnable pendingStart;"):src.index("    private void addStaffNotice(")]
+methods += src[src.index("    private boolean allowedSyncStart("):src.index("    private void showSyncPage(")]
+methods += src[src.index("    private void resumeGrantedScan("):src.index("    @Override protected void onPostResume(")]
 scan = src[src.index("    private void showScan(VerifyMode requested)"):src.index("    private boolean syncPage")]
 con = src[src.index('continueVerification=pageActionPair("继续核验"'):src.index("    @Override public void onBackPressed()")]
 assert not any("showSyncPage" in part or "查看同步进度" in part for part in [home, methods, scan, con])
 assert "waitForStart(requested)" in scan and "waitForStart(null)" in con
 assert 'menu(sync,"查看人员同步与核验回执",this::showSyncPage)' in src
+assert 'addSyncStart(sync);' in src and 'addSyncStart(loading);' in src
+assert 'if(!runtime.canStartScan()){waitForStart(requested);return;}' in scan
+assert 'if(modeDialog!=null&&(runtime.verifyModes()!=VerifyMode.CHOOSE||!runtime.canStartScan()' in src
 for marker in ("private LinearLayout page(String title,boolean navigation){", "protected void onPause() {", "protected void onDestroy() {"):
     assert "cancelPendingStart();" in src[src.index(marker):src.index(marker)+235],marker
 assert "progressPendingStart();" in src[src.index("public void status(String value"):src.index("private void updateScanReadiness(")]
@@ -23,7 +28,7 @@ public class TerminalEntryActivity {
     enum VerifyMode {SINGLE,CONTINUOUS,CHOOSE,UNAVAILABLE}
     static class RuntimeFixture {
         String session="one",update="",block="",unsupported="";
-        boolean expired,exiting,review,exit,failed,ready;
+        boolean expired,exiting,review,exit,failed,ready,precheck;
         long network=7;int retries;
         VerifyMode mode=VerifyMode.CHOOSE;
         String currentSessionId(){return session;}boolean hasSession(){return !session.isEmpty();}
@@ -33,6 +38,7 @@ public class TerminalEntryActivity {
         boolean accountRequiresExit(){return exit;}boolean libraryFailed(){return failed;}
         String recognitionNetworkBlock(){return unsupported;}String appBlockedReason(){return block;}
         VerifyMode verifyModes(){return mode;}boolean ready(){return ready;}void retry(){retries++;}
+        boolean canStartScan(){return ready||precheck;}
     }
     static class SystemClock {static long t=50;static long elapsedRealtime(){return t;}}
     static class Handler {
@@ -49,6 +55,16 @@ public class TerminalEntryActivity {
         String value="相机预览";String getText(){return value;}
         void setText(String v){value=v;}
     }
+    static class LinearLayout {}
+    static class Button {boolean enabled;Runnable tap;void setEnabled(boolean value){enabled=value;}}
+    Button syncStart;
+    Button action(LinearLayout parent,String title,Runnable tap,boolean primary){
+        ok(primary&&title.equals("开始核验"));Button b=new Button();b.tap=tap;return b;
+    }
+    boolean syncPage,maintenancePage;
+    String permissionSession="";
+    long permissionNetwork=-1;
+    int grantedScanPage=-1;
     boolean destroyed,foreground=true,accountPage=true,resultPage,authorized=true,camera=true;
     String message="",page="";int launches,permissions,pageVersion=5;
     Text startButton=new Text(),previewGuide=new Text();
@@ -60,7 +76,7 @@ public class TerminalEntryActivity {
     void requestCamera(boolean scan){permissions++;}boolean cameraAllowed(){return camera;}
     void showScan(){showScan(VerifyMode.CHOOSE);}
     void showScan(VerifyMode mode){
-        if(!runtime.ready||!foreground||destroyed||!authorized||!camera||runtime.review||runtime.expired||runtime.exit||runtime.network<0||!runtime.hasSession()||!runtime.update.isEmpty())throw new AssertionError("unsafe start");
+        if(!runtime.canStartScan()||!foreground||destroyed||!authorized||!camera||runtime.review||runtime.expired||runtime.exit||runtime.network<0||!runtime.hasSession()||!runtime.update.isEmpty())throw new AssertionError("unsafe start");
         launches++;page=mode.toString();
     }
     __METHODS__
@@ -75,6 +91,27 @@ public class TerminalEntryActivity {
         a.tap();a.runtime.ready=true;prior.run();ok(a.launches==0);a.progressPendingStart();
         ok(a.launches==1&&a.main.task==null);a.progressPendingStart();ok(a.launches==1);
         a=new TerminalEntryActivity();a.runtime.ready=true;a.tap();ok(a.launches==1&&a.runtime.retries==0);
+        a=new TerminalEntryActivity();a.runtime.precheck=true;a.tap();
+        ok(a.launches==1&&a.runtime.retries==0&&a.main.task==null&&!a.runtime.ready);
+        a=new TerminalEntryActivity();a.waitForStart(VerifyMode.SINGLE);a.runtime.precheck=true;
+        a.progressPendingStart();ok(a.launches==1&&a.page.equals("SINGLE")&&a.main.task==null);
+        SystemClock.t+=24000;a.runtime.ready=true;a.progressPendingStart();ok(a.launches==1);
+        for(boolean maintain:new boolean[]{true,false}){
+            a=new TerminalEntryActivity();a.accountPage=false;a.maintenancePage=maintain;a.syncPage=!maintain;
+            a.addSyncStart(new LinearLayout());ok(!a.syncStart.enabled);
+            a.runtime.precheck=true;a.refreshSyncStart();ok(a.syncStart.enabled);
+            a.runtime.review=true;a.refreshSyncStart();a.syncStart.tap.run();ok(!a.syncStart.enabled&&a.launches==0);
+            a.runtime.review=false;a.runtime.mode=VerifyMode.UNAVAILABLE;a.refreshSyncStart();ok(!a.syncStart.enabled);
+            a.runtime.mode=VerifyMode.CHOOSE;a.refreshSyncStart();a.syncStart.tap.run();ok(a.launches==1);
+            a.camera=false;a.syncStart.tap.run();ok(a.permissions==1);
+            a.camera=true;a.permissionSession=a.runtime.session;a.permissionNetwork=a.runtime.network;
+            a.grantedScanPage=a.pageVersion;a.foreground=false;a.resumeGrantedScan();ok(a.launches==1);
+            a.foreground=true;a.resumeGrantedScan();a.resumeGrantedScan();ok(a.launches==2);
+            a.grantedScanPage=a.pageVersion;a.runtime.network++;a.resumeGrantedScan();ok(a.launches==2);
+            a.runtime.network--;a.grantedScanPage=a.pageVersion;a.runtime.session="other";
+            a.resumeGrantedScan();a.syncStart.tap.run();ok(a.launches==2);
+            a.runtime.session="one";a.pageVersion++;a.syncStart.tap.run();ok(a.launches==2);
+        }
         a=new TerminalEntryActivity();a.authorized=false;a.checkingAuthorization=true;a.tap();a.runtime.ready=true;a.progressPendingStart();
         ok(a.launches==0);a.authorized=true;a.checkingAuthorization=false;a.progressPendingStart();ok(a.launches==1);
         a=new TerminalEntryActivity();a.authorized=false;a.tap();ok(a.page.equals("license"));

@@ -62,7 +62,7 @@ class PolicyDeliveryTest {
     static class Handler {void post(Runnable action){action.run();}}
     static class Platform {
         long deletes,receipts;
-        boolean allow,background,exit;
+        boolean allow,background,exit,cleanup,blockedAccount;
         String owner="";
         String sdkStatus="";
         String origin(){return "https://fixture.test";}
@@ -71,6 +71,7 @@ class PolicyDeliveryTest {
             sdkStatus=body.optString("sdkStatus");
             return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
                 .put("exitRequested",exit).put("exitSessionId",owner)
+                .put("state","ACTIVE").put("cleanupPending",cleanup).put("accountRequiresExit",blockedAccount)
                 .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",allow)
                 .put("verificationDuringSync",background).put("pendingSync",deletes+receipts)
                 .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
@@ -79,6 +80,8 @@ class PolicyDeliveryTest {
     }
     final Store store=new Store();
     final Platform client=new Platform();
+    JSONObject preparingOwner;
+    long restoreFinished,verificationAvailable;
     JSONObject session=new JSONObject().put("sessionId","s").put("deviceId",4).put("username","staff").put("state","ACTIVE");
     final Engine engine=new Engine();final Algorithms algorithms=new Algorithms();final Handler main=new Handler();
     JSONObject uiProfile=new JSONObject(),feedback=new JSONObject(),appConfig=new JSONObject().put("revision",1);
@@ -97,7 +100,8 @@ class PolicyDeliveryTest {
     boolean hasCurrentNetwork(long epoch){return true;}
     boolean canValidateRecognitionNetwork(){return true;}
     String recognitionNetworkBlock(){return "";}
-    boolean libraryReady(){return authorized;}
+    boolean loading;
+    boolean libraryReady(){return authorized&&!loading;}
     boolean libraryFailed(){return false;}
     void refreshNetwork(){}
     void syncStep(String step){}
@@ -106,6 +110,20 @@ class PolicyDeliveryTest {
     void emit(String stage){lastStatus=stage;}
     __HEARTBEAT__
     public static void main(String[] args)throws Exception{
+        PolicyDeliveryTest warm=new PolicyDeliveryTest();
+        warm.client.allow=true;warm.loading=true;warm.preparingOwner=warm.session;
+        warm.heartbeat(false);
+        if(!warm.client.sdkStatus.equals("MODEL_LOADING")||warm.ready||!warm.uiProfile.optBoolean("precheckAllowed")||warm.preparingOwner==null)
+            throw new AssertionError("partial library must remain MODEL_LOADING, guidance only");
+        warm.client.cleanup=true;warm.heartbeat(false);
+        if(warm.uiProfile.optBoolean("precheckAllowed"))throw new AssertionError("cleanup pending");
+        warm.client.cleanup=false;warm.client.blockedAccount=true;warm.heartbeat(false);
+        if(warm.uiProfile.optBoolean("precheckAllowed"))throw new AssertionError("account change");
+        warm.client.blockedAccount=false;warm.loading=false;warm.client.allow=false;warm.heartbeat(true);
+        if(warm.ready||warm.preparingOwner!=null||warm.uiProfile.optBoolean("precheckAllowed"))
+            throw new AssertionError("completed but denied heartbeat cannot remain in guidance");
+        warm.client.allow=true;warm.heartbeat(true);
+        if(!warm.ready||!warm.client.sdkStatus.equals("READY"))throw new AssertionError("fresh ready response");
         PolicyDeliveryTest command=new PolicyDeliveryTest();
         command.scanning=true;command.client.allow=true;command.client.background=true;
         command.client.deletes=10;command.client.receipts=8;

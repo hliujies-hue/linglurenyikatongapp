@@ -216,7 +216,8 @@ public final class TerminalRuntime {
     private boolean newRoundPending;
     private volatile boolean matchPending;
     private volatile boolean rearmUnjournaledAttempt;
-    private boolean modelFailed,restoreContinuationQueued;
+    private volatile boolean modelFailed;
+    private boolean restoreContinuationQueued;
     private boolean pendingPeople=true;
     private long pausedSyncProbeAt;
     private long deferredProbeAt;
@@ -526,8 +527,36 @@ public final class TerminalRuntime {
             return profile;
         }catch(Exception e){return new JSONObject();}
     }
-    public boolean libraryReady(){return authorized&&!libraryResetPending&&engine.ready()&&!algorithms.stalled();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
+    public boolean libraryReady(){return authorized&&!libraryResetPending&&engine.ready()&&!libraryFailed();} public boolean libraryFailed(){return modelFailed||algorithms.stalled();}
     public long loadedFaces(){return loadedFaces;} public long loadTotal(){return loadTotal;} public long loadElapsed(){return loadElapsed;}
+
+    // A loading session can guide a face into the frame. It cannot search,
+    // send an event or announce a result until ready() passes independently.
+    private volatile JSONObject preparingOwner;
+    private volatile long lastRestoreProgress;
+    private final long runtimeStarted=SystemClock.elapsedRealtime();
+    private volatile long restoreStarted,precheckAvailable,restoreFinished,verificationAvailable;
+    // Elapsed times and aggregate counts only. Never expose the session or a template.
+    String startupTiming(){
+        return "Startup runtimeMs="+runtimeStarted+" indexStartMs="+restoreStarted
+            +" precheckMs="+precheckAvailable+" indexDoneMs="+restoreFinished
+            +" verificationMs="+verificationAvailable+" loaded="+loadedFaces+" total="+loadTotal
+            +" precheck="+preparingScan()+" ready="+ready();
+    }
+    public boolean preparingScan(){
+        JSONObject owner=session;
+        long now=SystemClock.elapsedRealtime();
+        return owner!=null&&owner==preparingOwner&&hasSession&&!ready
+            &&"ACTIVE".equals(owner.optString("state"))&&owner.optBoolean("resetDone")
+            &&authorized&&!libraryFailed()&&!libraryResetPending&&!signingIn&&!loginExpired
+            &&!changingLicense&&!restoringRecords&&!settingsOpen&&!hasReview()&&pendingEvents==0
+            &&platformSynced&&uiProfile.optBoolean("precheckAllowed")&&appBlockedReason().isEmpty()
+            &&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch
+            &&lastHeartbeat>0&&now>=lastHeartbeat&&now-lastHeartbeat<30000
+            &&loadTotal>0&&lastRestoreProgress>0&&now>=lastRestoreProgress&&now-lastRestoreProgress<15000
+            &&(engine.loading()||engine.ready());
+    }
+    public boolean canStartScan(){return ready()||preparingScan();}
 
     public synchronized void beginSettings(Done done){
         if(changingLicense){complete(done,"正在更换激活码，请稍候");return;}
@@ -555,7 +584,7 @@ public final class TerminalRuntime {
         // A camera interruption must not consume a requested verification round.
         if(newRound)newRoundPending=true;
         refreshNetwork();
-        if(!ready()||hasReview())return false;
+        if(!canStartScan()||hasReview())return false;
         long epoch=++viewEpoch;
         scanning=true;
         if(!algorithms.offer(()->{
@@ -622,9 +651,22 @@ public final class TerminalRuntime {
           tick();
         });
     }
+    private JSONObject restoreBinding;
+    private long restoreBindingAt;
+    private void verifySharedBinding() throws Exception {
+        if(!session.optString("libraryId").equals(store.metadata("library_id",""))
+            ||!TerminalEndpointPolicy.samePlatform(session.optString("origin"),store.metadata("library_origin","")))
+            throw new IllegalStateException("共享人员库标识不一致，请联系平台核对，禁止清除数据");
+    }
     private void ensureSharedLibrary() throws Exception {
         if("SHARED".equals(session.optString("libraryMode"))){
-            if(!session.optString("libraryId").equals(store.metadata("library_id",""))||!TerminalEndpointPolicy.samePlatform(session.optString("origin"),store.metadata("library_origin","")))throw new IllegalStateException("共享人员库标识不一致，请联系平台核对，禁止清除数据");
+            // Binding changes replace session on the actor. Avoid two hardware
+            // keystore reads per 40 ms slice, and check again before READY.
+            long now=SystemClock.elapsedRealtime();
+            if(engine.loading()&&restoreBinding==session&&!libraryResetPending&&now-restoreBindingAt<1000)return;
+            verifySharedBinding();
+            restoreBinding=engine.ready()?null:session;
+            restoreBindingAt=now;
             return;
         }
         JSONObject binding=client.request("/api/terminal/bind",new JSONObject().put("protocolVersion",2)
@@ -639,10 +681,28 @@ public final class TerminalRuntime {
         if(!authorized)throw new IllegalStateException("算法授权未就绪");
         if(algorithms.stalled())throw new IllegalStateException(algorithmStallReason.isEmpty()?"算法操作已超时，已暂停核验；请重启应用，原账号记录保留":algorithmStallReason);
         if(modelFailed)throw new IllegalStateException("算法加载失败，请重启应用后重试；原账号记录已保留");
-        if(libraryResetPending){algorithms.call(()->{engine.invalidateLibrary();return null;});libraryResetPending=false;}
+        if(libraryResetPending){algorithms.call(()->{store.endFaceRestore();engine.invalidateLibrary();return null;});libraryResetPending=false;}
         if(!engine.ready()){
             try{
-                TerminalFaceEngine.Progress progress=(loaded,total,elapsed)->{loadedFaces=loaded;loadTotal=total;loadElapsed=elapsed;long now=SystemClock.elapsedRealtime();if(loaded==0||loaded==total||now-lastLoadNotice>=500){lastLoadNotice=now;emit("正在加载本地特征："+loaded+" / "+total+"，已用时 "+elapsed/1000+" 秒；无需重新下载照片");}};
+                ready=false;
+                preparingOwner=session;
+                TerminalFaceEngine.Progress progress=(loaded,total,elapsed)->{
+                    long now=SystemClock.elapsedRealtime();
+                    if(loaded==0){
+                        restoreStarted=now;
+                        precheckAvailable=restoreFinished=verificationAvailable=0;
+                    }
+                    if(loaded==0||loaded>loadedFaces)lastRestoreProgress=now;
+                    loadedFaces=loaded;loadTotal=total;loadElapsed=elapsed;
+                    if(loaded==0||loaded==total||now-lastLoadNotice>=500){
+                        lastLoadNotice=now;
+                        boolean canGuide=preparingScan();
+                        if(canGuide&&precheckAvailable==0)precheckAvailable=now;
+                        emit(loaded==total?"本地特征加载完成，正在确认核验条件":
+                            "正在加载本地特征："+loaded+" / "+total+"，已用时 "+elapsed/1000+" 秒。"
+                            +(canGuide?"可先开始扫脸，就绪后自动比对":"无需重新下载照片"));
+                    }
+                };
                 if(!engine.loading()){
                     emit("正在初始化人脸算法，请稍候");presence.sdk("AUTHORIZED","MODEL_LOADING");
                     algorithms.call(()->{if(!ConfigUtils.isConfigExit(context)||!ConfigUtils.initConfig(context))throw new IllegalStateException("算法配置读取失败");return null;});
@@ -650,8 +710,11 @@ public final class TerminalRuntime {
                 }
                 algorithms.call(()->{engine.restoreBatch(store,progress);return null;});
                 if(!engine.ready())return false;
+                restoreBinding=null;
+                if("SHARED".equals(session.optString("libraryMode")))verifySharedBinding();
                 algorithms.call(()->{engine.applySettings();return null;});presence.sdk("AUTHORIZED","READY");
-            }catch(Exception|LinkageError e){modelFailed=true;presence.sdk("AUTHORIZED","ERROR");throw new IllegalStateException("算法加载失败："+safe(e));}
+                restoreFinished=SystemClock.elapsedRealtime();
+            }catch(Exception|LinkageError e){preparingOwner=null;restoreBinding=null;modelFailed=true;presence.sdk("AUTHORIZED","ERROR");throw new IllegalStateException("算法加载失败："+safe(e));}
         }
         if(!session.optBoolean("resetDone")){
             if(!"SHARED".equals(session.optString("libraryMode")))algorithms.call(()->{engine.reset(store);return null;});
@@ -1037,6 +1100,10 @@ public final class TerminalRuntime {
             if(operations!=null&&operations.optLong("delete")>previousDeletes)personnelRetryAt=0;
         }
         nextProfile.put("serverTime",result.optString("serverTime"))
+            .put("precheckAllowed","ACTIVE".equals(result.optString("state"))&&result.optBoolean("rosterReady")
+                &&!result.optBoolean("cleanupPending",true)&&!result.optBoolean("exitRequested")
+                &&!result.optBoolean("accountRequiresExit")&&result.optString("accountBlockedReason").isEmpty()
+                &&result.optString("appBlockedReason").isEmpty())
             .put("accountRequiresExit",result.optBoolean("accountRequiresExit"))
             .put("accountBlockedReason",result.optString("accountBlockedReason"));
         boolean allowBackground=result.optBoolean("productionReady")&&result.optBoolean("verificationDuringSync");
@@ -1055,6 +1122,8 @@ public final class TerminalRuntime {
         boolean currentConnection=hasCurrentNetwork(connection);
         readyNetworkEpoch=connection;
         ready=allowReady&&!restoringRecords&&libraryReady()&&currentConnection&&result.optBoolean("productionReady")&&(!pendingPeople||allowBackground)&&"ACTIVE".equals(session.optString("state"))&&pendingEvents==0;
+        if(allowReady&&libraryReady())preparingOwner=null;
+        if(ready()&&restoreFinished>0&&verificationAvailable==0)verificationAvailable=SystemClock.elapsedRealtime();
         if(!currentConnection&&canValidateRecognitionNetwork())main.post(this::refreshNetwork);
         String rule=profile.optString("ruleType");
         rule="NORMAL".equals(rule)?"常规核验":"SINGLE_POINT".equals(rule)?"单景点核验":rule;
@@ -1194,7 +1263,8 @@ public final class TerminalRuntime {
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
             // Recheck the freshly restored library before requesting photos.
             // Only a fresh positive platform response can unlock background mode.
-            if(restoringLibrary&&pendingPeople&&pendingEvents==0){
+            boolean refreshedAfterRestore=restoringLibrary&&pendingEvents==0;
+            if(refreshedAfterRestore){
                 syncStep("获取平台核验条件");
                 heartbeat(true);
                 if(exitingSession())return;
@@ -1202,7 +1272,10 @@ public final class TerminalRuntime {
             boolean requested=syncWorkDue(SystemClock.elapsedRealtime());
             if(requested){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");
-            if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready)){
+            // Do not immediately repeat the post-restore heartbeat for a
+            // newly scheduled background photo. A blocking pull may need one.
+            if((!refreshedAfterRestore||(requested&&!ready)||SystemClock.elapsedRealtime()-lastHeartbeat>=5000)
+                &&TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready)){
                 heartbeat(true);
                 if(exitingSession())return;
                 // A staff photo correction can arrive during an idle period.
@@ -1215,7 +1288,7 @@ public final class TerminalRuntime {
                 lastSyncError="本机历史记录整理未完成，原记录已保留："+safe(maintenanceError);
             }
         }catch(Exception|LinkageError e){
-            failed=true;ready=false;lastSyncError=safe(e);if(markLoginExpired(e))return;
+            failed=true;ready=false;preparingOwner=null;lastSyncError=safe(e);if(markLoginExpired(e))return;
             emit("未完成步骤："+syncStep+"\n原因："+TerminalMessages.recoveryGuidance(lastSyncError)+"\n本机记录保留，暂不可通行");
         }
         finally{
@@ -1224,7 +1297,9 @@ public final class TerminalRuntime {
             long now=SystemClock.elapsedRealtime();
             boolean work=session!=null&&(exitingSession()||pendingEvents>0||(sdkWork&&!loginExpired&&(!rosterReady||syncWorkDue(now))));
             boolean loading=session!=null&&sdkWork&&engine.loading()&&!modelFailed&&!failed;
-            nextTick=now+(loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
+            // One bounded slice per actor turn. Journals and camera frames
+            // can interleave without a fixed idle penalty on every slice.
+            nextTick=now+(loading?1:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
                 pendingEvents>0||session==null||!"ACTIVE".equals(session.optString("state"))?"STANDARD":syncMode()));
             if(!failed&&!loading&&pendingEvents==0&&session!=null){
                 if("DRAINING".equals(session.optString("state"))){
@@ -1317,6 +1392,7 @@ public final class TerminalRuntime {
         store.state(current.getString("sessionId"),"RELEASED");client.logout();session=null;hasSession=false;ready=false;platformSynced=false;rosterReady=false;reviewOutcome=new JSONObject();lastHeartbeat=0;lastHeartbeatWall=0;pendingEvents=0;loginExpired=false;overview="平台信息：未登录";uiProfile=new JSONObject();scanning=false;emit("同步与回执已完成，可以登录其他账号");
     }
     public void frame(byte[] bytes,int width,int height,int rotation){
+        if(!ready()){precheckFrame(bytes,width,height,rotation);return;}
         if(!scanning||!authorized||!ready()||!libraryReady()||hasReview()||!frameQueued.compareAndSet(false,true))return;
         final long epoch=viewEpoch;byte[] copy=bytes.clone();
         if(!algorithms.offer(()->{
@@ -1361,6 +1437,44 @@ public final class TerminalRuntime {
                 actor.execute(()->{if(epoch==viewEpoch){ready=false;failure(e);}});
             }finally{java.util.Arrays.fill(copy,(byte)0);if(!handedOff)frameQueued.set(false);}
         },15000,this::recognitionTimedOut))frameQueued.set(false);
+    }
+    // Leave most SDK time to the restore. Never promote this frame to a
+    // recognition request, even if the last page completes while it is queued.
+    private volatile long nextPrecheckFrame;
+    private boolean precheckCurrent(long epoch){
+        return scanning&&epoch==viewEpoch&&verifyModes().allows(activeMode)&&preparingScan();
+    }
+    private void precheckFrame(byte[] bytes,int width,int height,int rotation){
+        final long epoch=viewEpoch;
+        long now=SystemClock.elapsedRealtime();
+        if(!precheckCurrent(epoch)||now<nextPrecheckFrame||!frameQueued.compareAndSet(false,true))return;
+        nextPrecheckFrame=now+300;
+        byte[] copy=bytes.clone();
+        if(!algorithms.offer(()->{
+            try{
+                if(!precheckCurrent(epoch))return;
+                if(!hasCurrentNetwork(readyNetworkEpoch)){main.post(this::refreshNetwork);return;}
+                String code=engine.precheck(copy,width,height,rotation);
+                String hint="NO_FACE".equals(code)?"请将面部移入取景框":
+                    "PRECHECK_OK".equals(code)?"请保持正对镜头，就绪后自动比对":
+                    "LIVENESS_FAILED".equals(code)?"请本人正对镜头，保持面部无遮挡":guidance(code);
+                main.post(()->{
+                    Listener l=listener;
+                    if(l!=null&&precheckCurrent(epoch))l.diagnostics(hint);
+                });
+            }catch(Exception|LinkageError problem){
+                main.post(()->{
+                    Listener l=listener;
+                    if(l!=null&&precheckCurrent(epoch))l.diagnostics("人脸预检暂不可用，请保持正对镜头");
+                });
+            }finally{
+                java.util.Arrays.fill(copy,(byte)0);
+                frameQueued.set(false);
+            }
+        },15000,this::recognitionTimedOut)){
+            java.util.Arrays.fill(copy,(byte)0);
+            frameQueued.set(false);
+        }
     }
     private void recognitionTimedOut(){
         algorithmStallReason="人脸识别超过15秒未返回，已暂停核验；请在系统应用信息中强行停止后重新打开，原账号和记录保留，不要卸载或清除数据";

@@ -239,7 +239,8 @@ public class ReceiptRecoveryTest {
     }
     final PlatformClient client;
     final Store store;
-    JSONObject session;
+    JSONObject session,preparingOwner;
+    boolean canStartScan(){return ready();}
     JSONObject latestOutcome=new JSONObject(),reviewOutcome=new JSONObject(),uiProfile=new JSONObject();
     String currentSessionId(){return session==null?"":session.optString("sessionId");}
     String lastStatus="",lastSyncError="",syncStep="",overview="";
@@ -677,6 +678,14 @@ public class ReceiptRecoveryTest {
             check(sleepy.exitingSession()&&sleepy.startedPages==0,"first wake-up pull preceded the exit heartbeat");
         }finally{sleepy.actor.shutdownNow();SystemClock.now-=31000;}
 
+        store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest emptyQueue=new ReceiptRecoveryTest(new PlatformClient(),store);
+        emptyQueue.authorized=emptyQueue.platformSynced=emptyQueue.rosterReady=emptyQueue.mockHealthyHeartbeat=true;
+        emptyQueue.lastHeartbeat=SystemClock.now;
+        emptyQueue.tick();
+        check(emptyQueue.ready&&emptyQueue.heartbeatCalls==1&&emptyQueue.startedPages==0,
+            "completed restore without pending people must request exactly one current approval");
+        emptyQueue.actor.shutdownNow();
         store=new Store();store.confirmed=true;
         ReceiptRecoveryTest scanner=new ReceiptRecoveryTest(new PlatformClient(),store);
         scanner.authorized=scanner.ready=scanner.platformSynced=scanner.rosterReady=scanner.scanning=true;

@@ -125,6 +125,7 @@ class TerminalRuntime {
     boolean syncConnected(){return connected;}
     long syncHeartbeatAt(){return pulse;}
     long syncPeopleAckAt(){return ack;}
+    String startupTiming(){return "Startup";}
     String appBlockedReason(){return blocked;}
 }
 public class ScreenOffSyncTest {

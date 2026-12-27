@@ -204,6 +204,7 @@ public final class TerminalSyncService extends Service {
                 + " heartbeatMs=" + runtime.syncHeartbeatAt()
                 + " peopleAckMs=" + runtime.syncPeopleAckAt()
                 + " leaseMs=" + lastLeaseAt + " held=" + cpu.isHeld());
+        out.println(runtime.startupTiming());
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
