@@ -11,7 +11,7 @@ public final class TerminalDrainCoordinator {
     }
     public interface Work {
         void release() throws Exception;
-        void sync() throws Exception;
+        boolean sync() throws Exception;
     }
     private static boolean release(Work work) throws Exception {
         try { work.release();return true; }
@@ -19,7 +19,7 @@ public final class TerminalDrainCoordinator {
     }
     public static boolean run(Work work) throws Exception {
         if(release(work))return true;
-        work.sync();
-        return release(work);
+        // Do not repeat a conflict until the device could actually run a sync.
+        return work.sync() && release(work);
     }
 }

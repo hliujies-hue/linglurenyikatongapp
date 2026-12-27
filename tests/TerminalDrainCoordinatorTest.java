@@ -4,7 +4,8 @@ public class TerminalDrainCoordinatorTest {
     static class Work implements TerminalDrainCoordinator.Work {
         String trace="";int pending=2,code=409;boolean networkFailure;
         public void release() throws Exception {trace+="R";if(networkFailure)throw new TerminalDrainCoordinator.ResponseException(503,"unavailable");if(pending>0)throw new TerminalDrainCoordinator.ResponseException(code,"pending");}
-        public void sync(){trace+="S";pending--;}
+        boolean available=true;
+        public boolean sync(){trace+="S";if(!available)return false;pending--;return true;}
     }
     static void check(boolean condition){if(!condition)throw new AssertionError();}
     public static void main(String[] args) throws Exception {
@@ -13,6 +14,8 @@ public class TerminalDrainCoordinatorTest {
             check(!TerminalDrainCoordinator.run(work));check(work.trace.equals("RSR"));check(work.pending==1);
             check(TerminalDrainCoordinator.run(work));check(work.trace.equals("RSRRSR"));check(work.pending==0);
         }
+        Work deferred=new Work();deferred.available=false;
+        check(!TerminalDrainCoordinator.run(deferred)&&deferred.trace.equals("RS")&&deferred.pending==2);
         Work committed=new Work();committed.pending=0;
         check(TerminalDrainCoordinator.run(committed));check(committed.trace.equals("R"));
         Work unavailable=new Work();unavailable.networkFailure=true;

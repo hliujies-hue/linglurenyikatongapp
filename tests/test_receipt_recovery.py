@@ -430,6 +430,18 @@ public class ReceiptRecoveryTest {
             }finally{cold.actor.shutdownNow();}
         }
 
+        Store delayedStore=new Store();PlatformClient delayedClient=new PlatformClient();
+        delayedStore.session.put("state","DRAINING").put("libraryMode","SHARED");
+        delayedStore.confirmed=true;delayedClient.rejectRelease=true;
+        ReceiptRecoveryTest delayed=new ReceiptRecoveryTest(delayedClient,delayedStore);
+        try{
+            delayed.tick();
+            check(delayed.hasSession&&delayedClient.releaseCalls==1&&delayedClient.drainCalls==1
+                &&delayed.nextTick>=SystemClock.elapsedRealtime()+15000,"unlicensed exit polled continuously");
+            delayed.tick();check(delayedClient.releaseCalls==1,"drain timer ignored");
+            delayedClient.rejectRelease=false;delayed.authorized=true;delayed.nextTick=0;delayed.tick();
+            check(!delayed.hasSession&&delayedClient.releaseCalls==2,"activation did not resume release");
+        }finally{delayed.actor.shutdownNow();}
         Store exitingStore=new Store();PlatformClient exitingClient=new PlatformClient();
         ReceiptRecoveryTest remote=new ReceiptRecoveryTest(exitingClient,exitingStore);
         try{

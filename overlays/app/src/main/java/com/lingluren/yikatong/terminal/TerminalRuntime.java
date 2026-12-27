@@ -1202,6 +1202,10 @@ public final class TerminalRuntime {
             boolean loading=session!=null&&sdkWork&&engine.loading()&&!modelFailed&&!failed;
             nextTick=now+(loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
                 pendingEvents>0||session==null||!"ACTIVE".equals(session.optString("state"))?"STANDARD":syncMode()));
+            // A pending drain cannot make SDK progress during activation or
+            // settings. Activation, manual retry and journal recovery still wake it.
+            if(!sdkWork&&!failed&&pendingEvents==0&&session!=null&&"DRAINING".equals(session.optString("state")))
+                nextTick=now+15000+jitter.nextInt(5000);
             if((loading||(work&&!failed))&&!restoreContinuationQueued){restoreContinuationQueued=true;actor.schedule(()->{restoreContinuationQueued=false;tick();},Math.max(1,nextTick-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);}
         }
     }
@@ -1260,7 +1264,11 @@ public final class TerminalRuntime {
         }
         boolean released=TerminalDrainCoordinator.run(new TerminalDrainCoordinator.Work(){
             public void release() throws Exception {tryRelease();}
-            public void sync() throws Exception {if(authorized&&!settingsOpen&&prepare())syncPeople(false);}
+            public boolean sync() throws Exception {
+                if(!authorized||settingsOpen||!prepare())return false;
+                syncPeople(false);
+                return true;
+            }
         });
         if(!released){
             JSONObject current=store.active();

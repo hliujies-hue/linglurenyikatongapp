@@ -335,7 +335,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                     dialog.dismiss();enterBaiduSettings();
                 });
             });
-        }));dialog.show();
+        }));showSessionDialog(dialog);
     }
     private void enterBaiduSettings(){
         if(busy.get()){Toast.makeText(this,"算法授权处理中，请稍候",Toast.LENGTH_SHORT).show();return;}
@@ -370,9 +370,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 final String feedback=message;main.post(()->{if(!destroyed)Toast.makeText(this,feedback,Toast.LENGTH_LONG).show();});
             });return;
         }
-        if((request==301||request==302||request==304)&&result==RESULT_OK&&data!=null&&data.getData()!=null){backupPassword(data.getData(),request==302,request==304);return;}
+        if(request==301||request==302||request==304){
+            int owner=backupRequestPage;backupRequestPage=-1;
+            if(owner==pageVersion&&runtime.hasSession()&&result==RESULT_OK&&data!=null&&data.getData()!=null)
+                backupPassword(data.getData(),request==302,request==304);
+            return;
+        }
         if(request==401||request==402){initSpeech();return;}
-        if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();}
+        if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();else returnAfterRelease();}
     }
     private TextView status,communication,maintenanceConnection,maintenanceAuthorization,loginConnection;
     private Button activate,manualActivation,replaceActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
@@ -514,7 +519,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         detail.addView(text(item.optString("time"),14,MUTED));
         if(!place.isEmpty())detail.addView(text(place,14,MUTED));
         row.addView(text(" ›",21,MUTED));parent.addView(row,new LinearLayout.LayoutParams(-1,-2));row.setFocusable(true);
-        row.setOnClickListener(v->new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(item.optString("title","核验详情")).setMessage(detailText).setPositiveButton("关闭",null).show());
+        int version=pageVersion;
+        row.setOnClickListener(v->{
+            if(version==pageVersion)showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme()))
+                .setTitle(item.optString("title","核验详情")).setMessage(detailText).setPositiveButton("关闭",null).create());
+        });
         divider(parent);
     }
     private void pair(LinearLayout root,String first,Runnable a,String second,Runnable b){
@@ -538,6 +547,29 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         return runtime.platformReachability()+"  ›";
     }
+    // Account-bound dialogs die with their page. The independent updater
+    // and public login diagnostics must survive an account handover.
+    private android.app.Dialog sessionDialog;
+    private int backupRequestPage=-1;
+    private void dismissSessionDialog(){
+        android.app.Dialog dialog=sessionDialog;
+        sessionDialog=null;
+        if(dialog!=null)dialog.dismiss();
+    }
+    private void showSessionDialog(android.app.Dialog dialog){
+        if(destroyed||!runtime.hasSession())return;
+        dismissSessionDialog();
+        sessionDialog=dialog;
+        dialog.setOnDismissListener(d->{if(sessionDialog==dialog)sessionDialog=null;});
+        dialog.show();
+    }
+    private boolean returnAfterRelease(){
+        if(runtime.hasSession()||loginPage||baiduSettingsOpen||!pageOpenedWithSession)return false;
+        pendingDiagnostic="";
+        backupRequestPage=-1;
+        showLogin();
+        return true;
+    }
     private LinearLayout page(String title){return page(title,true);}
     private LinearLayout page(String title,boolean navigation){
         cancelPendingStart();
@@ -546,9 +578,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         replaceActivation=null;
         clearContinuousFeedback();
         liveBanner=null;liveTitle=null;scanIndicator=null;liveIcon=null;rescanButton=null;
-        pageBack=null;pageOpenedWithSession=runtime.hasSession();
+        dismissSessionDialog();
+        pageBack=null;
         previewGuide=null;connectionState=null;registrationState=null;syncContinue=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="景区工作人员登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
+        // A tap queued on a previous tab can race the release notification.
+        // Keep its owner until we actually rebuild the login page.
+        pageOpenedWithSession=!login&&(pageOpenedWithSession||runtime.hasSession());
         boolean portraitControls=result||"人脸核验".equals(title)||"连续核验".equals(title);
         boolean branded=login||home;
         if(camera!=null){camera.stop();camera=null;}else if(runtime!=null)runtime.pauseCamera();
@@ -1047,7 +1083,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                     if(runtime.platformReachable())password.requestFocus();
                     return;
                 }
-                password.setText("");showAccount();
+                password.setText("");if(runtime.hasSession())showAccount();else showLogin();
             });
         });
         LinearLayout options=card(root);
@@ -1645,7 +1681,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         builder.setTitle(resultPage&&displayedOutcome!=null&&event.equals(displayedOutcome.optString("eventId"))?"本次核验结果":"上一笔核验结果").setMessage(details+"\n记录编号 "+event).setNegativeButton("关闭",null);
         if(!unreadable&&!confirmedReceiptUnreadable&&result.isEmpty())builder.setPositiveButton("重试同步",(d,w)->runtime.retry());
         if(!result.isEmpty())builder.setPositiveButton("已核对",(d,w)->finishResultReview(review,true));
-        builder.show();
+        showSessionDialog(builder.create());
     }
     private static boolean isSavedLocalDenial(JSONObject review){
         String result=review.optString("result");
@@ -1808,17 +1844,17 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         menu(actions,"重新验证账号",this::showReauthentication);
         menu(actions,"同步后退出账号",()->{
             String owner=runtime.currentSessionId();
-            new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+            showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
             .setTitle("退出当前账号？").setMessage("确认原账号入园记录、撤权和人员回执后退出。本机授权保留，共享人员库中未下发的普通更新可在下次登录后继续。")
             .setNegativeButton("取消",null).setPositiveButton("同步并退出",(dialog,which)->{
                 if(!busy.compareAndSet(false,true))return;
                 status.setText("正在同步并确认原账号记录…");
                 runtime.exit(owner,error->{
-                    busy.set(false);if(destroyed)return;
-                    if(error!=null){if(version==pageVersion)status.setText(error);}
-                    else if(!runtime.hasSession())showLogin();
+                    busy.set(false);if(destroyed||version!=pageVersion)return;
+                    if(error!=null)status.setText(error);
+                    else returnAfterRelease();
                 });
-            }).show();
+            }).create());
         });
     }
     private void showMaintenanceCounts(JSONObject profile){
@@ -1900,16 +1936,18 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(busy.get()){Toast.makeText(this,"正在处理，请稍候",Toast.LENGTH_SHORT).show();return;}
         Intent picker=new Intent(restore?Intent.ACTION_OPEN_DOCUMENT:Intent.ACTION_CREATE_DOCUMENT);picker.addCategory(Intent.CATEGORY_OPENABLE);picker.setType("application/octet-stream");
         if(!restore)picker.putExtra(Intent.EXTRA_TITLE,(pendingOnly?"yikatong-pending-":"yikatong-records-")+System.currentTimeMillis()+".yktbackup");
+        backupRequestPage=pageVersion;
         try{startActivityForResult(picker,restore?302:pendingOnly?304:301);}catch(android.content.ActivityNotFoundException e){status.setText("系统文件选择器不可用，请检查系统文件应用");}
     }
     private void backupPassword(android.net.Uri uri,boolean restore,boolean pendingOnly){
+        int version=pageVersion;
         LinearLayout form=new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);form.setPadding(dp(20),dp(8),dp(20),0);
         EditText secret=new EditText(this);secret.setHint("请输入至少12位备份密码");secret.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);form.addView(secret);
         EditText confirm=new EditText(this);confirm.setHint("再次输入备份密码");confirm.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);if(!restore)form.addView(confirm);
         android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(restore?"恢复核验记录":"加密备份记录").setView(form).setPositiveButton(restore?"校验并恢复":"开始备份",null).setNegativeButton("取消",null).create();
         dialog.setOnShowListener(d->dialog.getButton(-1).setOnClickListener(v->{String value=secret.getText().toString();if(value.length()<12){secret.setError("密码至少12位");return;}if(!restore&&!value.equals(confirm.getText().toString())){confirm.setError("两次密码不一致");return;}if(!busy.compareAndSet(false,true))return;
-            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,runtime.platformOrigin(),fingerprint(),pendingOnly,(error,incomplete)->{busy.set(false);if(destroyed)return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).show();status.setText(result);});
-        }));dialog.show();
+            char[] password=value.toCharArray();secret.setText("");confirm.setText("");dialog.dismiss();status.setText(restore?"正在校验并合并记录，请稍候…":"正在加密备份，请稍候…");runtime.recordBackup(uri,password,restore,runtime.platformOrigin(),fingerprint(),pendingOnly,(error,incomplete)->{busy.set(false);if(destroyed||version!=pageVersion||!runtime.hasSession())return;String result=error==null?(restore?"恢复完成，记录将自动核对平台回执":"加密备份已保存，请妥善保管密码"):"操作未完成："+TerminalMessages.friendly(error);if(error==null&&incomplete>0)result+="。该备份有 "+incomplete+" 条记录的内容或回执不完整，请保留本机记录并联系管理员核对。";showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle(error==null?"操作完成":"操作未完成").setMessage(result).setPositiveButton("知道了",null).create());status.setText(result);});
+        }));showSessionDialog(dialog);
     }
     private int dialogTheme(){int theme=getResources().getIdentifier("YktDialogTheme","style",getPackageName());return theme==0?android.R.style.Theme_Material_Light_Dialog_Alert:theme;}
     private ArrayAdapter<String> filterAdapter(String[] labels){return filterAdapter(java.util.Arrays.asList(labels));}
@@ -2057,16 +2095,18 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                     return;
                 }
                 DatePickerDialog from=new DatePickerDialog(this,dialogTheme(),(d,y,m,day)->{
+                    if(version!=pageVersion||!runtime.hasSession())return;
                     String start=String.format(Locale.US,"%04d-%02d-%02d",y,m+1,day);
                     DatePickerDialog to=new DatePickerDialog(this,dialogTheme(),(dd,yy,mm,dy)->{
+                        if(version!=pageVersion||!runtime.hasSession())return;
                         String end=String.format(Locale.US,"%04d-%02d-%02d",yy,mm+1,dy);
                         if(start.compareTo(end)>0){status.setText("开始日期不能晚于结束日期，请重新选择");return;}
                         dates[0]=start;dates[1]=end;selectRecordRange(shortcuts,index);
                         if(query.isEnabled())query.performClick();else pendingApply[0]=true;
                     },now.get(Calendar.YEAR),now.get(Calendar.MONTH),now.get(Calendar.DAY_OF_MONTH));
-                    to.setTitle("结束日期");to.getDatePicker().setMaxDate(now.getTimeInMillis());to.show();
+                    to.setTitle("结束日期");to.getDatePicker().setMaxDate(now.getTimeInMillis());showSessionDialog(to);
                 },now.get(Calendar.YEAR),now.get(Calendar.MONTH),now.get(Calendar.DAY_OF_MONTH));
-                from.setTitle("开始日期");from.getDatePicker().setMaxDate(now.getTimeInMillis());from.show();
+                from.setTitle("开始日期");from.getDatePicker().setMaxDate(now.getTimeInMillis());showSessionDialog(from);
             });
         }
         selectRecordRange(shortcuts,0);
@@ -2093,10 +2133,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         android.view.View.OnClickListener date=v->{
             Button button=(Button)v;String[] parts=button.getText().toString().split("-");
             DatePickerDialog dialog=new DatePickerDialog(this,dialogTheme(),(picker,y,m,d)->{
+                if(version!=pageVersion||!runtime.hasSession())return;
                 button.setText(String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d));
                 results.removeAllViews();status.setText("日期已更改，请点击查询入园人数");
             },Integer.parseInt(parts[0]),Integer.parseInt(parts[1])-1,Integer.parseInt(parts[2]));
-            dialog.getDatePicker().setMaxDate(platformCalendar().getTimeInMillis());dialog.show();
+            dialog.getDatePicker().setMaxDate(platformCalendar().getTimeInMillis());showSessionDialog(dialog);
         };
         from.setOnClickListener(date);to.setOnClickListener(date);
         String[] shortcuts={"今天","近7天","近30天"};int[] days={0,6,29};
@@ -2151,7 +2192,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             else if(!loginRestoreMessage.isEmpty()){if(loginRestoreMessage.contentEquals(status.getText()))status.setText("");loginRestoreMessage="";}
             if(resumeRestoredAccount())return;
         }
-        if(!runtime.hasSession()&&!baiduSettingsOpen&&(accountPage||scanPage||resultPage||syncPage||maintenancePage||activationPage)){showLogin();return;}
+        if(returnAfterRelease())return;
         if(accountPage){JSONObject p=runtime.uiProfile();refreshAlgorithmStatus(license.state());if(homeChips!=null)homeChips[1].setText(connectionLabel());if(homeAccount!=null)homeAccount.setText(p.optString("scenicName","等待景区同步")+" · "+p.optString("accountName","等待账号同步"));if(startButton!=null){startButton.setText(homeAction());startButton.setEnabled(true);}}
         progressPendingStart();
         if(resultPage){
@@ -2467,7 +2508,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         super.onBackPressed();
     }
     @Override protected void onRestart(){super.onRestart();currentLens.reset();}
-    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();if(resumeRecordQuery!=null){Runnable resume=resumeRecordQuery;resumeRecordQuery=null;resume.run();}if(runtime.hasSession())license.refreshConfirmedAuthorization();resumeRestoredAccount();changed(license.state());updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){if(previewGuide!=null)previewGuide.setText("相机预览");camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
+    @Override protected void onResume() { super.onResume();if(appUpdater!=null)appUpdater.resume();foreground=true;runtime.foreground();returnAfterRelease();if(resumeRecordQuery!=null){Runnable resume=resumeRecordQuery;resumeRecordQuery=null;resume.run();}if(runtime.hasSession())license.refreshConfirmedAuthorization();resumeRestoredAccount();changed(license.state());updateVoiceStatus();if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){if(previewGuide!=null)previewGuide.setText("相机预览");camera.preview();}updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial(); }
     @Override protected void onPause() {
         cancelPendingStart();
         dismissModeDialog();
@@ -2477,6 +2518,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     @Override protected void onDestroy() {
         if(replacementDialog!=null)replacementDialog.dismiss();
         cancelPendingStart();
+        dismissSessionDialog();
         destroyed=true;if(reauthDialog!=null)reauthDialog.dismiss();if(appUpdater!=null)appUpdater.close();if(scanStartupTimeout!=null)main.removeCallbacks(scanStartupTimeout);resetBrandImages();if(brandImages!=null)brandImages.close();if(speechTimeout!=null)main.removeCallbacks(speechTimeout);stopSpeech();if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);adminWorker.shutdownNow();pageVersion++;if(license!=null)license.detach(this);runtime.detach(this);if(camera!=null)camera.stop();if(speech!=null){speech.stop();speech.shutdown();}super.onDestroy();
     }
 }

@@ -36,3 +36,57 @@ with tempfile.TemporaryDirectory() as d:
  p=Path(d)/'DiagnosticBackTest.java';p.write_text(source)
  subprocess.run(['javac','-d',d,str(p)],check=True)
  subprocess.run(['java','-cp',d,'DiagnosticBackTest'],check=True)
+
+# Exercise the same account-bound dialogs and release transition as the Activity.
+owner=s[s.index('    private android.app.Dialog sessionDialog;'):s.index('    private LinearLayout page(String title)')]
+assert 'if(returnAfterRelease())return;' in s[s.index('    @Override public void status('):s.index('    private void updateScanReadiness(')]
+assert 'returnAfterRelease();if(resumeRecordQuery' in s
+assert 'dismissSessionDialog();' in s[s.index('    private LinearLayout page(String title,boolean'):s.index('    private void addSupport(')]
+assert 'owner==pageVersion&&runtime.hasSession()' in s
+assert 'showSessionDialog(' not in s[s.index('    private boolean beginUpdateCheck()'):s.index('    private TerminalCamera camera;')]
+log=s[s.index('    private void showLogin()'):s.index('    private void showAccount()')]
+assert 'if(destroyed||version!=pageVersion)return;' in log
+for marker in ['private void showLocalRecords(Runnable parent)', 'private void showStatistics()']:
+    section=s[s.index(marker):s.index('\n    }',s.index(marker))]
+    assert 'version!=pageVersion' in section and 'showSessionDialog(' in section
+harness='''
+class android {static class app {static class Dialog {
+    boolean showing;
+    java.util.function.Consumer<Dialog> onDismiss;
+    void setOnDismissListener(java.util.function.Consumer<Dialog> fn){onDismiss=fn;}
+    void show(){showing=true;}
+    void dismiss(){showing=false;}
+}}}
+class ReleasedPageTest {
+    final ReleasedPageTest runtime=this;
+    boolean session,loginPage,baiduSettingsOpen,pageOpenedWithSession,destroyed;
+    int pageVersion;
+    String pendingDiagnostic="old";
+    boolean hasSession(){return session;}
+    void showLogin(){pageVersion++;dismissSessionDialog();loginPage=true;pageOpenedWithSession=false;}
+    __OWNER__
+    public static void main(String[] args) {
+        ReleasedPageTest page=new ReleasedPageTest();
+        if(page.returnAfterRelease())throw new AssertionError("public diagnostics displaced");
+        page.loginPage=true;
+        if(page.returnAfterRelease())throw new AssertionError("manual login displaced");
+        page.loginPage=false;page.session=true;page.pageOpenedWithSession=true;
+        android.app.Dialog first=new android.app.Dialog(),second=new android.app.Dialog(),update=new android.app.Dialog();
+        update.show();
+        page.showSessionDialog(first);page.showSessionDialog(second);first.onDismiss.accept(first);
+        if(first.showing||!second.showing||page.returnAfterRelease())throw new AssertionError("date picker ownership");
+        page.backupRequestPage=page.pageVersion;page.session=false;page.baiduSettingsOpen=true;
+        if(page.returnAfterRelease())throw new AssertionError("settings interrupted");
+        page.baiduSettingsOpen=false;
+        if(!page.returnAfterRelease()||!page.loginPage||page.backupRequestPage!=-1||
+            !page.pendingDiagnostic.isEmpty()||second.showing||!update.showing)throw new AssertionError("old session data remained");
+        if(page.returnAfterRelease()||page.pageVersion!=1)throw new AssertionError("repeated login replaced input");
+        page.showSessionDialog(first);if(first.showing)throw new AssertionError("late details opened");
+        System.out.println("PASS release from private subpage, stale callbacks, independent update dialog, manual login and settings");
+    }
+}
+'''.replace('__OWNER__',owner)
+with tempfile.TemporaryDirectory() as d:
+    p=Path(d)/'ReleasedPageTest.java';p.write_text(harness, encoding='utf-8')
+    subprocess.run(['javac','-encoding','UTF-8','-d',d,str(p)],check=True)
+    subprocess.run(['java','-cp',d,'ReleasedPageTest'],check=True)
