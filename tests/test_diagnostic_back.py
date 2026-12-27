@@ -38,6 +38,12 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run(['java','-cp',d,'DiagnosticBackTest'],check=True)
 
 # Exercise the same account-bound dialogs and release transition as the Activity.
+diagnostics=s[s.index("    private void showDiagnostics(Runnable returnTo)"):s.index("    private void showMaintenance()")]
+assert all(item not in diagnostics for item in ['"设备状态"','"查看同步进度"','"语音检查与试听"'])
+assert all(item in diagnostics for item in ['"平台连接"','"诊断信息"','"展开诊断详情"','"复制信息"','"导出 TXT"'])
+maintenance=s[s.index("    private void showMaintenance()"):s.index("    private void startScanning()")]
+assert '"核验记录"' not in maintenance and '"景区入园统计"' in maintenance and '"语音播报设置"' in maintenance
+assert 'else if(index==1)showLocalRecords()' in s and 'menu(summary,"查看全部核验记录",this::showLocalRecords)' in s
 owner=s[s.index('    private android.app.Dialog sessionDialog;'):s.index('    private LinearLayout page(String title)')]
 assert 'if(returnAfterRelease())return;' in s[s.index('    @Override public void status('):s.index('    private void updateScanReadiness(')]
 resume=s[s.index('    @Override protected void onResume()'):s.index('    @Override protected void onPause()')]
@@ -48,7 +54,7 @@ assert 'owner==pageVersion&&runtime.hasSession()' in s
 assert 'showSessionDialog(' not in s[s.index('    private boolean beginUpdateCheck()'):s.index('    private TerminalCamera camera;')]
 log=s[s.index('    private void showLogin()'):s.index('    private void showAccount()')]
 assert 'if(destroyed||version!=pageVersion)return;' in log
-for marker in ['private void showLocalRecords(Runnable parent)', 'private void showStatistics()']:
+for marker in ['private void showLocalRecords()', 'private void showStatistics()']:
     section=s[s.index(marker):s.index('\n    }',s.index(marker))]
     assert 'version!=pageVersion' in section and 'showSessionDialog(' in section
 harness='''

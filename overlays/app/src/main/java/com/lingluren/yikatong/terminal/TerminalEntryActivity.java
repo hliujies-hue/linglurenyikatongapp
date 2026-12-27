@@ -1,6 +1,8 @@
 package com.lingluren.yikatong.terminal;
 
 import android.app.Activity;
+import com.lingluren.yikatong.terminal.TerminalPermissionSettings.Item;
+import com.lingluren.yikatong.terminal.TerminalSetup.Step;
 import com.lingluren.yikatong.terminal.TerminalAppPolicy.VerifyMode;
 import android.content.Context;
 import android.content.Intent;
@@ -247,7 +249,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private boolean speechReady, accountPage, scanPage, resultPage;
     private int speechGeneration,speechSequence;
     private String speechStatus="正在初始化中文语音",speechEngine="系统默认",speechUtterance="";
-    private Runnable speechTimeout;
+    private Runnable speechTimeout,previewTimeout;
+    private boolean speechError;
     private final android.media.AudioManager.OnAudioFocusChangeListener speechFocus=change->{if(change==android.media.AudioManager.AUDIOFOCUS_LOSS||change==android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)main.post(this::stopSpeech);};
     private TextView voiceStatusView;
     private String pendingDiagnostic="",lastCameraError="未记录到相机异常";
@@ -305,6 +308,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private boolean destroyed, foreground;
     private boolean baiduSettingsOpen;
+    private int returnFromSettingsPage=-1;
     private android.app.AlertDialog replacementDialog;
 
     // Both maintenance actions verify the same device credential online. The
@@ -346,7 +350,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         final EditText password=new EditText(this);password.setSaveEnabled(false);password.setSingleLine();password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setHint("请输入32位一次性维护码");
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(24),dp(12),dp(24),0);box.addView(password);
         android.widget.CheckBox globalPassword=new android.widget.CheckBox(this);globalPassword.setText("使用全平台维护密码（可重复使用）");box.addView(globalPassword);globalPassword.setOnCheckedChangeListener((button,checked)->{password.setText("");password.setHint(checked?"请输入全平台维护密码":"请输入32位一次性维护码");});
-        android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("运维配置").setMessage("请使用后台签发的本机维护码或全平台维护密码。维护码 10 分钟内有效，限用一次。").setView(box).setPositiveButton("验证并进入",null).setNegativeButton("取消",null).create();
+        android.app.AlertDialog dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("运维配置管理").setMessage("请使用后台签发的本机维护码或全平台维护密码。维护码 10 分钟内有效，限用一次。").setView(box).setPositiveButton("验证并进入",null).setNegativeButton("取消",null).create();
         dialog.setOnShowListener(d->dialog.getButton(-1).setOnClickListener(v->{
             final boolean useGlobal=globalPassword.isChecked();final String secret=password.getText().toString();if(secret.isEmpty()){password.setError(useGlobal?"请输入全平台维护密码":"请输入本机一次性维护码");return;}
             dialog.getButton(-1).setEnabled(false);dialog.getButton(-1).setText("正在验证…");
@@ -370,7 +374,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private void showOperations(){
         if(!operationsAllowed()){if(runtime.hasSession())showMaintenance();else showLogin();return;}
-        LinearLayout root=page("运维配置");pageBack=this::showMaintenance;
+        LinearLayout root=page("运维配置管理");pageBack=this::showMaintenance;
         LinearLayout device=card(root);label(device,"设备管理");
         menu(device,"算法授权",()->{if(operationsAllowed())showActivation(this::showOperations);});
         menu(device,"管理员设置",this::enterBaiduSettings);
@@ -383,10 +387,19 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(busy.get()){Toast.makeText(this,"算法授权处理中，请稍候",Toast.LENGTH_SHORT).show();return;}
         if(baiduSettingsOpen)return;
         if(camera!=null)camera.stop();
+        final int owner=pageVersion,epoch=accessEpoch;
         baiduSettingsOpen=true;
         status.setText("密码验证成功，正在等待算法释放后打开设置…");Toast.makeText(this,"密码验证成功，正在打开管理员设置；本地库加载中可能需要等待",Toast.LENGTH_LONG).show();
         runtime.beginSettings(error->{
-            if(destroyed||!foreground){baiduSettingsOpen=false;runtime.endSettings();return;}
+            if(owner!=pageVersion||epoch!=accessEpoch||!operationsAllowed()){
+                baiduSettingsOpen=false;
+                runtime.endSettings();
+                if(owner==pageVersion&&!destroyed){
+                    operationsSession="";
+                    if(foreground)showOperations();else relockOperations=true;
+                }
+                return;
+            }
             if(error!=null){baiduSettingsOpen=false;status.setText(error);new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("管理员设置未打开").setMessage(error).setPositiveButton("知道了",null).show();return;}
             try{
                 TerminalApplication.unlock();
@@ -418,8 +431,23 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 backupPassword(data.getData(),request==302,request==304);
             return;
         }
-        if(request==401||request==402){initSpeech();return;}
-        if(request==201){TerminalApplication.lock();baiduSettingsOpen=false;runtime.endSettings();if(runtime.hasSession())showAccount();else returnAfterRelease();}
+        if(request==401||request==402){if(!destroyed)initSpeech();return;}
+        if(request==201){
+            TerminalApplication.lock();
+            if(!baiduSettingsOpen)return;
+            baiduSettingsOpen=false;
+            runtime.endSettings();
+            // Android normally delivers the result before onResume. Recheck the
+            // original operations session only after returning to the foreground.
+            returnFromSettingsPage=pageVersion;
+            resumeOperations();
+        }
+    }
+    private void resumeOperations(){
+        if(!foreground||destroyed||returnFromSettingsPage<0)return;
+        int owner=returnFromSettingsPage;
+        returnFromSettingsPage=-1;
+        if(owner==pageVersion)showOperations();
     }
     private TextView status,communication,maintenanceConnection,maintenanceAuthorization,maintenanceAccount,maintenanceScenic,loginConnection;
     private Button activate,manualActivation,replaceActivation,activationContinue,syncAuthorization,loginButton,licenseRecovery;
@@ -435,7 +463,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);initSpeech();
         license=TerminalLicenseManager.get(this);authorized=license.state().authorized();license.attach(this);
         if(runtime.hasSession()&&runtime.sessionRestoreBlock().isEmpty())showAccount();else showLogin();
-        if(!getSharedPreferences("terminal_permissions",MODE_PRIVATE).getBoolean("explained",false))main.post(this::explainPermissions);
     }
     private boolean compact(){return getResources().getConfiguration().screenWidthDp<360||getResources().getConfiguration().fontScale>1.15f;}
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -483,14 +510,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private void menu(LinearLayout box,String title,Runnable click){
         boolean exit=title.contains("退出登录");
-        String icon=exit?"logout":title.contains("相机")?"scan":title.contains("算法")?"sdk":
+        String icon=exit?"logout":title.contains("权限")||title.contains("相机")?"scan":title.contains("算法")?"sdk":
             (title.contains("管理员")||title.contains("运维"))?"lock":title.contains("同步")?"upload":title.contains("语音")?"voice":
             title.contains("版本")||title.contains("重新验证")?"retry":title.contains("备份")||title.contains("记录")?"record":
             title.contains("统计")?"chart":title.contains("地址")?"settings":title.contains("检查设备连接")?"link":
             title.contains("连接")?"wifi":title.contains("卸载")?"alert":"settings";
         LinearLayout link=new LinearLayout(this);link.setGravity(android.view.Gravity.CENTER_VERTICAL);link.setPadding(0,dp(16),0,dp(16));
         link.addView(new TerminalIconView(this,icon,exit?0xffb62436:BLUE),new LinearLayout.LayoutParams(dp(22),dp(22)));
-        TextView caption=text(title,16,exit?0xffb62436:INK);caption.setPadding(dp(12),0,dp(6),0);link.addView(caption,new LinearLayout.LayoutParams(0,-2,1));if(title.contains("版本"))link.addView(text(TerminalProtocol.VERSION.split("-")[0],11,MUTED));if(title.contains("语音"))link.addView(text(runtime.voiceAllowed()?"已开启":"已关闭",11,MUTED));link.addView(text("  ›",22,MUTED));
+        TextView caption=text(title,16,exit?0xffb62436:INK);caption.setPadding(dp(12),0,dp(6),0);link.addView(caption,new LinearLayout.LayoutParams(0,-2,1));if(title.contains("版本"))link.addView(text(TerminalProtocol.VERSION.split("-")[0],11,MUTED));if("语音播报设置".equals(title))link.addView(text(runtime.voiceAllowed()&&localVoice()?"已开启":"已关闭",11,MUTED));link.addView(text("  ›",22,MUTED));
         box.addView(link,new LinearLayout.LayoutParams(-1,-2));link.setOnClickListener(v->click.run());describeAction(link,title);link.setBackgroundResource(android.R.drawable.list_selector_background);
         android.view.View line=new android.view.View(this);line.setBackgroundColor(0xffedf2f8);box.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
     }
@@ -664,6 +691,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         liveBanner=null;liveTitle=null;scanIndicator=null;liveIcon=null;rescanButton=null;
         dismissSessionDialog();
         pageBack=null;
+        setupStep=null;setupSession="";waitingForSetting=false;
+        heardButton=null;testEngine="";
+        refreshPermissions=null;engineCheck=null;
         previewGuide=null;connectionState=null;registrationState=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="景区工作人员登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
         if(home||login||"设备维护".equals(title)||"核验记录".equals(title))operationsSession="";
@@ -693,8 +723,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         outer.addView(banner,new LinearLayout.LayoutParams(-1,-2));
         if(login){brandIcon=new ImageView(this);brandIcon.setImageDrawable(new TerminalMarkDrawable());brandIcon.setContentDescription("核验端应用图标");brandIcon.setBackground(background(Color.WHITE,0));brandIcon.setClipToOutline(true);LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(64),dp(64));iconLp.bottomMargin=dp(12);banner.addView(brandIcon,iconLp);}
         LinearLayout top=new LinearLayout(this);top.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        if(!home&&!login&&!"设备维护".equals(title)){TerminalIconView back=new TerminalIconView(this,"back",INK);back.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);top.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));describeAction(back,"返回");back.setBackground(interactiveBackground(Color.TRANSPARENT,0,0xffeef4fd,BLUE));back.setOnClickListener(v->onBackPressed());}
+        if(!home&&!login&&!"设备维护".equals(title)&&!"使用前设置".equals(title)){TerminalIconView back=new TerminalIconView(this,"back",INK);back.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);top.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));describeAction(back,"返回");back.setBackground(interactiveBackground(Color.TRANSPARENT,0,0xffeef4fd,BLUE));back.setOnClickListener(v->onBackPressed());}
         TextView heading=text(login?"年票核验端":home?"年票核验端":title,login?27:home?24:20,home?Color.WHITE:INK);if(home||login)brandHeading=heading;heading.setTypeface(null,android.graphics.Typeface.BOLD);if(Build.VERSION.SDK_INT>=28)heading.setAccessibilityHeading(true);if(!home&&!login&&!"设备维护".equals(title))heading.setGravity(android.view.Gravity.CENTER);top.addView(heading,new LinearLayout.LayoutParams(0,-2,1));
+        if("使用前设置".equals(title))top.addView(new android.view.View(this),0,new LinearLayout.LayoutParams(dp(48),1));
         if(home)top.addView(new TerminalIconView(this,"scan",Color.WHITE),new LinearLayout.LayoutParams(dp(26),dp(26)));
         if(!home&&!login&&!"设备维护".equals(title))top.addView(new android.view.View(this),new LinearLayout.LayoutParams(dp(48),1));banner.addView(top,new LinearLayout.LayoutParams(-1,-2));
         if(home||login){TextView subtitle=text(login?"景区工作人员登录":scenicTitle(),login?16:15,login?0xff526581:Color.WHITE);if(home)brandSubtitle=subtitle;subtitle.setPadding(0,dp(5),0,0);banner.addView(subtitle);}
@@ -731,7 +762,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             pageActions.setBackgroundColor(Color.WHITE);
             shell.addView(pageActions,new LinearLayout.LayoutParams(-1,-2));
         }
-        if(runtime.hasSession()&&navigation){LinearLayout nav=new LinearLayout(this);nav.setBackgroundColor(Color.WHITE);String[] names={"核验","记录","维护"},icons={"home","record","settings"};int selected=home?0:"核验记录".equals(title)?1:"设备维护".equals(title)?2:-1;for(int i=0;i<3;i++){final int index=i;LinearLayout tab=new LinearLayout(this);tab.setOrientation(LinearLayout.VERTICAL);tab.setGravity(android.view.Gravity.CENTER);int tint=i==selected?BLUE:MUTED;tab.addView(new TerminalIconView(this,icons[i],tint),new LinearLayout.LayoutParams(dp(23),dp(23)));TextView caption=text(names[i],11,tint);caption.setPadding(0,dp(3),0,0);caption.setGravity(android.view.Gravity.CENTER);tab.addView(caption,new LinearLayout.LayoutParams(-1,-2));tab.setMinimumHeight(dp(59));tab.setPadding(0,dp(8),0,dp(8));tab.setSelected(i==selected);describeAction(tab,names[i]);tab.setBackground(interactiveBackground(Color.WHITE,0,0xffeef4fd,BLUE));nav.addView(tab,new LinearLayout.LayoutParams(0,-2,1));tab.setOnClickListener(v->{if(index==0)showAccount();else if(index==1)showLocalRecords();else showMaintenance();});}shell.addView(nav,new LinearLayout.LayoutParams(-1,-2));}
+        if(runtime.hasSession()&&navigation&&!setupLocked){LinearLayout nav=new LinearLayout(this);nav.setBackgroundColor(Color.WHITE);String[] names={"核验","记录","维护"},icons={"home","record","settings"};int selected=home?0:"核验记录".equals(title)?1:"设备维护".equals(title)?2:-1;for(int i=0;i<3;i++){final int index=i;LinearLayout tab=new LinearLayout(this);tab.setOrientation(LinearLayout.VERTICAL);tab.setGravity(android.view.Gravity.CENTER);int tint=i==selected?BLUE:MUTED;tab.addView(new TerminalIconView(this,icons[i],tint),new LinearLayout.LayoutParams(dp(23),dp(23)));TextView caption=text(names[i],11,tint);caption.setPadding(0,dp(3),0,0);caption.setGravity(android.view.Gravity.CENTER);tab.addView(caption,new LinearLayout.LayoutParams(-1,-2));tab.setMinimumHeight(dp(59));tab.setPadding(0,dp(8),0,dp(8));tab.setSelected(i==selected);describeAction(tab,names[i]);tab.setBackground(interactiveBackground(Color.WHITE,0,0xffeef4fd,BLUE));nav.addView(tab,new LinearLayout.LayoutParams(0,-2,1));tab.setOnClickListener(v->{if(index==0)showAccount();else if(index==1)showLocalRecords();else showMaintenance();});}shell.addView(nav,new LinearLayout.LayoutParams(-1,-2));}
         if(!portraitControls)addSupport(outer);
         FrameLayout frame=new FrameLayout(this);
         frame.setBackgroundColor(PAGE);
@@ -771,18 +802,223 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private void addSupport(LinearLayout shell){
         TextView support=text(runtime.appConfig().optString("supportText","河北领路人科技有限公司 提供技术支持"),11,MUTED);brandSupport=support;support.setGravity(android.view.Gravity.CENTER);support.setPadding(dp(8),dp(9),dp(8),dp(9));support.setMinHeight(dp(40));support.setBackgroundColor(Color.WHITE);applySupportConfig();shell.addView(support,new LinearLayout.LayoutParams(-1,-2));
     }
+    private Runnable refreshPermissions;
+    private TextView engineCheck;
+
+    private TextView permissionRow(LinearLayout parent,String name,String hint,Runnable open){
+        LinearLayout row=new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0,dp(12),0,dp(12));
+        LinearLayout copy=new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        copy.addView(text(name,16,INK));
+        TextView explanation=text(hint,13,MUTED);
+        explanation.setPadding(0,dp(4),dp(8),0);
+        copy.addView(explanation);
+        TextView state=text("",14,BLUE);
+        if(compact()){
+            copy.addView(state);
+            state.setPadding(0,dp(6),0,0);
+        }
+        row.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        if(!compact())row.addView(state);
+        row.addView(text("  ›",22,MUTED));
+        row.setOnClickListener(v->{if(foreground&&runtime.hasSession()&&!runtime.exitingSession())open.run();});
+        row.setMinimumHeight(dp(56));
+        row.setFocusable(true);
+        row.setBackgroundResource(android.R.drawable.list_selector_background);
+        parent.addView(row,new LinearLayout.LayoutParams(-1,-2));
+        return state;
+    }
+    private void showPermissions(){
+        LinearLayout root=page("APP权限管理");
+        pageBack=this::showMaintenance;
+        status.setText("");
+        final TerminalPermissionSettings settings=new TerminalPermissionSettings(this);
+        boolean mi=TerminalPermissionSettings.isXiaomi();
+        java.util.Map<Item,TextView> fields=new java.util.EnumMap<>(Item.class);
+        LinearLayout verify=card(root);
+        label(verify,"现场核验");
+        fields.put(Item.CAMERA,permissionRow(verify,"相机","请选择「仅在使用中允许」",()->{
+            if(cameraAllowed())settings.open(Item.CAMERA);else requestCamera(false);
+        }));
+        divider(verify);
+        engineCheck=permissionRow(verify,"语音引擎授权","检查中文语音、引擎授权与试听",()->showSpeechAccess(this::showPermissions));
+        LinearLayout background=card(root);
+        label(background,"息屏同步");
+        fields.put(Item.NOTIFICATIONS,permissionRow(background,"同步通知","开启通知和「核验端数据同步」",()->settings.open(Item.NOTIFICATIONS)));
+        divider(background);
+        fields.put(Item.BATTERY,permissionRow(background,mi?"省电策略":"电池优化",
+                mi?"选择「无限制」，减少息屏中断":"允许本应用在后台运行",()->settings.open(Item.BATTERY)));
+        divider(background);
+        fields.put(Item.AUTOSTART,permissionRow(background,"自启动","在系统设置中允许年票核验端自启动",()->settings.open(Item.AUTOSTART)));
+        if(Build.VERSION.SDK_INT>=28){
+            divider(background);
+            fields.put(Item.BACKGROUND,permissionRow(background,"后台运行","检查系统对应用的后台限制",()->settings.open(Item.BACKGROUND)));
+        }
+        LinearLayout other=card(root);
+        label(other,"更新与系统");
+        fields.put(Item.INSTALL,permissionRow(other,"安装更新","仅在手动安装新版本时需要",()->settings.open(Item.INSTALL)));
+        divider(other);
+        menu(other,"打开应用信息",this::openAppPermissions);
+        root.addView(text("「本人已确认」由使用者在引导中确认。请以系统页面的实际开关为准。",14,MUTED));
+        refreshPermissions=()->{
+            for(java.util.Map.Entry<Item,TextView> entry:fields.entrySet()){
+                TerminalPermissionSettings.State value=settings.read(entry.getKey());
+                entry.getValue().setText(value==TerminalPermissionSettings.State.REVIEW?
+                        (manuallyConfirmed(entry.getKey())?"本人已确认":"去设置"):value.label);
+                entry.getValue().setTextColor(value==TerminalPermissionSettings.State.REVIEW?BLUE:
+                        value==TerminalPermissionSettings.State.ALLOWED||value==TerminalPermissionSettings.State.ENABLED||
+                        value==TerminalPermissionSettings.State.EXEMPT||value==TerminalPermissionSettings.State.UNRESTRICTED?
+                        0xff08765b:0xffa34700);
+            }
+        };
+        refreshPermissions.run();
+        updateVoiceStatus();
+    }
     private boolean cameraAllowed(){return Build.VERSION.SDK_INT<23||checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED;}
-    private void explainPermissions(){
-        if(destroyed||isFinishing())return;
-        getSharedPreferences("terminal_permissions",MODE_PRIVATE).edit().putBoolean("explained",true).apply();
-        new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("核验端权限说明")
-            .setMessage("相机：用于现场人脸检测与活体核验，当前"+(cameraAllowed()?"已授权":"未授权")+"。\n\n人员照片由平台下发，在内存处理；特征与回执存于应用私有目录，不读取手机相册，也不需要相册或全部文件权限。\n\n拒绝相机权限仍可同步、查看统计和退出账号；授权不会自动开始核验。")
-            .setPositiveButton(cameraAllowed()?"已了解":"授权相机",(d,w)->{if(!cameraAllowed())requestCamera(false);})
-            .setNeutralButton("系统权限设置",(d,w)->openAppPermissions()).setNegativeButton("稍后",null).show();
+    private boolean setupLocked,waitingForSetting;
+    private Step setupStep;
+    private String setupSession="",testEngine="";
+    private Button heardButton;
+    private android.content.SharedPreferences setupPreferences(){
+        return getSharedPreferences("terminal_permissions",MODE_PRIVATE);
+    }
+    private boolean manuallyConfirmed(Item item){
+        return setupPreferences().getBoolean("checked_"+item.name(),false);
+    }
+    private Step nextSetupStep(){
+        TerminalPermissionSettings reader=new TerminalPermissionSettings(this);
+        return TerminalSetup.next(new TerminalSetup.Checks(){
+            public TerminalPermissionSettings.State state(Item item){return reader.read(item);}
+            public boolean confirmed(Item item){return manuallyConfirmed(item);}
+            public boolean testVoice(){return localVoice()&&runtime.voiceAllowed();}
+            public boolean heard(){
+                String engine=selectedEngine();
+                return !engine.isEmpty()&&engine.equals(setupPreferences().getString("heardEngine",""));
+            }
+        });
+    }
+    private boolean setupOwner(Step step,int page){
+        return !destroyed&&foreground&&runtime.hasSession()&&!runtime.exitingSession()&&
+                !runtime.loginExpired()&&page==pageVersion&&step==setupStep&&
+                !setupSession.isEmpty()&&setupSession.equals(runtime.currentSessionId());
+    }
+    private boolean requireSetup(){
+        if(!runtime.hasSession())return false;
+        Step step=nextSetupStep();
+        if(step==null){setupLocked=false;return false;}
+        showSetup(step);
+        return true;
+    }
+    private String setupHelp(Step step){
+        if(!TerminalPermissionSettings.isXiaomi()){
+            if(step==Step.AUTOSTART)return "请在应用信息中允许自启动。若手机未提供此项，检查后返回确认。";
+            if(step==Step.BATTERY)return "在电池优化中选择所有应用，找到年票核验端，设置为不优化。";
+        }
+        if(step==Step.NOTIFICATIONS&&new TerminalPermissionSettings(this).read(Item.NOTIFICATIONS)==TerminalPermissionSettings.State.CHANNEL_OFF)
+            return "通知总开关已打开。请打开「核验端数据同步」通知。";
+        return step.help;
+    }
+    private void showSetup(Step step){
+        setupLocked=true;
+        operationsSession="";
+        LinearLayout root=page("使用前设置",false);
+        setupStep=step;
+        setupSession=runtime.currentSessionId();
+        pageBack=()->moveTaskToBack(true);
+        int owner=pageVersion;
+        status.setText("");
+        LinearLayout box=card(root);
+        TextView progress=text("第 "+(step.ordinal()+1)+" 步",15,BLUE);
+        progress.setPadding(0,0,0,dp(10));
+        box.addView(progress);
+        label(box,step.title);
+        TextView help=text(setupHelp(step),16,INK);
+        help.setLineSpacing(dp(5),1);
+        help.setPadding(0,0,0,dp(14));
+        box.addView(help);
+        if(step==Step.VOICE){
+            voiceStatusView=text("",14,MUTED);
+            voiceStatusView.setPadding(0,0,0,dp(14));
+            box.addView(voiceStatusView);
+            updateVoiceStatus();
+            action(box,"试听中文语音",()->{
+                if(!setupOwner(step,owner))return;
+                if(nextSetupStep()!=step){showAccount();return;}
+                testEngine=selectedEngine();
+                heardButton.setVisibility(android.view.View.GONE);
+                speakResult("这是一条语音测试，请确认能听到声音。");
+            },true);
+            heardButton=action(box,"听到了，完成设置",()->completeSetupStep(step,owner),false);
+            heardButton.setVisibility(android.view.View.GONE);
+            menu(box,"听不到声音，检查引擎授权",()->{
+                if(setupOwner(step,owner))showSpeechAccess(this::showAccount);
+            });
+        }else{
+            action(box,step==Step.CAMERA?"允许使用相机":"去设置",()->openSetupStep(step,owner),true);
+            action(box,"重新检查",()->{if(setupOwner(step,owner))showAccount();},false);
+        }
+        LinearLayout note=card(root);
+        label(note,"设置完成后进入核验首页");
+        note.addView(text("已通过的项目自动跳过。设置期间人员同步和核验记录补传照常进行。",14,MUTED));
+        if(step!=Step.VOICE)main.post(()->{
+            if(!setupOwner(step,owner)||waitingForSetting||sessionDialog!=null||
+                    !runtime.requiredUpdateVersion().isEmpty())return;
+            showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+                    .setTitle(step.title).setMessage(setupHelp(step))
+                    .setPositiveButton(step==Step.CAMERA?"去允许":"去设置",(d,w)->openSetupStep(step,owner))
+                    .setNegativeButton("返回引导",null).create());
+        });
+    }
+    private void openSetupStep(Step step,int owner){
+        if(!setupOwner(step,owner)||waitingForSetting)return;
+        if(nextSetupStep()!=step){showAccount();return;}
+        waitingForSetting=true;
+        if(step==Step.CAMERA&&Build.VERSION.SDK_INT>=23&&(!setupPreferences().getBoolean("cameraAsked",false)||
+                shouldShowRequestPermissionRationale(Manifest.permission.CAMERA))){
+            requestCamera(false);
+            return;
+        }
+        if(!new TerminalPermissionSettings(this).open(step.item))waitingForSetting=false;
+    }
+    private void completeSetupStep(Step step,int owner){
+        if(!setupOwner(step,owner))return;
+        if(step==Step.VOICE){
+            if(heardButton==null||heardButton.getVisibility()!=android.view.View.VISIBLE||
+                    testEngine.isEmpty()||!testEngine.equals(selectedEngine()))return;
+            setupPreferences().edit().putString("heardEngine",testEngine).apply();
+        }else if(!step.answer.isEmpty()&&new TerminalPermissionSettings(this).read(step.item)==TerminalPermissionSettings.State.REVIEW){
+            setupPreferences().edit().putBoolean("checked_"+step.item.name(),true).apply();
+        }
+        showAccount();
+    }
+    private void resumeSetup(){
+        if(!foreground||destroyed||!runtime.hasSession())return;
+        Step step=setupStep;
+        if(step==null){
+            if(accountPage&&!runtime.exitingSession()&&!runtime.loginExpired())requireSetup();
+            return;
+        }
+        int owner=pageVersion;
+        if(!setupOwner(step,owner))return;
+        if(nextSetupStep()!=step){showAccount();return;}
+        if(!waitingForSetting)return;
+        waitingForSetting=false;
+        TerminalPermissionSettings.State state=new TerminalPermissionSettings(this).read(step.item);
+        if(state!=TerminalPermissionSettings.State.REVIEW||step.answer.isEmpty()){
+            status.setText("尚未完成，请按下方提示重新设置。");
+            return;
+        }
+        String answer=step==Step.AUTOSTART&&!TerminalPermissionSettings.isXiaomi()?"已检查自启动":step.answer;
+        showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+                .setTitle("完成这一步了吗？").setMessage(setupHelp(step)+"\n\n手机不提供开关状态，请按实际设置确认。")
+                .setPositiveButton(answer,(d,w)->completeSetupStep(step,owner))
+                .setNegativeButton("重新设置",(d,w)->openSetupStep(step,owner)).create());
     }
     private void openAppPermissions(){
         try{startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName())));}
-        catch(RuntimeException e){Toast.makeText(this,"请在手机设置 → 应用管理 → 一卡通核验端中开启相机权限",Toast.LENGTH_LONG).show();}
+        catch(RuntimeException e){Toast.makeText(this,"请在手机设置的应用管理中选择年票核验端",Toast.LENGTH_LONG).show();}
     }
     private void requestCamera(boolean start){
         requestedScanPage=grantedScanPage=-1;
@@ -890,7 +1126,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         },false);
         manualActivation=action(root,"输入授权码",this::showManualActivation,true);
         replaceActivation=action(root,"更换激活码",this::showLicenseReplacement,false);
-        activationContinue=action(root,"返回工作页",this::showAccount,true);
+        activationContinue=action(root,"返回上一级",this::onBackPressed,true);
         action(root,"设备诊断",()->showDiagnostics(()->showActivation(parent)),false);
         renderActivation(license.state());
     }
@@ -1105,6 +1341,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         return true;
     }
     private void showLogin(){
+        setupLocked=false;
         LinearLayout root=page("景区工作人员登录");loginPage=true;deviceSummary(root,false);int version=pageVersion;
         String restoring=runtime.sessionRestoreBlock();
         loginRestoreMessage=restoring;
@@ -1152,6 +1389,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(restoring.isEmpty()&&runtime.hasSession()){status.setText("原会话尚未退出，只能重新验证原账号");action(root,"返回原账号同步",this::showAccount,false);}
     }
     private void showAccount(){
+        if(!runtime.hasSession()){showLogin();return;}
+        if(requireSetup())return;
         LinearLayout root=page("一卡通核验端");accountPage=true;
         LinearLayout state=card(root),chips=new LinearLayout(this);
         state.setPadding(dp(12),dp(12),dp(12),dp(12));
@@ -1272,8 +1511,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 runtime.today((data,error)->{
                     loading=false;
                     if(destroyed||pageVersion!=version||!foreground)return;
+                    // The first heartbeat may finish while the cold-start summary
+                    // is in flight. Drop it and promptly read the verified scope.
+                    if(!requestScope.equals(runtime.recordScope())){
+                        main.removeCallbacks(this);
+                        main.postDelayed(this,250);
+                        return;
+                    }
                     schedule();
-                    if(!requestScope.equals(runtime.recordScope()))return;
                     JSONObject counts=data==null?null:data.optJSONObject("counts");
                     if(error!=null||counts==null){
                         for(TextView value:values)value.setText("—");
@@ -1356,6 +1601,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(runtime.loginExpired()&&!runtime.exitingSession()){showReauthentication();return;}
         if(runtime.hasReview()){showRecoveryReview();return;}
         if(runtime.accountRequiresExit()){showMaintenance();return;}
+        if(requireSetup())return;
         if(!runtime.canStartScan()){waitForStart(requested);return;}
         VerifyMode allowed=runtime.verifyModes();
         if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE){chooseVerifyMode();return;}
@@ -1703,7 +1949,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String required=runtime.requiredUpdateVersion();
         String networkBlock=runtime.recognitionNetworkBlock();
         boolean expired=runtime.loginExpired()&&runtime.hasSession()&&!runtime.exitingSession();
-        boolean review=runtime.hasReview()&&!resultPage&&(!scanPage||scanState!=ScanState.RUNNING);
+        boolean review=!setupLocked&&runtime.hasReview()&&!resultPage&&(!scanPage||scanState!=ScanState.RUNNING);
         staffNotice.setVisibility(!required.isEmpty()||expired||!networkBlock.isEmpty()?android.view.View.VISIBLE:android.view.View.GONE);
         recoveryNotice.setVisibility(review?android.view.View.VISIBLE:android.view.View.GONE);
         if(review){
@@ -1822,8 +2068,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         action(box,"立即同步",()->{
             if(destroyed||!foreground||!syncPage||owner!=pageVersion||session.isEmpty()
                 ||!session.equals(runtime.currentSessionId()))return;
-            // The runtime coalesces retries and preserves the original receipt queue.
-            runtime.retry();
+            runtime.syncNow(session);
         },true);
     }
     private void showSyncPage(){
@@ -1838,7 +2083,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         syncAuthorization=action(root,"算法授权",()->showActivation(()->showSyncPage(parent)),true);updateSync();
         changes.addView(text("人员回执用于确认名单更新。核验记录由本机自动补传，请勿重复刷脸。",14,MUTED));
         if(runtime.loginExpired())action(root,"重新验证当前账号",this::showReauthentication,false);
-        action(root,"返回核验首页",this::showAccount,false);
+        if(operationsAllowed())action(root,"返回上一级",this::onBackPressed,false);
+        else action(root,"返回核验首页",this::showAccount,false);
     }
     private String deviceTime(long time){if(time<=0)return "尚无记录";SimpleDateFormat fmt=new SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA);fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));return fmt.format(new java.util.Date(time));}
     private void exportDiagnostic(String snapshot){
@@ -1868,7 +2114,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         diagnosticsPage=true;diagnosticsReturn=returnTo;
         final int version=pageVersion;
         final String[] copy={""};
-        Runnable diagnostics=()->showDiagnostics(returnTo);
         license.refreshHardwareFingerprint();
 
         LinearLayout connection=card(root);label(connection,"平台连接");
@@ -1885,14 +2130,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             TextView note=text(runtime.platformChangeBlock(),13,MUTED);
             note.setPadding(0,dp(6),0,0);connection.addView(note);
         }else addPlatformAddress(root,check,version);
-
-        LinearLayout health=card(root);label(health,"设备状态");
-        TextView engine=miniRow(health,"人脸算法","读取中…");
-        TextView faces=miniRow(health,"本地人员","读取中…");
-        TextView pending=miniRow(health,"待处理","读取中…");
-        TextView heartbeat=miniRow(health,"最近心跳","读取中…");
-        if(runtime.hasSession())menu(health,"查看同步进度",()->showSyncPage(diagnostics));
-        menu(health,"语音检查与试听",()->showVoiceSettings(diagnostics));
 
         LinearLayout box=card(root);label(box,"诊断信息");
         TextView report=text("正在读取…",14,INK);report.setTextIsSelectable(true);
@@ -1924,11 +2161,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 JSONObject q=data.optJSONObject("sync");long age=data.optLong("heartbeatAgeSeconds",-1);
                 connectionState.setText(data.optString("platformReachability"));
                 registrationState.setText(data.optString("registration").replace("平台通信：",""));
-                String algorithm=data.optBoolean("modelFailed")?"加载失败":data.optBoolean("sdkReady")?"已就绪":data.optBoolean("loading")?"加载中":"等待初始化";
-                engine.setText(algorithm);
-                faces.setText(data.optLong("localFaces")+" 人");
-                pending.setText(!data.optBoolean("hasSession")?"未登录":"回执 "+count(q,"pendingReceipts")+"  ·  确认 "+data.optLong("pendingEvents"));
-                heartbeat.setText(deviceTime(data.optLong("lastHeartbeat")));
                 String info="APP："+data.optString("appVersion")+"\nAndroid："+Build.VERSION.RELEASE+"\n平台："+runtime.platformOrigin()
                     +"\n平台连通性："+data.optString("platformReachability")+"\n设备登记通信："+data.optString("registration").replace("平台通信：","")
                     +"\n本机标识摘要："+deviceIdentitySummary()+"\n算法硬件指纹（摘要）："+hardwareFingerprintText()+"\n激活阶段："+TerminalActivationGate.phaseText(license.state().phase)+"\n最近激活尝试："+deviceTime(license.lastAttempt())+"\n激活错误："+(license.state().error==0?"无":TerminalActivationGate.describe(license.state().error))
@@ -1970,13 +2202,12 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         menu(sync,"查看人员同步与核验回执",this::showSyncPage);
         LinearLayout business=card(root);label(business,"入园数据");
         menu(business,"景区入园统计",this::showStatistics);
-        menu(business,"核验记录",()->showLocalRecords(this::showMaintenance));
         LinearLayout menus=card(root);label(menus,"设备设置");
         menu(menus,"语音播报设置",this::showVoiceSettings);
-        menu(menus,"相机权限管理",this::explainPermissions);
+        menu(menus,"APP权限管理",this::showPermissions);
         menu(menus,"连接与诊断",this::showDiagnostics);
         menu(menus,"APP版本与更新",this::checkAppUpdate);
-        menu(menus,"运维配置",this::openOperations);
+        menu(menus,"运维配置管理",this::openOperations);
         LinearLayout actions=card(root);
         menu(actions,"账号退出登录",()->{
             String owner=runtime.currentSessionId();
@@ -2032,6 +2263,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){
         super.onRequestPermissionsResult(request,permissions,grants);
         if(request!=200)return;
+        if(setupStep==Step.CAMERA){main.post(this::resumeSetup);return;}
+        if(refreshPermissions!=null)refreshPermissions.run();
         int owner=requestedScanPage;requestedScanPage=-1;
         if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED){
             Toast.makeText(this,"相机已授权",Toast.LENGTH_SHORT).show();
@@ -2062,7 +2295,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         action(root,"查看算法授权",()->showActivation(this::showUninstallCheck),false);
         action(root,"查看同步进度",()->showSyncPage(this::showUninstallCheck),true);
         action(root,"记录备份与恢复",()->showBackup(this::showUninstallCheck),false);
-        action(root,"返回运维配置",this::showOperations,false);
+        action(root,"返回运维配置管理",this::showOperations,false);
     }
 
     private void showBackup(Runnable parent){
@@ -2114,9 +2347,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         day.set(Integer.parseInt(parts[0]),Integer.parseInt(parts[1])-1,Integer.parseInt(parts[2]),12,0);
         return day;
     }
-    private void showLocalRecords(){showLocalRecords(this::showAccount);}
-    private void showLocalRecords(Runnable parent){
-        LinearLayout root=page("核验记录");pageBack=parent;final int version=pageVersion;String today=runtime.platformDay();String[] dates={today,today},applied={today,today,"","",""};long[] appliedScenic={0};int[] selectedPage={1};boolean[] pendingApply={false};java.util.ArrayList<Long> scenicIds=new java.util.ArrayList<>();scenicIds.add(0L);
+    private void showLocalRecords(){
+        LinearLayout root=page("核验记录");pageBack=this::showAccount;final int version=pageVersion;String today=runtime.platformDay();String[] dates={today,today},applied={today,today,"","",""};long[] appliedScenic={0};int[] selectedPage={1};boolean[] pendingApply={false};java.util.ArrayList<Long> scenicIds=new java.util.ArrayList<>();scenicIds.add(0L);
         TerminalRecordPages pages=new TerminalRecordPages();
         LinearLayout dateBox=card(root),quick=new LinearLayout(this);dateBox.addView(quick,new LinearLayout.LayoutParams(-1,-2));String[] names={"今日","7天","30天","自定义"};Button[] shortcuts=new Button[4];
         LinearLayout secondRow=compact()?new LinearLayout(this):quick;
@@ -2424,22 +2656,37 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     @Override public void communication(String value){if(!destroyed&&communication!=null){if(connectionState!=null)connectionState.setText(runtime.platformReachability());if(registrationState!=null)registrationState.setText(value.replace("平台通信：",""));if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());if(deviceNameView!=null)deviceNameView.setText(runtime.deviceName());communication.setText(TerminalMessages.friendly(value));updateMaintenanceConnection(value);if(accountPage&&homeChips!=null)homeChips[1].setText(connectionLabel());}}
     private android.media.AudioManager audioManager(){return (android.media.AudioManager)getSystemService(AUDIO_SERVICE);}
-    private void stopSpeech(){if(speech!=null)speech.stop();speechUtterance="";android.media.AudioManager audio=audioManager();if(audio!=null)audio.abandonAudioFocus(speechFocus);}
+    private void cancelPreviewTimeout(){
+        if(previewTimeout!=null){main.removeCallbacks(previewTimeout);previewTimeout=null;}
+    }
+    private void stopSpeech(){
+        cancelPreviewTimeout();
+        if(!speechUtterance.isEmpty()&&voiceStatusView!=null)speechStatus="试听已停止，可重新试听";
+        speechUtterance="";
+        if(speech!=null)speech.stop();android.media.AudioManager audio=audioManager();if(audio!=null)audio.abandonAudioFocus(speechFocus);}
     private void initSpeech(){
-        final int generation=++speechGeneration;speechReady=false;speechStatus="正在连接中文语音引擎";stopSpeech();
+        final int generation=++speechGeneration;stopSpeech();speechReady=false;speechError=false;speechStatus="正在连接中文语音引擎";
         if(speechTimeout!=null)main.removeCallbacks(speechTimeout);if(speech!=null){speech.shutdown();speech=null;}
         final String preferred=getSharedPreferences("terminal_audio",MODE_PRIVATE).getString("engine","");speechEngine=preferred.isEmpty()?"系统默认":preferred;updateVoiceStatus();
         speechTimeout=()->{if(destroyed||generation!=speechGeneration)return;speechGeneration++;speechReady=false;speechStatus="语音引擎连接超时，请重新初始化或切换引擎";if(speech!=null)speech.shutdown();updateVoiceStatus();};main.postDelayed(speechTimeout,12000);
         try{speech=new TextToSpeech(this,code->main.post(()->{
             if(destroyed||generation!=speechGeneration)return;main.removeCallbacks(speechTimeout);
-            if(code!=TextToSpeech.SUCCESS){speechStatus="语音引擎连接失败，请选择引擎或检查系统语音设置";updateVoiceStatus();return;}
+            if(code!=TextToSpeech.SUCCESS){speechStatus="语音引擎连接失败，请打开引擎设置确认授权或切换引擎";updateVoiceStatus();return;}
             try{
-                String actual=preferred.isEmpty()?speech.getDefaultEngine():preferred;
-                for(TextToSpeech.EngineInfo info:speech.getEngines())if(info.name.equals(actual)){speechEngine=info.label;break;}
+                String actual=selectedEngine();
+                boolean found=false;
+                for(TextToSpeech.EngineInfo info:speech.getEngines()){
+                    if(info.name.equals(actual)){speechEngine=info.label;found=true;break;}
+                }
+                if(!preferred.isEmpty()&&!found){
+                    speechStatus="所选引擎已停用或卸载，请重新选择语音引擎";
+                    updateVoiceStatus();
+                    return;
+                }
                 int language=speech.setLanguage(Locale.SIMPLIFIED_CHINESE);
                 if(language==TextToSpeech.LANG_NOT_SUPPORTED)language=speech.setLanguage(Locale.CHINESE);
                 speechReady=language>=0;
-                speechStatus=language==TextToSpeech.LANG_MISSING_DATA?"缺少中文语音数据，请点安装语音数据":language==TextToSpeech.LANG_NOT_SUPPORTED?"此引擎不支持中文，请选择其他引擎":speechReady?"中文语音已就绪，点击试听检查声音":"中文语音初始化失败，请重试";
+                speechStatus=language==TextToSpeech.LANG_MISSING_DATA?"缺少中文语音数据，请点安装语音数据":language==TextToSpeech.LANG_NOT_SUPPORTED?"此引擎不支持中文，请选择其他引擎":speechReady?"中文语音已连接，请试听确认授权和声音":"中文语音初始化失败，请重试";
                 // Prefer an installed offline Chinese voice when the engine provides one.
                 java.util.Set<android.speech.tts.Voice> voices=speech.getVoices();android.speech.tts.Voice best=null;
                 if(speechReady&&voices!=null)for(android.speech.tts.Voice voice:voices){
@@ -2452,25 +2699,54 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 speech.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener(){
                     public void onStart(String id){main.post(()->{if(destroyed||generation!=speechGeneration||!id.equals(speechUtterance))return;speechStatus="正在播报";updateVoiceStatus();});}
                     public void onDone(String id){main.post(()->finishSpeech(generation,id,null));}
-                    public void onError(String id){main.post(()->finishSpeech(generation,id,"播放失败，请检查中文数据、音量和声音输出设备"));}
-                    public void onError(String id,int errorCode){main.post(()->finishSpeech(generation,id,"语音播放失败（"+errorCode+"），请检查中文数据与音量"));}
+                    public void onError(String id){main.post(()->finishSpeech(generation,id,"播放失败，请打开引擎设置检查授权和中文语音包"));}
+                    public void onError(String id,int errorCode){main.post(()->finishSpeech(generation,id,speechFailure(errorCode)));}
                 });
             }catch(RuntimeException e){speechReady=false;speechStatus="语音引擎响应异常，请重新初始化或切换引擎";}
             updateVoiceStatus();
         }),preferred.isEmpty()?null:preferred);}catch(RuntimeException e){main.removeCallbacks(speechTimeout);speechReady=false;speechStatus="无法连接语音服务，请检查系统语音设置";updateVoiceStatus();}
     }
+    private static String speechFailure(int code){
+        switch(code){
+            case TextToSpeech.ERROR_NETWORK:
+            case TextToSpeech.ERROR_NETWORK_TIMEOUT:return "语音引擎联网失败，请检查引擎的联网授权或使用离线语音包";
+            case TextToSpeech.ERROR_NOT_INSTALLED_YET:return "语音包未安装完成，请检查中文语音数据";
+            case TextToSpeech.ERROR_OUTPUT:return "声音输出失败，请检查媒体音量和蓝牙设备";
+            default:return "语音播放失败，请打开引擎设置检查授权或切换引擎";
+        }
+    }
     private void finishSpeech(int generation,String id,String error){
-        if(destroyed||generation!=speechGeneration||!id.equals(speechUtterance))return;
+        if(destroyed||generation!=speechGeneration||id==null||!id.equals(speechUtterance))return;
+        cancelPreviewTimeout();
+        speechError=error!=null;
         speechUtterance="";android.media.AudioManager audio=audioManager();if(audio!=null)audio.abandonAudioFocus(speechFocus);
-        speechStatus=error==null?"播报已完成；未听到声音时请检查媒体音量及蓝牙输出":error;updateVoiceStatus();
+        speechStatus=error==null?"引擎已完成播报，若无声请确认引擎授权和音频输出":error;updateVoiceStatus();
         if(error!=null)Toast.makeText(this,error,Toast.LENGTH_LONG).show();
-        else showNextVisitorIfReady();
+        else if(heardButton!=null&&setupOwner(Step.VOICE,pageVersion)&&!testEngine.isEmpty()&&testEngine.equals(selectedEngine())){
+            final int owner=pageVersion;
+            heardButton.setVisibility(android.view.View.VISIBLE);
+            showSessionDialog(new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+                    .setTitle("听到中文提示了吗？")
+                    .setMessage("确认手机发出了清晰的语音后，再进入核验首页。")
+                    .setPositiveButton("听到了",(d,w)->completeSetupStep(Step.VOICE,owner))
+                    .setNegativeButton("没听到",(d,w)->{
+                        if(setupOwner(Step.VOICE,owner))showSpeechAccess(this::showAccount);
+                    }).create());
+        }else showNextVisitorIfReady();
     }
     private String voiceDetails(){
         android.media.AudioManager audio=audioManager();String volume=audio==null?"无法读取":audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)+" / "+audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
         return "本机播报："+(localVoice()?"已开启":"已关闭")+"\n平台播报："+(runtime.voiceAllowed()?"允许":"已关闭")+"\n语音引擎："+speechEngine+"\n媒体音量："+volume+"\n"+speechStatus;
     }
-    private void updateVoiceStatus(){if(voiceStatusView!=null)voiceStatusView.setText(voiceDetails());}
+    private void updateVoiceStatus(){
+        if(voiceStatusView!=null)voiceStatusView.setText(voiceDetails());
+        if(engineCheck!=null){
+            android.media.AudioManager audio=audioManager();
+            engineCheck.setText(!runtime.voiceAllowed()?"平台已关":!localVoice()?"本机已关":
+                !speechReady||speechError?"待检查":
+                audio!=null&&audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)==0?"媒体静音":"去试听");
+        }
+    }
     private void speakResult(String words){
         if(!foreground||destroyed)return;
         if(words==null||words.trim().isEmpty())return;
@@ -2480,7 +2756,80 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(problem!=null){Toast.makeText(this,problem,Toast.LENGTH_LONG).show();updateVoiceStatus();return;}
         if(audio!=null&&audio.requestAudioFocus(speechFocus,android.media.AudioManager.STREAM_MUSIC,android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)!=android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED){speechStatus="声音正被其他应用占用，请稍后试听";updateVoiceStatus();Toast.makeText(this,speechStatus,Toast.LENGTH_LONG).show();return;}
         speechUtterance="terminal-"+(++speechSequence)+"-"+SystemClock.elapsedRealtime();Bundle options=new Bundle();options.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,android.media.AudioManager.STREAM_MUSIC);options.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME,1f);
-        if(speech.speak(words,TextToSpeech.QUEUE_FLUSH,options,speechUtterance)==TextToSpeech.ERROR){stopSpeech();speechStatus="播报提交失败，请重新初始化语音";updateVoiceStatus();Toast.makeText(this,speechStatus,Toast.LENGTH_LONG).show();}
+        cancelPreviewTimeout();
+        final String id=speechUtterance;
+        final int generation=speechGeneration;
+        try{
+            if(speech.speak(words,TextToSpeech.QUEUE_FLUSH,options,id)==TextToSpeech.ERROR){
+                finishSpeech(generation,id,"播报提交失败，请检查引擎授权或重新初始化语音");
+                return;
+            }
+        }catch(RuntimeException e){
+            finishSpeech(generation,id,"引擎未响应，请检查授权后重新试听");
+            return;
+        }
+        // Watch manual previews only. Never change the live admission or queue timers.
+        if(voiceStatusView!=null){
+            speechStatus="已请求试听，正在等待引擎响应";
+            updateVoiceStatus();
+            previewTimeout=()->{
+                if(generation!=speechGeneration||!id.equals(speechUtterance)||destroyed)return;
+                if(speech!=null)speech.stop();
+                finishSpeech(generation,id,"试听超时，请打开引擎设置确认授权，或选择其他语音引擎");
+            };
+            main.postDelayed(previewTimeout,12000);
+        }
+    }
+    private String selectedEngine(){
+        String preferred=getSharedPreferences("terminal_audio",MODE_PRIVATE).getString("engine","");
+        if(!preferred.isEmpty())return preferred;
+        try{
+            String system=speech==null?null:speech.getDefaultEngine();
+            if(system==null||system.isEmpty())system=Settings.Secure.getString(getContentResolver(),"tts_default_synth");
+            return system==null?"":system;
+        }catch(RuntimeException unavailable){return "";}
+    }
+    private void openEngineAccess(boolean permissions){
+        String pkg=selectedEngine();
+        if(pkg.isEmpty()){
+            openSpeechSettings();
+            return;
+        }
+        Intent intent=permissions?TerminalPermissionSettings.appDetails(pkg):
+                new TerminalPermissionSettings(this).engineSettings(pkg);
+        if(intent!=null){
+            try{startActivityForResult(intent,401);return;}
+            catch(RuntimeException unavailable){/* Some engines don't export their settings. */}
+        }
+        Toast.makeText(this,"请点当前引擎旁的设置图标，按提示完成授权",Toast.LENGTH_LONG).show();
+        openSpeechSettings();
+    }
+    private void showSpeechAccess(Runnable parent){
+        LinearLayout root=page("语音引擎授权",!setupLocked);
+        pageBack=parent;
+        status.setText("");
+        LinearLayout check=card(root);
+        label(check,"播报检查");
+        if(!setupLocked)addVoiceToggle(check);
+        voiceStatusView=text("",14,MUTED);
+        voiceStatusView.setLineSpacing(dp(3),1);
+        voiceStatusView.setPadding(0,dp(12),0,dp(12));
+        check.addView(voiceStatusView);
+        updateVoiceStatus();
+        action(check,"试听中文语音",()->speakResult("这是一条语音测试，请确认能听到声音。"),true);
+        LinearLayout settings=card(root);
+        label(settings,"引擎授权与设置");
+        settings.addView(text("首次使用时，打开引擎设置确认授权。若未听到声音，请检查引擎权限、中文语音包和媒体音量。",14,MUTED));
+        menu(settings,"打开引擎设置",()->openEngineAccess(false));
+        menu(settings,"引擎应用权限",()->openEngineAccess(true));
+        menu(settings,"系统文字转语音设置",this::openSpeechSettings);
+        menu(settings,"选择语音引擎",this::chooseSpeechEngine);
+        menu(settings,"安装中文语音数据",this::installSpeechData);
+        menu(settings,"重新检查语音",this::initSpeech);
+        menu(settings,"媒体音量设置",()->{
+            try{startActivity(new Intent(Settings.ACTION_SOUND_SETTINGS));}
+            catch(RuntimeException e){Toast.makeText(this,"请用手机音量键调节媒体音量",Toast.LENGTH_LONG).show();}
+        });
     }
     private void chooseSpeechEngine(){
         java.util.List<TextToSpeech.EngineInfo> engines=speech==null?new ArrayList<>():speech.getEngines();
@@ -2489,10 +2838,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this, dialogTheme())).setTitle("选择中文语音引擎").setItems(names,(d,index)->{getSharedPreferences("terminal_audio",MODE_PRIVATE).edit().putString("engine",index==0?"":engines.get(index-1).name).apply();initSpeech();}).setNegativeButton("取消",null).show();
     }
     private void installSpeechData(){
-        Intent intent=new Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA);String engine=getSharedPreferences("terminal_audio",MODE_PRIVATE).getString("engine","");if(engine.isEmpty()&&speech!=null)engine=speech.getDefaultEngine();if(engine!=null&&!engine.isEmpty())intent.setPackage(engine);
-        try{startActivityForResult(intent,402);}catch(android.content.ActivityNotFoundException e){Toast.makeText(this,"此引擎未提供语音数据安装入口，请从系统语音设置检查中文语音",Toast.LENGTH_LONG).show();openSpeechSettings();}
+        Intent intent=new Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA);String engine=selectedEngine();if(engine!=null&&!engine.isEmpty())intent.setPackage(engine);
+        try{startActivityForResult(intent,402);}catch(RuntimeException e){Toast.makeText(this,"此引擎未提供语音数据安装入口，请从系统语音设置检查中文语音",Toast.LENGTH_LONG).show();openSpeechSettings();}
     }
-    private void openSpeechSettings(){try{startActivityForResult(new Intent("com.android.settings.TTS_SETTINGS"),401);}catch(android.content.ActivityNotFoundException e){try{startActivityForResult(new Intent(Settings.ACTION_SETTINGS),401);}catch(android.content.ActivityNotFoundException ignored){Toast.makeText(this,"请手动打开手机设置中的文字转语音",Toast.LENGTH_LONG).show();}}}
+    private void openSpeechSettings(){try{startActivityForResult(new Intent("com.android.settings.TTS_SETTINGS"),401);}catch(RuntimeException e){try{startActivityForResult(new Intent(Settings.ACTION_SETTINGS),401);}catch(RuntimeException ignored){Toast.makeText(this,"请手动打开手机设置中的文字转语音",Toast.LENGTH_LONG).show();}}}
     private void addVoiceToggle(LinearLayout box){
         LinearLayout line=new LinearLayout(this);line.setGravity(android.view.Gravity.CENTER_VERTICAL);TextView title=text("开启语音播报",16,INK);line.addView(title,new LinearLayout.LayoutParams(0,-2,1));
         Switch toggle=new Switch(new android.view.ContextThemeWrapper(this,android.R.style.Theme_Material_Light_NoActionBar));toggle.setText("");toggle.setShowText(false);toggle.setSwitchMinWidth(dp(52));toggle.setMinHeight(dp(48));toggle.setChecked(localVoice());toggle.setContentDescription("开启或关闭本机核验语音");
@@ -2524,10 +2873,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         Button sample=action(root,title+" · "+(words.isEmpty()?"平台已静音":"试听"),()->speakResult(words),false);
         sample.setEnabled(!words.isEmpty());
     }
-    private void showVoiceSettings(){showVoiceSettings(this::showMaintenance);}
-    private void showVoiceSettings(Runnable parent){
-        LinearLayout root=page("语音播报设置");pageBack=parent;status.setText("使用手机媒体音量。先开启播报，再点击试听；连接蓝牙时声音可能从蓝牙设备播放。");LinearLayout box=card(root);label(box,"核验语音播报");addVoiceToggle(box);
+    private void showVoiceSettings(){
+        LinearLayout root=page("语音播报设置");pageBack=this::showMaintenance;status.setText("使用手机媒体音量。先开启播报，再点击试听；连接蓝牙时声音可能从蓝牙设备播放。");LinearLayout box=card(root);label(box,"核验语音播报");addVoiceToggle(box);
         voiceStatusView=text("",14,MUTED);voiceStatusView.setPadding(0,dp(12),0,dp(4));box.addView(voiceStatusView);updateVoiceStatus();
+        menu(box,"语音引擎授权",()->showSpeechAccess(this::showVoiceSettings));
         LinearLayout samples=card(root);
         label(samples,"核验提示试听");
         samples.addView(text("播报内容由后台「APP 发布管理 → 核验提示」统一设置。",14,MUTED));
@@ -2697,6 +3046,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         foreground=true;
         runtime.foreground();
         returnAfterRelease();
+        resumeOperations();
         if(relockOperations){
             relockOperations=false;
             if(runtime.hasSession())showMaintenance();
@@ -2708,6 +3058,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(runtime.hasSession())license.refreshConfirmedAuthorization();
         resumeRestoredAccount();changed(license.state());updateVoiceStatus();
         if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}
+        resumeSetup();
+        if(refreshPermissions!=null)refreshPermissions.run();
         if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}
         if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){
             if(previewGuide!=null)previewGuide.setText("相机预览");

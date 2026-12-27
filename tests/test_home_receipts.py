@@ -60,13 +60,13 @@ public class HomeReceiptsTest {
         void fail(){Stats reply=list;list=null;reply.done(null,"network error");}
     }
     static class Main {
-        Runnable scheduled;
+        Runnable scheduled;int delayMs;
         void removeCallbacks(Runnable r){if(r==scheduled)scheduled=null;}
         void postDelayed(Runnable r,int delay){
-            check(scheduled==null&&delay==16000,"unexpected extra polling or cadence");
+            check(scheduled==null&&(delay==16000||delay==250),"unexpected extra polling or cadence");delayMs=delay;
             scheduled=r;
         }
-        void poll(){SystemClock.now+=16000;Runnable r=scheduled;scheduled=null;r.run();}
+        void poll(){SystemClock.now+=delayMs;Runnable r=scheduled;scheduled=null;r.run();}
     }
     static class TextView {String value="";void setText(String text){value=text;}}
     static class Recent extends ArrayList<String> {
@@ -125,6 +125,7 @@ public class HomeReceiptsTest {
         }
         refreshHomeStatistics.run();
         runtime.networkEpoch++;runtime.totals(99);
+        check(main.delayMs==250,"scope change must not wait a full poll interval");
         check(!values[0].value.equals("99")&&runtime.list==null,"stale summary triggered another read");
         cycle();runtime.fail();
         check(recent.get(0).contains("自动重试"),"weak network shown as empty");

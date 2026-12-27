@@ -158,7 +158,7 @@ class ReplaceUI {
     }
     Dialog replacementDialog;
     boolean isFinishing(){return false;}
-    void showAccount(){}
+    void onBackPressed(){showAccount();}void showAccount(){}
     void showManualActivation(){throw new AssertionError("used initial activation");}
     void updateLicenseBackup(){}
     String hardwareFingerprintText(){return "";}

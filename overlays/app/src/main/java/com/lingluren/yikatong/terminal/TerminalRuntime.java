@@ -1237,7 +1237,8 @@ public final class TerminalRuntime {
         }
         return acceptExitCommand(result);
     }
-    private void tick(){
+    private void tick(){syncTurn(false);}
+    private void syncTurn(boolean manual){
         if(!sessionRestoreBlock.isEmpty()||session==null||signingIn)return;
         // The 1 s timer can wake an active scanner before an older idle poll.
         // Never override a failed request's backoff, exit or receipt recovery.
@@ -1313,7 +1314,7 @@ public final class TerminalRuntime {
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
             // A previously positive heartbeat can expire during sleep.
             // Refresh it before a blocking photo pull on the journal actor.
-            if(!platformSynced||(!ready()&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
+            if(manual||!platformSynced||(!ready()&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
             if(exitingSession()||!sdkWork)return;
             boolean restoringLibrary=!libraryReady()||!session.optBoolean("resetDone");
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
@@ -1372,6 +1373,25 @@ public final class TerminalRuntime {
             if(renewalDue&&syncFailures<=1&&!exitingSession())nextTick=now+1000;
             if((loading||(work&&!failed))&&!restoreContinuationQueued){restoreContinuationQueued=true;actor.schedule(()->{restoreContinuationQueued=false;tick();},Math.max(1,nextTick-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);}
         }
+    }
+    // Keep the same journal and exit barriers, but explicitly ask the server
+    // for changes even when the previous periodic heartbeat is still fresh.
+    private final AtomicBoolean manualSyncQueued=new AtomicBoolean();
+    private long lastManualSync;
+    private String manualOwner="";
+    public void syncNow(String owner){
+        if(owner.isEmpty()||!owner.equals(currentSessionId())||!manualSyncQueued.compareAndSet(false,true))return;
+        actor.execute(()->{
+            try{
+                if(!owner.equals(currentSessionId())||signingIn||exitingSession())return;
+                long now=SystemClock.elapsedRealtime();
+                if(owner.equals(manualOwner)&&now-lastManualSync<1500)return;
+                manualOwner=owner;lastManualSync=now;
+                nextTick=0;pausedSyncProbeAt=0;deferredProbeAt=0;
+                if(!loginExpired)emit("正在同步人员与回执…");
+                syncTurn(true);
+            }finally{manualSyncQueued.set(false);}
+        });
     }
     public void retry(){
         if(retryQueued.compareAndSet(false,true)){

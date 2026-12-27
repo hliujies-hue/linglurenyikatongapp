@@ -45,7 +45,7 @@ public class StaffRecoveryNoticeTest {
     ScanState scanState=ScanState.PAUSED;
     final Notice staffNotice=new Notice(),recoveryNotice=new Notice();
     final Runtime runtime=new Runtime();
-    boolean scanPage,resultPage,foreground,baiduSettingsOpen;
+    boolean scanPage,resultPage,foreground,baiduSettingsOpen,setupLocked;
     int prompts,reviewOpens,updateOpens;
     void showAppUpdate(){updateOpens++;}
     String promptedSession="";

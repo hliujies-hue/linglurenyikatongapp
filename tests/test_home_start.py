@@ -38,6 +38,7 @@ public class TerminalEntryActivity {
         String session="one",update="",block="",unsupported="";
         boolean expired,exiting,review,exit,failed,ready,precheck;
         long network=7;int retries;
+        void syncNow(String owner){ok(session.equals(owner));retries++;}
         VerifyMode mode=VerifyMode.CHOOSE;
         String currentSessionId(){return session;}boolean hasSession(){return !session.isEmpty();}
         long startNetworkGeneration(){return network;}

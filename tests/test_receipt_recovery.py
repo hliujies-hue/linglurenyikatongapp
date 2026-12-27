@@ -63,7 +63,8 @@ public class ReceiptRecoveryTest {
     static class TerminalSyncSchedule {
         static long delay(boolean work,int failure,int jitter,String mode){return 1000;}
         static int batchBudgetMillis(String mode){return 1500;}
-        static boolean heartbeatDue(long last,long now,boolean pending,boolean roster,boolean ready){return true;}
+        static boolean periodic=true;
+        static boolean heartbeatDue(long last,long now,boolean pending,boolean roster,boolean ready){return periodic;}
     }
     static class JSONObject extends HashMap<String,Object> {
         JSONObject(){}
@@ -688,6 +689,25 @@ public class ReceiptRecoveryTest {
         check(emptyQueue.ready&&emptyQueue.heartbeatCalls==1&&emptyQueue.startedPages==0,
             "completed restore without pending people must request exactly one current approval");
         emptyQueue.actor.shutdownNow();
+        store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest manual=new ReceiptRecoveryTest(new PlatformClient(),store);
+        manual.authorized=manual.ready=manual.platformSynced=manual.rosterReady=manual.mockHealthyHeartbeat=true;
+        manual.session.put("resetDone",true);
+        manual.lastHeartbeat=SystemClock.now;
+        manual.nextTick=SystemClock.now+19000;
+        TerminalSyncSchedule.periodic=false;
+        try{
+            manual.syncNow("wrong");manual.actor.submit(()->{}).get();
+            check(manual.heartbeatCalls==0,"wrong owner");
+            manual.syncNow("original");manual.actor.submit(()->{}).get();
+            check(manual.heartbeatCalls==1&&!manual.scanning,"one fresh heartbeat without starting a scan");
+            manual.syncNow("original");manual.actor.submit(()->{}).get();
+            check(manual.heartbeatCalls==1,"rapid taps are coalesced");
+            SystemClock.now+=1600;
+            manual.newPhoto=true;
+            manual.syncNow("original");manual.actor.submit(()->{}).get();
+            check(manual.heartbeatCalls==2&&manual.startedPages==1,"manual sync discovers a new photo on the same turn");
+        }finally{TerminalSyncSchedule.periodic=true;manual.actor.shutdownNow();}
         store=new Store();store.confirmed=true;
         ReceiptRecoveryTest scanner=new ReceiptRecoveryTest(new PlatformClient(),store);
         scanner.authorized=scanner.ready=scanner.platformSynced=scanner.rosterReady=scanner.scanning=true;

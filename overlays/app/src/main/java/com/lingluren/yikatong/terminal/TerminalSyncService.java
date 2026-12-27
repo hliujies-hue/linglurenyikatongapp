@@ -23,7 +23,7 @@ import android.util.Log;
  */
 public final class TerminalSyncService extends Service {
     private static final String TAG = "YktSyncService";
-    private static final String CHANNEL = "terminal_sync";
+    static final String CHANNEL = "terminal_sync";
     private static final int NOTIFICATION = 20101;
     private static TerminalSyncService current;
     private static boolean requested;
