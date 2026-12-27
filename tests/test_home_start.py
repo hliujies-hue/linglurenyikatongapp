@@ -15,7 +15,12 @@ con = src[src.index('continueVerification=pageActionPair("继续核验"'):src.in
 assert not any("showSyncPage" in part or "查看同步进度" in part for part in [home, methods, scan, con])
 assert "waitForStart(requested)" in scan and "waitForStart(null)" in con
 assert 'menu(sync,"查看人员同步与核验回执",this::showSyncPage)' in src
-assert 'addSyncStart(sync);' in src and 'addSyncStart(loading);' in src
+maintenance = src[src.index("    private void showMaintenance()"):src.index("    private void startScanning()")]
+assert "addSyncStart(" not in maintenance and '"开始核验"' not in maintenance
+assert 'addSyncStart(loading);' in src and 'refreshSyncStart();' in src
+for view, key in [("maintenanceAccount", "accountName"), ("maintenanceScenic", "scenicName")]:
+    assert view + '=miniRow(' in src and view + '=null;' in src
+    assert view + '.setText(profile.optString("' + key + '"' in maintenance
 assert 'if(!runtime.canStartScan()){waitForStart(requested);return;}' in scan
 assert 'if(modeDialog!=null&&(runtime.verifyModes()!=VerifyMode.CHOOSE||!runtime.canStartScan()' in src
 for marker in ("private LinearLayout page(String title,boolean navigation){", "protected void onPause() {", "protected void onDestroy() {"):

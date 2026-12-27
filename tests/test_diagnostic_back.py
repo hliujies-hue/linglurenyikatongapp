@@ -67,6 +67,7 @@ class ReleasedPageTest {
     String pendingDiagnostic="old";
     boolean hasSession(){return session;}
     void showLogin(){pageVersion++;dismissSessionDialog();loginPage=true;pageOpenedWithSession=false;}
+    android.app.Dialog operationsPrompt;
     __OWNER__
     public static void main(String[] args) {
         ReleasedPageTest page=new ReleasedPageTest();

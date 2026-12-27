@@ -278,6 +278,8 @@ public class ReceiptRecoveryTest {
     Object networkIdentity=new Object();
     boolean switchDuringHeartbeat;
     boolean mockHealthyHeartbeat,exitCommand;
+    long renewAt;boolean renewalDue;
+    void renewLoginIfNeeded(){}
     void heartbeat(boolean allow){
         if(!mockHealthyHeartbeat)throw new AssertionError("staff heartbeat should be deferred");
         if(switchDuringHeartbeat){

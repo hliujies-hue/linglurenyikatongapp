@@ -11,6 +11,11 @@ refresh = activity[activity.index("        refreshHomeStatistics=new Runnable(){
 runtime = (source / "TerminalRuntime.java").read_text(encoding="utf-8")
 scope = runtime[runtime.index("    String recordScope()"):runtime.index("    public void records(")]
 
+assert 'ADMISSION_KEYS={"total","passedPeople","denied","notEffective"}' in activity
+assert activity.count('String[] keys=ADMISSION_KEYS;')==2
+assert '{"核验人次","通过人数","拒绝人次","待生效"}' in activity
+assert 'summaryHeader(metrics,"当前账号入园概况"' in activity and 'scope.setText(date);' in activity
+assert 'summaryHeader(summary,"数据统计","仅限当前账号数据")' in activity
 harness = r"""
 import java.util.*;
 
@@ -45,7 +50,7 @@ public class HomeReceiptsTest {
         void recentRecords(Stats done){check(list==null,"parallel recent reads");recentCalls++;list=done;}
         void totals(int count){
             Stats reply=summary;summary=null;
-            reply.done(new JSONObject().with("counts",new JSONObject().with("passed",count)),null);
+            reply.done(new JSONObject().with("counts",new JSONObject().with("total",count).with("passedPeople",1).with("denied",2).with("notEffective",3)),null);
         }
         void rows(boolean... confirmed){
             JSONArray items=new JSONArray();
@@ -75,7 +80,7 @@ public class HomeReceiptsTest {
     final Runtime runtime=new Runtime();
     final Recent recent=new Recent();
     final TextView[] values={new TextView(),new TextView(),new TextView(),new TextView()};
-    final String[] keys={"passedPeople","passed","denied","notEffective"};
+    final String[] keys={"total","passedPeople","denied","notEffective"};
     final TextView scope=new TextView();
     boolean destroyed,foreground=true;
     int pageVersion;
@@ -120,7 +125,7 @@ public class HomeReceiptsTest {
         }
         refreshHomeStatistics.run();
         runtime.networkEpoch++;runtime.totals(99);
-        check(!values[1].value.equals("99")&&runtime.list==null,"stale summary triggered another read");
+        check(!values[0].value.equals("99")&&runtime.list==null,"stale summary triggered another read");
         cycle();runtime.fail();
         check(recent.get(0).contains("自动重试"),"weak network shown as empty");
         cycle();runtime.rows(true);

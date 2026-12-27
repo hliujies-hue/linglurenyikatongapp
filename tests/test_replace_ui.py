@@ -22,7 +22,7 @@ assert "replacementDialog.dismiss()" in activity[activity.index("protected void 
 manual = part("private void showManualActivation()", "private boolean replacementAllowed()")
 assert manual.index("license.canReplace()") < manual.index("license.start(")
 methods = (
-    part("    private String checkMaintenanceAccess(", "    private void openBaiduSettings(")
+    part("    private String checkMaintenanceAccess(", "    private String operationsSession=")
     + part("    private boolean replacementAllowed()", "    private void showLicenseReplacement()")
     + part("    private void renderActivation(", "    private String authorizationStatus(")
     + "void bind(){\n"

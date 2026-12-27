@@ -11,12 +11,13 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source_file = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java"
 source = source_file.read_text(encoding="utf-8")
-methods = source[source.index("    private boolean markLoginExpired("):source.index('    private volatile String algorithmStallReason')]
+methods = source[source.index("    private long renewAt;"):source.index('    private volatile String algorithmStallReason')]
 harness = r'''
 import java.util.*;
 import java.util.concurrent.Executor;
 import com.lingluren.yikatong.terminal.TerminalEndpointPolicy;
 public class SessionRecoveryTest {
+ static class SystemClock{static long elapsed;static long elapsedRealtime(){return elapsed;}}
  interface Done { void done(String error); }
  static class JSONObject {
   final Map<String,String> data=new HashMap<>();
@@ -40,6 +41,11 @@ public class SessionRecoveryTest {
   static class ApiException extends Exception {int status;ApiException(int s){super("HTTP "+s);status=s;}}
   JSONObject request(String path,JSONObject body)throws Exception {
    requests++;if(failure!=null)throw failure;
+   if("/api/terminal/login/renew".equals(path)){
+    check(body.reference==null&&"original".equals(body.optString("sessionId"))&&body.optLong("generation")==3&&"proof".equals(body.optString("loginGrant")),"bound request");
+    return new JSONObject().put("username",returnedUser).put("accessToken",returnedToken).put("seconds","3600")
+      .put("verifiedSessionId",verifiedId).put("verifiedGeneration",verifiedGeneration);
+   }
    check(body.reference!=null&&"original".equals(body.reference.getString("sessionId"))&&body.reference.getLong("generation")==3,"missing original reference");
    JSONObject reply=new JSONObject().put("username",returnedUser).put("accessToken",returnedToken);
    if(verifiedId!=null)reply.put("verifiedSessionId",verifiedId).put("verifiedGeneration",verifiedGeneration);
@@ -54,6 +60,9 @@ public class SessionRecoveryTest {
    if(failSave)throw new IllegalStateException("disk failure");
    if(current==null||!id.equals(current.getString("sessionId")))throw new IllegalStateException("changed");
    writes++;current.put("accessToken",token).put("username",account);
+  }
+  void updateAccessToken(String id,String token,String account,String key){
+   updateAccessToken(id,token,account);current.put("loginGrant",key);
   }
   JSONObject active(){return current;}
  }
@@ -74,6 +83,34 @@ public class SessionRecoveryTest {
  static void check(boolean condition,String reason){if(!condition)throw new AssertionError(reason);}
  static SessionRecoveryTest fresh(){PlatformClient.failure=null;PlatformClient.requests=0;PlatformClient.returnedUser="staff";PlatformClient.returnedToken="new-token";PlatformClient.verifiedId="original";PlatformClient.verifiedGeneration="3";PlatformClient.retired=0;return new SessionRecoveryTest();}
  public static void main(String[] args)throws Exception {
+  JSONObject key=new JSONObject().put("key","proof").put("seconds","3600");
+  SessionRecoveryTest auto=fresh();
+  auto.rememberLogin(key);auto.rememberLogin(key);
+  auto.renewLoginIfNeeded();check(auto.store.writes==1&&PlatformClient.requests==0,"enroll once per login");
+  SystemClock.elapsed=3300000L;
+  auto.ready=true;auto.platformSynced=true;
+  auto.renewLoginIfNeeded();
+  check(PlatformClient.requests==1&&!auto.ready&&!auto.platformSynced&&PlatformClient.retired==0,"renew before expiry, heartbeat required");
+  check("new-token".equals(auto.client.credential)&&auto.session.getLong("lastSequence")==7,"login rotated without touching records");
+  auto.renewAt=0;auto.markLoginExpired(new PlatformClient.ApiException(401));
+  check(!auto.loginExpired&&auto.renewalDue&&auto.paused,"cold expired login can recover while paused");
+  PlatformClient.failure=new PlatformClient.ApiException(503);
+  try{auto.renewLoginIfNeeded();throw new AssertionError("transient failure ignored");}catch(PlatformClient.ApiException expected){}
+  check(auto.renewalDue&&!auto.loginExpired,"connection failure must not discard login");
+  PlatformClient.failure=null;auto.renewLoginIfNeeded();
+  check(!auto.renewalDue&&!auto.loginExpired&&PlatformClient.requests==3,"lost response retried");
+  for(String blocked:new String[]{"revoked","generation","account","device"}){
+   auto=fresh();auto.rememberLogin(key);auto.markLoginExpired(new PlatformClient.ApiException(401));
+   if("revoked".equals(blocked))PlatformClient.failure=new PlatformClient.ApiException(401);
+   if("generation".equals(blocked))PlatformClient.verifiedGeneration="4";
+   if("account".equals(blocked))PlatformClient.returnedUser="other";
+   if("device".equals(blocked))PlatformClient.verifiedId="other-session";
+   auto.renewLoginIfNeeded();auto.renewLoginIfNeeded();
+   check(auto.loginExpired&&auto.store.writes==1&&!auto.ready&&PlatformClient.requests==1,"invalid renewal must stop");
+  }
+  auto=fresh();auto.rememberLogin(key);auto.session.put("state","DRAINING");
+  auto.markLoginExpired(new PlatformClient.ApiException(401));auto.renewLoginIfNeeded();
+  check(auto.loginExpired&&PlatformClient.requests==0,"exit must never renew");
   SessionRecoveryTest restoring=fresh();restoring.restoringRecords=true;
   restoring.reauthenticate("original","password",restoring.callback());restoring.finish();
   check(restoring.completion.contains("恢复")&&!restoring.signingIn&&restoring.store.writes==0&&PlatformClient.requests==0,"reauthentication ran during merge");

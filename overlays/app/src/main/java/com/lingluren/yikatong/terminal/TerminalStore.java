@@ -183,13 +183,18 @@ public final class TerminalStore extends SQLiteOpenHelper {
         }finally{db.endTransaction();}
     }
     public void updateAccessToken(String sessionId,String token,String account) throws Exception {
+        updateAccessToken(sessionId,token,account,"");
+    }
+    public void updateAccessToken(String sessionId,String token,String account,String grant) throws Exception {
         if(token==null||token.isEmpty())throw new IllegalArgumentException("平台未返回登录凭证");
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
         try {
             JSONObject current=active();
             if(current==null||!sessionId.equals(current.getString("sessionId")))throw new IllegalStateException("账号会话已变更，请重新打开验证窗口");
             // Keep the authenticated spelling and credential together. Do not rebind or reset the journal.
-            current.put("accessToken",token).put("username",account);
+            if(!grant.isEmpty()&&(!"ACTIVE".equals(current.getString("state"))||!account.equals(current.getString("username"))))
+                throw new IllegalStateException("当前设备已退出或更换账号");
+            current.put("accessToken",token).put("username",account).put("loginGrant",grant);
             ContentValues values=new ContentValues();values.put("snapshot",seal(current.toString(),"snapshot"));
             if(db.update("sessions",values,"id=?",new String[]{sessionId})!=1)throw new IllegalStateException("登录凭证保存失败");
             db.setTransactionSuccessful();

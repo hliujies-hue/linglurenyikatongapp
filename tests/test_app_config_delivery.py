@@ -94,7 +94,8 @@ class PolicyDeliveryTest {
     boolean scanning;
     void pauseCamera(){pauses++;scanning=false;}
     void retry(){retries++;}
-    long pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt,deferredProbeAt;
+    void rememberLogin(JSONObject grant){}
+    long renewAt,pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt,deferredProbeAt;
     TerminalPlatformClock platformClock;
     String overview="",lastStatus="";
     boolean hasCurrentNetwork(long epoch){return true;}

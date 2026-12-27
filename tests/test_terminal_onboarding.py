@@ -96,7 +96,8 @@ public class TerminalOnboardingTest {
     private String platformReachability="waiting";
     private boolean changingLicense,signingIn,validAccount=true,reachableConfig=true,validLibrary=true;
     private boolean libraryResetPending,hasSession,loginExpired,ready,pendingPeople,platformSynced,rosterReady;
-    private long nextTick,syncFailures,lastHeartbeat,lastHeartbeatWall;
+    private boolean renewalDue;
+    private long renewAt,nextTick,syncFailures,lastHeartbeat,lastHeartbeatWall;
     private String lastSyncError,overview;
     private String outcome;
     private final class PlatformClient {

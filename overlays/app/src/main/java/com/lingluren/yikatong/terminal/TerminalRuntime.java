@@ -166,11 +166,65 @@ public final class TerminalRuntime {
     public boolean loginExpired(){return loginExpired;}
     public String currentSessionId(){JSONObject s=session;return s==null?"":s.optString("sessionId");}
     public String currentUsername(){JSONObject s=session;return s==null?"":s.optString("username");}
+    // Actor only. Zero requests enrollment on an authenticated heartbeat.
+    // A process restart needs no wall-clock estimate of the access lifetime.
+    private long renewAt;
+    private boolean renewalDue;
     private boolean markLoginExpired(Throwable e){
         if(!(e instanceof PlatformClient.ApiException)||((PlatformClient.ApiException)e).status!=401)return false;
-        loginExpired=true;ready=false;platformSynced=false;pauseCamera();
+        if(!loginExpired&&session!=null&&"ACTIVE".equals(session.optString("state"))&&!session.optString("loginGrant").isEmpty()){
+            ready=false;platformSynced=false;pauseCamera();
+            if(!renewalDue)nextTick=0;
+            renewalDue=true;
+            emit("正在恢复当前账号登录，等待平台确认");
+        }else requireLogin();
+        return true;
+    }
+    private void requireLogin(){
+        renewAt=0;renewalDue=false;loginExpired=true;ready=false;platformSynced=false;pauseCamera();
         lastSyncError="登录已失效，请重新验证当前账号；本地人员和待确认记录保留";
-        emit(lastSyncError);return true;
+        emit(lastSyncError);
+    }
+    private void scheduleRenewal(long seconds){
+        renewAt=SystemClock.elapsedRealtime()+Math.max(1,Math.min(720L*3600,seconds)-300)*1000L;
+        renewalDue=false;
+    }
+    private void rememberLogin(JSONObject grant) throws Exception {
+        if(grant==null||!"ACTIVE".equals(session.optString("state")))return;
+        String key=grant.getString("key");
+        if(key.isEmpty())throw new IllegalStateException("平台未确认持续登录");
+        if(!key.equals(session.optString("loginGrant"))){
+            store.updateAccessToken(session.getString("sessionId"),session.getString("accessToken"),session.getString("username"),key);
+            session=store.active();
+        }
+        scheduleRenewal(grant.getLong("seconds"));
+    }
+    private void renewLoginIfNeeded() throws Exception {
+        if(loginExpired||!"ACTIVE".equals(session.optString("state"))||
+            (!renewalDue&&(renewAt==0||SystemClock.elapsedRealtime()<renewAt)))return;
+        String grant=session.optString("loginGrant");
+        if(grant.isEmpty()){renewAt=0;renewalDue=false;return;}
+        PlatformClient renewed=new PlatformClient(session.getString("origin"));
+        JSONObject result;
+        try{
+            result=renewed.request("/api/terminal/login/renew",TerminalProtocol.ref(session).put("loginGrant",grant));
+        }catch(PlatformClient.ApiException e){
+            if(e.status!=401)throw e;
+            requireLogin();return;
+        }
+        String id=session.getString("sessionId"),account=session.getString("username");
+        String token=result.getString("accessToken");
+        long seconds=result.getLong("seconds");
+        if(!id.equals(result.optString("verifiedSessionId"))||session.getLong("generation")!=result.optLong("verifiedGeneration")
+            ||!account.equals(result.optString("username"))||token.isEmpty()||seconds<=0){
+            requireLogin();return;
+        }
+        // The server login ID is unchanged. Logging out the previous bearer
+        // would also revoke its replacement. Only a fresh heartbeat may admit.
+        store.updateAccessToken(id,token,account,grant);
+        session=store.active();renewed.token(token);client=renewed;
+        platformSynced=false;ready=false;lastSyncError="";
+        scheduleRenewal(seconds);
     }
     public synchronized void reauthenticate(String expectedSessionId,String password,Done done){
         if(restoringRecords){complete(done,"正在恢复原会话记录，请稍后再验证账号");return;}
@@ -199,7 +253,7 @@ public final class TerminalRuntime {
             unused=null;
             session=store.active();client=renewed;
             if(rotate)configWorker.execute(previous::logout);
-            loginExpired=false;lastSyncError="";platformSynced=false;nextTick=0;syncFailures=0;
+            loginExpired=false;renewAt=0;renewalDue=false;lastSyncError="";platformSynced=false;nextTick=0;syncFailures=0;
             restored=true;
         }catch(Exception e){error=safe(e);}finally{
             signingIn=false;
@@ -641,7 +695,7 @@ public final class TerminalRuntime {
             binding.put("origin",sessionOrigin).put("fingerprint",fingerprint).put("username",canonical).put("accessToken",info.getString("accessToken"));
             session=store.bind(binding);
             if(changingPlatform)libraryResetPending=true;
-            hasSession=true;client=next;loginExpired=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
+            hasSession=true;client=next;loginExpired=false;renewAt=0;renewalDue=false;lastSyncError="";ready=false;pendingPeople=true;nextTick=0;syncFailures=0;platformSynced=false;rosterReady=false;
             algorithms.offer(gate::reset);
             if(changingPlatform)reviewOutcome=new JSONObject();else refreshReview();
             lastHeartbeat=0;lastHeartbeatWall=0;uiProfile=new JSONObject();overview="账号："+canonical+"\n平台信息：等待同步";
@@ -674,7 +728,7 @@ public final class TerminalRuntime {
             .put("libraryId",store.libraryId(session.getString("origin"))));
         if(!"SHARED".equals(binding.optString("libraryMode"))||!store.metadata("library_id", "").equals(binding.optString("libraryId")))throw new IllegalStateException("请先更新配套平台以启用共享人员库");
         binding.put("origin",session.getString("origin")).put("fingerprint",session.getString("fingerprint"))
-            .put("username",session.getString("username")).put("accessToken",session.getString("accessToken"));
+            .put("username",session.getString("username")).put("accessToken",session.getString("accessToken")).put("loginGrant",session.optString("loginGrant"));
         session=store.bind(binding);platformSynced=false;pendingPeople=true;ready=false;
     }
     private boolean prepare() throws Exception {
@@ -1077,7 +1131,7 @@ public final class TerminalRuntime {
     private void heartbeat(boolean allowReady) throws Exception {
         long connection=networkEpoch;
         pendingEvents=store.pendingCount(session.getString("sessionId"));
-        JSONObject request=TerminalProtocol.ref(session).put("appVersion",TerminalProtocol.VERSION)
+        JSONObject request=TerminalProtocol.ref(session).put("appVersion",TerminalProtocol.VERSION).put("keepLogin",renewAt==0)
             .put("sdkStatus",!authorized?"UNAUTHORIZED":libraryFailed()?"ERROR":libraryReady()?"READY":"MODEL_LOADING").put("localFaces",store.faces()).put("pendingEvents",pendingEvents);
         long requestStarted=SystemClock.elapsedRealtime();
         JSONObject result=client.request("/api/terminal/heartbeat",request);
@@ -1089,6 +1143,7 @@ public final class TerminalRuntime {
             &&profile.optString("accountName").equals(session.optString("username"))&&messages!=null;
         if(!platformSynced){ready=false;overview="平台信息未完整同步，请更新配套平台后重试";throw new IllegalStateException(overview);}
         if(acceptExitCommand(result))return;
+        rememberLogin(result.optJSONObject("loginGrant"));
         JSONObject nextProfile=new JSONObject(profile.toString()).put("localFaces",store.faces()).put("pendingPeople",result.optLong("pendingPeople")).put("pendingReceipts",result.optLong("pendingReceipts")).put("sdkReady",libraryReady()).put("pendingEvents",pendingEvents).put("platformSynced",true);
         if(result.has("roster"))nextProfile.put("roster",result.getJSONObject("roster"));
         if(result.has("syncOperations"))nextProfile.put("syncOperations",result.getJSONObject("syncOperations"));
@@ -1246,6 +1301,7 @@ public final class TerminalRuntime {
                 }
                 syncStep("请求平台确认退出屏障");drain();finishDrain();return;
             }
+            renewLoginIfNeeded();
             if(loginExpired){
                 ready=false;
                 if(sdkWork&&session.optBoolean("resetDone")&&prepare()){
@@ -1313,6 +1369,7 @@ public final class TerminalRuntime {
                     nextTick=deferredProbeAt;
                 }
             }
+            if(renewalDue&&syncFailures<=1&&!exitingSession())nextTick=now+1000;
             if((loading||(work&&!failed))&&!restoreContinuationQueued){restoreContinuationQueued=true;actor.schedule(()->{restoreContinuationQueued=false;tick();},Math.max(1,nextTick-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);}
         }
     }
@@ -1389,7 +1446,7 @@ public final class TerminalRuntime {
         nextDrainReleaseProbe=SystemClock.elapsedRealtime()+3000;
         JSONObject result=client.request("/api/terminal/recovery/release",TerminalProtocol.ref(current).put("lastSequence",current.getLong("lastSequence")));
         if(!result.optBoolean("released"))throw new IllegalStateException("原账号同步尚未完成");
-        store.state(current.getString("sessionId"),"RELEASED");client.logout();session=null;hasSession=false;ready=false;platformSynced=false;rosterReady=false;reviewOutcome=new JSONObject();lastHeartbeat=0;lastHeartbeatWall=0;pendingEvents=0;loginExpired=false;overview="平台信息：未登录";uiProfile=new JSONObject();scanning=false;emit("同步与回执已完成，可以登录其他账号");
+        store.state(current.getString("sessionId"),"RELEASED");client.logout();session=null;hasSession=false;ready=false;platformSynced=false;rosterReady=false;reviewOutcome=new JSONObject();lastHeartbeat=0;lastHeartbeatWall=0;pendingEvents=0;loginExpired=false;renewAt=0;renewalDue=false;overview="平台信息：未登录";uiProfile=new JSONObject();scanning=false;emit("同步与回执已完成，可以登录其他账号");
     }
     public void frame(byte[] bytes,int width,int height,int rotation){
         if(!ready()){precheckFrame(bytes,width,height,rotation);return;}
@@ -1822,7 +1879,11 @@ public final class TerminalRuntime {
                     readClientOrigin=origin;readClientToken=token;
                     todayCache.payload=null;recentCache.payload=null;
                 }
-                result=read.load(readClient,id);
+                JSONObject response=read.load(readClient,id);
+                String scope=response.optString("scope");
+                if(!"ACCOUNT".equals(scope)&&!"ACCOUNT_TODAY".equals(scope))
+                    throw new IllegalStateException("平台未确认当前账号的数据范围，请更新配套平台");
+                result=response;
             }catch(Exception e){
                 if(e instanceof PlatformClient.ApiException&&((PlatformClient.ApiException)e).status==401){
                     actor.execute(()->{if(sameLogin(id,token))markLoginExpired(e);});
