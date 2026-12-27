@@ -6,6 +6,7 @@ runtime=(base/"TerminalRuntime.java").read_text(encoding="utf8")
 def section(source,start,end):
     return source[source.index(start):source.index(end)]
 heartbeat = section(runtime,"    private volatile TerminalAppPolicy.VerifyMode activeMode", "    private String syncMode(") + section(runtime,"    private synchronized void acceptAppConfig(", "    private volatile boolean ready,") + section(runtime,"    private void heartbeat(", "    public boolean exitingSession(")
+heartbeat += section(runtime, "    public boolean exitingSession(", "    private String exitProbeOwner=") + section(runtime, "    private void pauseForExit(", "    public void exit(")
 harness = r"""
 import java.util.*;
 import java.io.*;
@@ -32,7 +33,14 @@ class PolicyDeliveryTest {
         static final String VERSION="0.7.34-field-recovery";
         static JSONObject ref(JSONObject s){return new JSONObject();}
     }
-    static class Store {
+    class Store {
+        int transitions;
+        void state(String id,String value){
+            if(!"s".equals(id)||!"PAUSING".equals(value))throw new AssertionError("incorrect session");
+            transitions++;
+            session.put("state",value);
+        }
+        JSONObject active(){return session;}
         boolean failFeedbackCache;
         int faces(){return 2;}
         long pendingCount(String s){return 0;}
@@ -54,13 +62,15 @@ class PolicyDeliveryTest {
     static class Handler {void post(Runnable action){action.run();}}
     static class Platform {
         long deletes,receipts;
-        boolean allow,background;
+        boolean allow,background,exit;
+        String owner="";
         String sdkStatus="";
         String origin(){return "https://fixture.test";}
         JSONObject request(String endpoint,JSONObject body){
             if(!endpoint.equals("/api/terminal/heartbeat"))throw new AssertionError("fixture only offers heartbeat");
             sdkStatus=body.optString("sdkStatus");
             return new JSONObject().put("profile",new JSONObject().put("scenicId",7).put("deviceId",4).put("scenicName","Test").put("accountName","staff"))
+                .put("exitRequested",exit).put("exitSessionId",owner)
                 .put("feedback",new JSONObject()).put("rosterReady",true).put("productionReady",allow)
                 .put("verificationDuringSync",background).put("pendingSync",deletes+receipts)
                 .put("syncOperations",new JSONObject().put("delete",deletes)).put("pendingReceipts",receipts)
@@ -69,14 +79,15 @@ class PolicyDeliveryTest {
     }
     final Store store=new Store();
     final Platform client=new Platform();
-    final JSONObject session=new JSONObject().put("sessionId","s").put("deviceId",4).put("username","staff").put("state","ACTIVE");
+    JSONObject session=new JSONObject().put("sessionId","s").put("deviceId",4).put("username","staff").put("state","ACTIVE");
     final Engine engine=new Engine();final Algorithms algorithms=new Algorithms();final Handler main=new Handler();
     JSONObject uiProfile=new JSONObject(),feedback=new JSONObject(),appConfig=new JSONObject().put("revision",1);
     final Context context=new Context();
     final String configOrigin="https://fixture.test";
     boolean pendingPeople,platformSynced,rosterReady,ready=true,hasSession=true,authorized=true,restoringRecords;
     int pauses,retries;
-    long personnelRetryAt;
+    long personnelRetryAt,nextTick;
+    boolean changingLicense;
     boolean scanning;
     void pauseCamera(){pauses++;scanning=false;}
     void retry(){retries++;}
@@ -95,6 +106,20 @@ class PolicyDeliveryTest {
     void emit(String stage){lastStatus=stage;}
     __HEARTBEAT__
     public static void main(String[] args)throws Exception{
+        PolicyDeliveryTest command=new PolicyDeliveryTest();
+        command.scanning=true;command.client.allow=true;command.client.background=true;
+        command.client.deletes=10;command.client.receipts=8;
+        command.acceptAppConfig(command.configOrigin,new JSONObject().put("revision",3)
+            .put("exitRequested",true).put("exitSessionId","s"),true);
+        command.client.owner="s";command.heartbeat(true);
+        command.client.exit=true;command.client.owner="other";command.heartbeat(true);
+        command.client.owner="";command.heartbeat(true);
+        if(!command.ready||!command.scanning||command.store.transitions!=0)throw new AssertionError("stale or public logout");
+        command.client.owner="s";command.heartbeat(true);
+        if(command.ready||command.scanning||!command.exitingSession()||command.store.transitions!=1)
+            throw new AssertionError("active scan did not enter persisted PAUSING");
+        command.heartbeat(true);
+        if(command.store.transitions!=1)throw new AssertionError("duplicate command repeated session update");
         PolicyDeliveryTest modes=new PolicyDeliveryTest();
         if(modes.verifyModes()!=TerminalAppPolicy.VerifyMode.SINGLE)throw new AssertionError("legacy mode");
         modes.scanning=true;

@@ -25,7 +25,7 @@ final class TerminalAppUpdater {
     private static final AtomicBoolean RUNNING = new AtomicBoolean();
     private final Activity activity;
     private volatile boolean closed, cancelled;
-    private volatile HttpURLConnection connection;
+    private volatile TerminalApkTransfer transfer;
     private AlertDialog progress;
     private ProgressBar progressBar;
     private TextView progressText;
@@ -33,14 +33,13 @@ final class TerminalAppUpdater {
     private boolean awaitingPermission;
     interface ConfigSource {JSONObject current();}
     private final ConfigSource source;
-    interface RateProof {String forURL(URL url);}
-    private final RateProof rateProof;
+    private final TerminalApkTransfer.RateProof rateProof;
     private static final class ReadyAPK {
         final File file;
         final String key;
         ReadyAPK(File file,String key){this.file=file;this.key=key;}
     }
-    TerminalAppUpdater(Activity activity,ConfigSource source,RateProof rateProof){
+    TerminalAppUpdater(Activity activity,ConfigSource source,TerminalApkTransfer.RateProof rateProof){
         this.activity=activity;this.source=source;this.rateProof=rateProof;
     }
     static String releaseKey(JSONObject config){
@@ -92,65 +91,10 @@ final class TerminalAppUpdater {
             file=new File(dir,"update-"+hash+".apk");
             File[] old=dir.listFiles();if(old!=null)for(File f:old)if(f.isFile()&&!f.equals(file))f.delete();
             if(file.isFile()&&hash.equals(sha256(file))){validate(file,version);ready=new ReadyAPK(file,key);ui(()->{progress.dismiss();offerInstall(version,key);});return;}
-            long offset=resume&&file.isFile()?file.length():0;
-            URL url=new URL(raw);
-            TerminalDownloadRange range;
-            int redirects=0,rateRetries=0;
-            while(true){
-                checkDownload(key);
-                if(!"https".equalsIgnoreCase(url.getProtocol()) || url.getHost().isEmpty() || url.getUserInfo()!=null || url.getRef()!=null)throw new IOException("更新地址必须是有效的 HTTPS 安装包地址");
-                connection=(HttpURLConnection)url.openConnection();connection.setInstanceFollowRedirects(false);
-                connection.setConnectTimeout(15000);connection.setReadTimeout(20000);
-                connection.setRequestProperty("Accept-Encoding","identity");
-                String proof=rateProof.forURL(url);
-                if(!proof.isEmpty())connection.setRequestProperty("X-YKT-Terminal-Rate",proof);
-                if(offset>0)connection.setRequestProperty("Range","bytes="+offset+"-");
-                int status=connection.getResponseCode();
-                if(status==301||status==302||status==303||status==307||status==308) {
-                    String location=connection.getHeaderField("Location");connection.disconnect();
-                    if(location==null||redirects++>=4)throw new IOException("下载地址重定向异常");
-                    url=new URL(url,location);continue;
-                }
-                if(status==429){
-                    long retry=PlatformClient.retryAfterSeconds(connection.getHeaderField("Retry-After"));
-                    connection.disconnect();connection=null;
-                    if(rateRetries++>=2||retry>120)throw new IOException("平台正在限流，请等待 "+retry+" 秒后继续下载");
-                    waitForDownloadQuota(key,retry);
-                    continue;
-                }
-                if(status==416&&offset>0){resetPartial(file);offset=0;continue;}
-                if(status!=200&&status!=206)throw new IOException("安装包下载失败，HTTP "+status);
-                try{
-                    range=TerminalDownloadRange.parse(status,offset,connection.getHeaderField("Content-Range"),connection.getHeaderField("Content-Length"));
-                }catch(IOException mismatch){
-                    if(offset<=0)throw mismatch;
-                    resetPartial(file);offset=0;continue;
-                }
-                break;
-            }
-            offset=range.offset;final long length=range.total;long limit=512L*1024*1024;
-            if(length>limit)throw new IOException("安装包超过 512MB");
-            // A valid cached APK has already returned. A 200 restart replaces this partial file.
-            if(offset==0&&file.length()>0){
-                checkDownload(key);
-                try(java.io.RandomAccessFile partial=new java.io.RandomAccessFile(file,"rw")){partial.setLength(0);}
-            }
-            if(dir.getUsableSpace()<(length>0?Math.max(0,length-offset):limit)+32L*1024*1024)throw new IOException("存储空间不足，请释放空间后重试");
-            long total=offset,last=0,start=System.currentTimeMillis();
-            try(InputStream in=connection.getInputStream();FileOutputStream out=new FileOutputStream(file,offset>0)) {
-                byte[] buffer=new byte[65536];int n;
-                while((n=in.read(buffer))!=-1) {
-                    checkDownload(key);
-                    total+=n;if(total>limit)throw new IOException("安装包超过 512MB");
-                    if(System.currentTimeMillis()-start>30*60*1000L)throw new IOException("下载超时，请重试");
-                    out.write(buffer,0,n);
-                    if(System.currentTimeMillis()-last>250) {
-                        last=System.currentTimeMillis();final long done=total;
-                        ui(()->{progressBar.setIndeterminate(length<=0);if(length>0)progressBar.setProgress((int)Math.min(100,done*100/length));progressText.setText(String.format(Locale.CHINA,length>0?"已下载 %.1f / %.1f MB":"已下载 %.1f MB",done/1048576.0,length/1048576.0));});
-                    }
-                }
-            }
-            if(total==0 || (length>=0&&total!=length))throw new IOException("安装包下载不完整，请重试");
+            TerminalApkTransfer task=new TerminalApkTransfer();
+            transfer=task;
+            task.download(new URL(raw),file,resume,rateProof,()->checkDownload(key),
+                seconds->waitForDownloadQuota(key,seconds),this::reportProgress);
             checkDownload(key);
             if(!hash.equals(sha256(file))){file.delete();throw new IOException("安装包校验失败，请重新下载");}
             validate(file,version);
@@ -164,7 +108,7 @@ final class TerminalAppUpdater {
             String reason=e.getMessage()==null?"网络或安装包读取失败":e.getMessage();
             ui(()->{progress.dismiss();if(!cancelled)message(replaced?"发布版本已变化":"更新未完成",reason+
                 (retained?"\n已保留下载进度，重新点击更新即可继续。":"\n请重新打开更新页面。"));});
-        }finally {if(connection!=null)connection.disconnect();connection=null;RUNNING.set(false);}
+        }finally {transfer=null;RUNNING.set(false);}
     }
     private void waitForDownloadQuota(String key,long seconds) throws Exception {
         long until=android.os.SystemClock.elapsedRealtime()+seconds*1000L;
@@ -180,9 +124,12 @@ final class TerminalAppUpdater {
         if(cancelled)throw new IOException("下载已取消");
         if(!key.equals(releaseKey(source.current())))throw new IOException("平台已更换安装包，已停止旧版本下载");
     }
-    private void resetPartial(File file) throws IOException {
-        connection.disconnect();
-        if(!file.delete())throw new IOException("无法重置更新缓存");
+    private void reportProgress(long done,long length) {
+        ui(()->{
+            progressBar.setIndeterminate(length<=0);
+            if(length>0)progressBar.setProgress((int)Math.min(100,done*100/length));
+            progressText.setText(String.format(Locale.CHINA,length>0?"已下载 %.1f / %.1f MB":"已下载 %.1f MB",done/1048576.0,length/1048576.0));
+        });
     }
     private AlertDialog.Builder dialog(){int theme=activity.getResources().getIdentifier("YktDialogTheme","style",activity.getPackageName());return new TerminalDialogBuilder(new android.view.ContextThemeWrapper(activity,theme==0?android.R.style.Theme_Material_Light_Dialog_Alert:theme));}
     private void offerInstall(String version,String key){
@@ -239,6 +186,6 @@ final class TerminalAppUpdater {
     void resume(){if(awaitingPermission){awaitingPermission=false;if(Build.VERSION.SDK_INT<26||activity.getPackageManager().canRequestPackageInstalls())install();else message("尚未允许安装更新","可重新点击更新并允许本应用安装未知应用。");}}
     private void ui(Runnable action){activity.runOnUiThread(()->{if(!closed&&!activity.isFinishing())action.run();});}
     private void message(String title,String body){if(!closed)dialog().setTitle(title).setMessage(body).setPositiveButton("知道了",null).show();}
-    private void cancel(){cancelled=true;HttpURLConnection c=connection;if(c!=null)c.disconnect();}
+    private void cancel(){cancelled=true;TerminalApkTransfer current=transfer;if(current!=null)current.cancel();}
     void close(){closed=true;cancel();if(progress!=null)progress.dismiss();}
 }

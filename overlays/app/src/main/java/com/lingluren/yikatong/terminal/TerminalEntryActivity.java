@@ -1806,17 +1806,20 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout actions=card(root);label(actions,"账号与连接");
         menu(actions,"平台连接设置",this::showPlatformSettings);
         menu(actions,"重新验证账号",this::showReauthentication);
-        menu(actions,"同步后退出账号",()->new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
-            .setTitle("退出当前账号？").setMessage("先同步原账号的核验记录。全部确认后再退出，本机授权会保留。")
+        menu(actions,"同步后退出账号",()->{
+            String owner=runtime.currentSessionId();
+            new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme()))
+            .setTitle("退出当前账号？").setMessage("确认原账号入园记录、撤权和人员回执后退出。本机授权保留，共享人员库中未下发的普通更新可在下次登录后继续。")
             .setNegativeButton("取消",null).setPositiveButton("同步并退出",(dialog,which)->{
                 if(!busy.compareAndSet(false,true))return;
                 status.setText("正在同步并确认原账号记录…");
-                runtime.exit(error->{
+                runtime.exit(owner,error->{
                     busy.set(false);if(destroyed)return;
                     if(error!=null){if(version==pageVersion)status.setText(error);}
                     else if(!runtime.hasSession())showLogin();
                 });
-            }).show());
+            }).show();
+        });
     }
     private void showMaintenanceCounts(JSONObject profile){
         if(maintenanceMetrics==null)return;
@@ -2139,7 +2142,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             showAccount();
             Toast.makeText(this,"当前核验模式已被平台关闭，请重新开始核验",Toast.LENGTH_LONG).show();
         }
-        if(!runtime.hasSession()&&reauthDialog!=null)reauthDialog.dismiss();
+        if((!runtime.hasSession()||runtime.exitingSession())&&reauthDialog!=null)reauthDialog.dismiss();
         applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(!runtime.voiceAllowed()&&!speechUtterance.isEmpty())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
         if(loginPage){
             if(loginButton!=null)loginButton.setEnabled(loginAllowed());

@@ -17,7 +17,8 @@ scan = activity[activity.index('private void showScan(VerifyMode requested)'):ac
 assert 'startScanning(true);' in scan and 'new ScrollView' not in scan
 assert 'if(cameraAllowed())showScan();else requestCamera(true);' in activity
 assert 'runtime.startCamera(newRound,scanMode)' in activity
-assert 'if(online)event.put("verifyMode",mode.name())' in runtime
+assert 'verifyLive(epoch,connection,matchedAt,TerminalProtocol.liveRequest(event,mode.name()))' in runtime
+assert 'event.put("verifyMode"' not in runtime and 'store.recordVerificationFailure(event,reason)' in runtime
 assert 'if(!verifyModes().allows(mode))return false;' in runtime
 assert 'if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE)' in scan
 assert 'if(renderAfterReview)renderReviewedResult(review);' in activity

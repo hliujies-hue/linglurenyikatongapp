@@ -100,7 +100,7 @@ public class ReceiptRecoveryTest {
         }
     }
     static class PlatformClient {
-        static class ApiException extends Exception {
+        static class ApiException extends java.io.IOException {
             static final int RECEIPT_MISMATCH=40982;
             final int status,code;
             long retryAfterMillis;
@@ -112,6 +112,8 @@ public class ReceiptRecoveryTest {
         int batchStatus, singleStatus, uploads, eventAcks;
         boolean loseAck, rejectRelease, failFirstAck, missingLookup, disagree;
         int releaseCalls, drainCalls, lookups, malformedThrough, recoveryStatus;
+        int exitProbes, probeFailure;
+        String exitOwner="";
         long recoveryDelayMs;
         final List<Long> askedForAck=new ArrayList<>();
         int summaryReads,recentReads;
@@ -125,6 +127,11 @@ public class ReceiptRecoveryTest {
         JSONObject request(String path,JSONObject body)throws Exception {
             if(path.endsWith("/today"))return new JSONObject().put("request",++summaryReads);
             check("original".equals(body.getString("sessionId")),"request switched session");
+            if(path.endsWith("/exit-status")){
+                exitProbes++;
+                if(probeFailure>0)throw new ApiException(probeFailure);
+                return new JSONObject().put("exitRequested",!exitOwner.isEmpty()).put("exitSessionId",exitOwner);
+            }
             if(path.endsWith("/release")){
                 releaseCalls++;
                 check(body.getLong("lastSequence")==1,"release did not preserve sequence");
@@ -267,7 +274,7 @@ public class ReceiptRecoveryTest {
     long networkEpoch;
     Object networkIdentity=new Object();
     boolean switchDuringHeartbeat;
-    boolean mockHealthyHeartbeat;
+    boolean mockHealthyHeartbeat,exitCommand;
     void heartbeat(boolean allow){
         if(!mockHealthyHeartbeat)throw new AssertionError("staff heartbeat should be deferred");
         if(switchDuringHeartbeat){
@@ -277,6 +284,7 @@ public class ReceiptRecoveryTest {
         }
         heartbeatCalls++;ready=allow;platformSynced=true;lastHeartbeat=SystemClock.elapsedRealtime();
         if(newPhoto)pendingPeople=true;
+        if(exitCommand)try{pauseForExit();}catch(Exception e){throw new AssertionError(e);}
     }
     int prepareYields,cleanupPages;
     boolean prepare(){
@@ -319,7 +327,7 @@ public class ReceiptRecoveryTest {
                 check(r.cleanupPages==1&&client.uploads==0,"merge interfered with revocation or uploaded partial rows");
             }).get(5,TimeUnit.SECONDS);
             CompletableFuture<String> exit=new CompletableFuture<>();
-            r.exit(exit::complete);
+            r.exit("original",exit::complete);
             check(exit.get(5,TimeUnit.SECONDS)!=null&&client.releaseCalls==0&&client.drainCalls==0
                 &&"ACTIVE".equals(store.session.getString("state")),"exit changed original account during merge");
             store.proceed.countDown();
@@ -398,6 +406,45 @@ public class ReceiptRecoveryTest {
             held.tick();
             check(heldClient.eventAcks==1&&held.pendingEvents==1&&!held.ready,"outage never returned to journal recovery");
         }finally{held.actor.shutdownNow();}
+
+        for (boolean expired:new boolean[]{false,true}){
+            Store coldStore=new Store();PlatformClient coldClient=new PlatformClient();
+            coldStore.session.put("libraryMode","SHARED");coldStore.confirmed=true;
+            ReceiptRecoveryTest cold=new ReceiptRecoveryTest(coldClient,coldStore);
+            try{
+                cold.loginExpired=expired;
+                if(expired){
+                    coldClient.probeFailure=404;cold.tick();
+                    check(cold.hasSession&&!cold.exitingSession()&&coldClient.exitProbes==1,"old platform lost session");
+                    coldClient.probeFailure=0;coldClient.exitOwner="other";
+                    cold.nextTick=0;cold.nextExitProbe=0;cold.tick();
+                    check(!cold.exitingSession()&&coldClient.exitProbes==2,"old session command used");
+                    cold.nextTick=0;cold.nextExitProbe=0;
+                }
+                coldClient.exitOwner="original";
+                cold.tick();
+                check(cold.exitingSession()&&cold.heartbeatCalls==0&&cold.prepareCalls==0,"missing original session cold command");
+                int probes=coldClient.exitProbes;
+                cold.nextTick=0;cold.tick();
+                check(!cold.hasSession&&coldClient.drainCalls==1&&coldClient.releaseCalls==1&&coldClient.exitProbes==probes,"expired login did not complete drain");
+            }finally{cold.actor.shutdownNow();}
+        }
+
+        Store exitingStore=new Store();PlatformClient exitingClient=new PlatformClient();
+        ReceiptRecoveryTest remote=new ReceiptRecoveryTest(exitingClient,exitingStore);
+        try{
+            exitingStore.confirmed=true;exitingStore.session.put("libraryMode","SHARED").put("resetDone",true);
+            remote.authorized=true;remote.scanning=true;remote.ready=true;remote.personnelInFlight=true;
+            remote.pendingPeople=true;remote.mockHealthyHeartbeat=true;remote.exitCommand=true;
+            remote.exit("prior-login",error->check(error!=null,"stale confirmation accepted"));
+            check(remote.scanning&&remote.ready&&!remote.exitingSession(),"stale dialog interrupted another login");
+            remote.tick();
+            check(remote.exitingSession()&&!remote.scanning&&!remote.ready&&remote.startedPages==0,"exit command started another page");
+            remote.nextTick=0;remote.tick();
+            check(exitingClient.drainCalls==0&&exitingClient.releaseCalls==0,"release overtook in-flight personnel work");
+            remote.personnelInFlight=false;remote.nextTick=0;remote.tick();
+            check(!remote.hasSession&&exitingClient.drainCalls==1&&exitingClient.releaseCalls==1,"in-flight completion did not resume release");
+        }finally{remote.actor.shutdownNow();}
 
         // A transient ACK failure should not wait for the ordinary 15–20 second poll.
         Store quickStore=new Store();PlatformClient quickClient=new PlatformClient();
@@ -483,7 +530,7 @@ public class ReceiptRecoveryTest {
         client=new PlatformClient();store=new Store();store.confirmed=true;
         ReceiptRecoveryTest partial=new ReceiptRecoveryTest(client,store);
         partial.authorized=true;partial.loginExpired=true;partial.prepareYields=1;
-        partial.exit(error->{});
+        partial.exit("original",error->{});
         partial.actor.submit(()->{}).get();
         check(partial.hasSession&&partial.exitingSession()&&partial.prepareCalls==1,"first exit step was not captured");
         partial.nextTick=0;partial.tick();

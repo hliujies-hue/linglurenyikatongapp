@@ -1003,6 +1003,7 @@ public final class TerminalRuntime {
             &&profile.optLong("deviceId")==session.optLong("deviceId")
             &&profile.optString("accountName").equals(session.optString("username"))&&messages!=null;
         if(!platformSynced){ready=false;overview="平台信息未完整同步，请更新配套平台后重试";throw new IllegalStateException(overview);}
+        if(acceptExitCommand(result))return;
         JSONObject nextProfile=new JSONObject(profile.toString()).put("localFaces",store.faces()).put("pendingPeople",result.optLong("pendingPeople")).put("pendingReceipts",result.optLong("pendingReceipts")).put("sdkReady",libraryReady()).put("pendingEvents",pendingEvents).put("platformSynced",true);
         if(result.has("roster"))nextProfile.put("roster",result.getJSONObject("roster"));
         if(result.has("syncOperations"))nextProfile.put("syncOperations",result.getJSONObject("syncOperations"));
@@ -1061,6 +1062,35 @@ public final class TerminalRuntime {
         String state=current.optString("state");
         return "DRAINING".equals(state)||"PAUSING".equals(state);
     }
+    // Called only from authenticated heartbeat or the original recovery
+    // session. Public configuration must never sign out the current operator.
+    private boolean acceptExitCommand(JSONObject result) throws Exception {
+        String owner=session.getString("sessionId");
+        if(!result.optBoolean("exitRequested")||owner.isEmpty()||!owner.equals(result.optString("exitSessionId")))return false;
+        pauseForExit();
+        emit("平台请求退出当前账号，正在确认原账号入园记录与人员回执");
+        return true;
+    }
+    private String exitProbeOwner="";
+    private long nextExitProbe;
+    private boolean probeExitCommand() throws Exception {
+        String owner=currentSessionId();
+        long now=SystemClock.elapsedRealtime();
+        if(owner.equals(exitProbeOwner)&&(platformSynced&&!loginExpired||now<nextExitProbe))return false;
+        exitProbeOwner=owner;
+        nextExitProbe=now+15000;
+        JSONObject result;
+        try{
+            // Read-only recovery command. Does not require the staff JWT,
+            // reset acknowledgement, model loading or a new personnel delivery.
+            result=client.request("/api/terminal/recovery/exit-status",TerminalProtocol.ref(session));
+        }catch(java.io.IOException unavailable){
+            // Older platforms and transient outages must not prevent the
+            // original revocation/receipt path or a normal authenticated login.
+            return false;
+        }
+        return acceptExitCommand(result);
+    }
     private void tick(){
         if(!sessionRestoreBlock.isEmpty()||session==null||signingIn)return;
         // The 1 s timer can wake an active scanner before an older idle poll.
@@ -1101,6 +1131,7 @@ public final class TerminalRuntime {
                 return;
             }
             String state=session.getString("state");
+            if("ACTIVE".equals(state)&&probeExitCommand())return;
             if("ACTIVE".equals(state)&&!loginExpired&&pendingEvents>0&&pendingEvents<beforeUpload){
                 // Give a successful partial journal page another turn before
                 // background photos can put the whole session into backoff.
@@ -1134,7 +1165,7 @@ public final class TerminalRuntime {
             }
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
             if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
-            if(!sdkWork)return;
+            if(exitingSession()||!sdkWork)return;
             boolean restoringLibrary=!libraryReady()||!session.optBoolean("resetDone");
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
             // Recheck the freshly restored library before requesting photos.
@@ -1142,12 +1173,14 @@ public final class TerminalRuntime {
             if(restoringLibrary&&pendingPeople&&pendingEvents==0){
                 syncStep("获取平台核验条件");
                 heartbeat(true);
+                if(exitingSession())return;
             }
             boolean requested=syncWorkDue(SystemClock.elapsedRealtime());
             if(requested){syncStep("下载人员并确认回执");syncPeople(false);}
             syncStep("获取平台核验条件");
             if(TerminalSyncSchedule.heartbeatDue(lastHeartbeat,SystemClock.elapsedRealtime(),pendingPeople,rosterReady,ready)){
                 heartbeat(true);
+                if(exitingSession())return;
                 // A staff photo correction can arrive during an idle period.
                 // Start its first page now, without waiting a second poll.
                 if(!requested&&ready()&&uiProfile.optBoolean("verificationDuringSync")&&syncWorkDue(SystemClock.elapsedRealtime()))
@@ -1187,20 +1220,29 @@ public final class TerminalRuntime {
             });
         }
     }
-    public void exit(Done done){
+    // Actor only. Persist first so a process restart resumes the same drain.
+    // Neither entry point may drop a review, acknowledge an unfinished task
+    // or release the local session before the server has accepted its sequence.
+    private void pauseForExit() throws Exception {
+        ready=false;pauseCamera();
+        if(changingLicense)throw new IllegalStateException("正在更换激活码，请稍候再退出");
+        if(restoringRecords)throw new IllegalStateException("正在恢复原会话记录，完成核对后再退出");
+        if(!exitingSession()){
+            store.state(session.getString("sessionId"),"PAUSING");
+            session=store.active();
+        }
+        nextTick=0;
+    }
+    public void exit(String expectedSessionId,Done done){
+        if(!currentSessionId().equals(expectedSessionId)){complete(done,"账号会话已变更，请重新确认退出");return;}
         pauseCamera();ready=false;
         actor.execute(()->{try{
-            if(changingLicense){complete(done,"正在更换激活码，请稍候再退出");return;}
-            if(restoringRecords){complete(done,"正在恢复原会话记录，完成核对后再退出");return;}
             if(session==null){complete(done,null);return;}
-            if(!exitingSession()){
-                store.state(session.getString("sessionId"),"PAUSING");
-                session=store.active();
-            }
-            nextTick=0;tick();
+            if(!currentSessionId().equals(expectedSessionId)){complete(done,"账号会话已变更，请重新确认退出");return;}
+            pauseForExit();tick();
             complete(done,session==null?null:hasReview()?"请先核对上一笔结果再退出":
                 pendingEvents>0?"原账号还有待确认记录，正在继续同步和处理撤权":
-                "正在完成原账号同步，请稍候");
+                "正在确认入园记录、撤权与人员回执，请稍候");
         }catch(Exception|LinkageError e){markLoginExpired(e);complete(done,safe(e)+"；原账号保留，请重试同步退出");}});
     }
     private void drain() throws Exception {
@@ -1224,7 +1266,7 @@ public final class TerminalRuntime {
             JSONObject current=store.active();
             JSONObject progress=client.request("/api/terminal/recovery/drain",TerminalProtocol.ref(current).put("lastSequence",current.getLong("lastSequence")));
             String problem=progress.optString("lastSyncError");
-            emit("正在同步后退出，完成后自动返回登录\n剩余人员任务："+progress.optLong("pendingPeople",progress.optLong("pendingSync"))+" · 人员回执："+progress.optLong("pendingReceipts")+"\n待确认入园记录："+store.pendingCount(current.getString("sessionId"))+(problem.isEmpty()?"":"\n同步失败原因："+problem)+"\n可重试同步、查看统计或连接设置；暂不可通行");
+            emit("正在安全退出，完成后自动返回登录\n剩余人员任务："+progress.optLong("pendingPeople",progress.optLong("pendingSync"))+" · 人员回执："+progress.optLong("pendingReceipts")+"\n待确认入园记录："+store.pendingCount(current.getString("sessionId"))+(problem.isEmpty()?"":"\n同步失败原因："+problem)+"\n可重试同步、查看统计或连接设置；暂不可通行");
         }
     }
     private void tryRelease() throws Exception {
@@ -1357,8 +1399,9 @@ public final class TerminalRuntime {
                 latestOutcome=new JSONObject().put("eventId",event.getString("eventId")).put("occurredAt",event.optString("occurredAt"));
                 watchDecision(epoch,matchedAt,event.getString("eventId"));
                 // Mode is a live policy check only. Reconciliation always uses the original journal identity.
-                if(online)event.put("verifyMode",mode.name());
-                JSONObject result=online?verifyLive(epoch,connection,matchedAt,event):client.request("/api/terminal/recovery/events",event);
+                JSONObject result=online
+                    ?verifyLive(epoch,connection,matchedAt,TerminalProtocol.liveRequest(event,mode.name()))
+                    :client.request("/api/terminal/recovery/events",event);
                 store.receipt(event,result);eventRevision++;saved=true;refreshReview();latestOutcome=new JSONObject(result.toString()).put("occurredAt",event.optString("occurredAt"))
                     .put("matchedFace",event.optLong("userId")>0).put("confirmed",false);
                 boolean currentConnection=hasCurrentNetwork(connection);
