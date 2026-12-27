@@ -41,7 +41,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private TerminalRuntime runtime;
     private TextView[] maintenanceMetrics;
     private TextView brandHeading,brandSubtitle,brandSupport,appNotice,deviceNameView;
-    private TextView previewGuide,connectionState,registrationState;
+    private TextView previewGuide,connectionState,registrationState,maintenanceDiagnostic;
+    private static final String CONNECTION_DIAGNOSTICS="连接与诊断页";
     private Button retryReceipt;
     private boolean pageOpenedWithSession;
     private String loginRestoreMessage="";
@@ -213,7 +214,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 return;
             }
             String latest=config.optString("latestVersion");boolean newer=false;try{newer=TerminalAppPolicy.older(TerminalProtocol.VERSION,latest);}catch(Exception ignored){}
-            android.app.AlertDialog.Builder dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme())).setTitle(required.isEmpty()?"APP版本与更新":"需要更新后继续核验")
+            android.app.AlertDialog.Builder dialog=new TerminalDialogBuilder(new android.view.ContextThemeWrapper(this,dialogTheme())).setTitle(required.isEmpty()?"APP版本更新":"需要更新后继续核验")
                 .setMessage((required.isEmpty()?"":"本设备需要更新至 "+required+" 或更高版本。已有待确认记录会继续补传。\n\n")+"当前版本  "+TerminalProtocol.VERSION+"\n平台版本  "+(latest.isEmpty()?"未发布":latest)+"\n\n"+(available?"安装包已下载，可直接安装。":newer?"发现新版本，可下载更新。":latest.isEmpty()?"平台尚未发布更新。":"暂无可安装的新版本。")+(newer&&!config.optString("updateNotes").trim().isEmpty()?"\n\n更新内容\n"+config.optString("updateNotes").trim():""))
                 .setNegativeButton("关闭",null);
             if(available)dialog.setPositiveButton("安装更新",(d,w)->{
@@ -511,8 +512,17 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             title.contains("连接")?"wifi":title.contains("卸载")?"alert":"settings";
         LinearLayout link=new LinearLayout(this);link.setGravity(android.view.Gravity.CENTER_VERTICAL);link.setPadding(0,dp(16),0,dp(16));
         link.addView(new TerminalIconView(this,icon,exit?0xffb62436:BLUE),new LinearLayout.LayoutParams(dp(22),dp(22)));
-        TextView caption=text(title,16,exit?0xffb62436:INK);caption.setPadding(dp(12),0,dp(6),0);link.addView(caption,new LinearLayout.LayoutParams(0,-2,1));if(title.contains("版本"))link.addView(text(TerminalProtocol.VERSION.split("-")[0],11,MUTED));if("语音播报设置".equals(title))link.addView(text(runtime.voiceAllowed()&&localVoice()?"已开启":"已关闭",11,MUTED));link.addView(text("  ›",22,MUTED));
-        box.addView(link,new LinearLayout.LayoutParams(-1,-2));link.setOnClickListener(v->click.run());describeAction(link,title);link.setBackgroundResource(android.R.drawable.list_selector_background);
+        TextView caption=text(title,16,exit?0xffb62436:INK);caption.setPadding(dp(12),0,dp(6),0);link.addView(caption,new LinearLayout.LayoutParams(0,-2,1));
+        if(title.contains("版本"))link.addView(text(TerminalProtocol.VERSION.split("-")[0],14,MUTED));
+        if("语音播报设置".equals(title))link.addView(text(runtime.voiceAllowed()&&localVoice()?"已开启":"已关闭",14,MUTED));
+        if(CONNECTION_DIAGNOSTICS.equals(title)){
+            maintenanceDiagnostic=text("",14,MUTED);
+            link.addView(maintenanceDiagnostic);
+        }
+        link.addView(text("  ›",22,MUTED));
+        box.addView(link,new LinearLayout.LayoutParams(-1,-2));link.setOnClickListener(v->click.run());describeAction(link,title);
+        if(CONNECTION_DIAGNOSTICS.equals(title))refreshDiagnosticLabel();
+        link.setBackgroundResource(android.R.drawable.list_selector_background);
         android.view.View line=new android.view.View(this);line.setBackgroundColor(0xffedf2f8);box.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
     }
     private TextView miniRow(LinearLayout box,String key,String value){
@@ -629,10 +639,32 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String name=runtime.uiProfile().optString("scenicName","").trim();
         return name.isEmpty()?"正在获取景区信息":name;
     }
+    private static String diagnosticLabel(boolean connected,boolean expired,boolean reachable,boolean checking,String registration){
+        if(registration.contains("已停用"))return "已停用";
+        if(registration.contains("设备已删除"))return "已删除";
+        if(!connected)return "网络断开";
+        if(expired)return "需登录";
+        if(reachable&&registration.startsWith("平台通信：在线"))return "正常";
+        if(checking||registration.contains("正在")||registration.contains("等待"))return "检查中";
+        if(!reachable)return "平台未连接";
+        if(registration.contains("尚未登记"))return "未登记";
+        return "未连接";
+    }
+    private void refreshDiagnosticLabel(){
+        if(maintenanceDiagnostic==null)return;
+        String label=diagnosticLabel(runtime.syncConnected(),runtime.loginExpired(),runtime.platformReachable(),
+                runtime.connectionChecking(),runtime.communicationStatus());
+        if(label.contentEquals(maintenanceDiagnostic.getText()))return;
+        maintenanceDiagnostic.setText(label);
+        maintenanceDiagnostic.setTextColor("正常".equals(label)?SUCCESS:"检查中".equals(label)?MUTED:ALERT);
+        android.view.View row=(android.view.View)maintenanceDiagnostic.getParent();
+        if(row!=null)row.setContentDescription(CONNECTION_DIAGNOSTICS+"，"+label);
+    }
     private void updateMaintenanceConnection(String value){
+        refreshDiagnosticLabel();
         if(maintenanceConnection==null)return;
         boolean disabled=value.contains("已停用");
-        boolean online=!disabled&&value.startsWith("平台通信：在线");
+        boolean online=runtime.syncConnected()&&!disabled&&value.startsWith("平台通信：在线");
         boolean waiting=value.contains("等待")||value.contains("正在");
         String label=disabled?"已停用":online?"在线":waiting?"连接中":"未连接";
         maintenanceConnection.setText(label);
@@ -722,7 +754,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         stopSpeech();
         voiceRows.clear();
         refreshPermissions=null;
-        previewGuide=null;connectionState=null;registrationState=null;retryReceipt=null;loginRestoreMessage="";
+        previewGuide=null;connectionState=null;registrationState=null;maintenanceDiagnostic=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
         if(home||login||"设备维护".equals(title)||"核验记录".equals(title))operationsSession="";
         // A tap queued on a previous tab can race the release notification.
@@ -1955,7 +1987,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         TerminalActivationGate.State authorization=license.state();
         long total=runtime.loadTotal(),loaded=runtime.loadedFaces();JSONObject p=runtime.uiProfile();long local=p.optLong("localFaces");
         boolean loadedReady=runtime.libraryReady(),failed=runtime.libraryFailed();loadRing.setState(loadedReady&&!runtime.loginExpired(),failed||runtime.loginExpired());loadRing.setProgress(loadedReady?local:loaded,loadedReady?local:total);
-        loadText.setText(runtime.loginExpired()?"登录已失效\n请先重新验证当前账号":!authorization.authorized()?"算法授权："+authorizationStatus(authorization)+"\n授权后处理人员特征":failed?"本地特征加载失败\n请在维护页打开连接与诊断":loadedReady?(p.has("localFaces")?"当前本地特征："+local+" 人\n"+(local==0?"暂无可检索人员特征":"本地检索库已就绪"):"算法已就绪\n本地人数等待平台状态刷新"):(loaded+" / "+total+" 人\n加载用时 "+runtime.loadElapsed()/1000+" 秒"));
+        loadText.setText(runtime.loginExpired()?"登录已失效\n请先重新验证当前账号":!authorization.authorized()?"算法授权："+authorizationStatus(authorization)+"\n授权后处理人员特征":failed?"本地特征加载失败\n请在维护页打开连接与诊断页":loadedReady?(p.has("localFaces")?"当前本地特征："+local+" 人\n"+(local==0?"暂无可检索人员特征":"本地检索库已就绪"):"算法已就绪\n本地人数等待平台状态刷新"):(loaded+" / "+total+" 人\n加载用时 "+runtime.loadElapsed()/1000+" 秒"));
         JSONObject ops=p.optJSONObject("syncOperations");
         if(syncValues!=null){syncValues[0].setText(count(ops,"upsert"));syncValues[1].setText(count(ops,"delete"));syncValues[2].setText(count(p,"pendingReceipts"));syncValues[3].setText(count(p,"pendingEvents"));}
         String stamp=p.optString("serverTime");
@@ -2224,7 +2256,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         showDiagnostics(!runtime.hasSession()?this::showLogin:maintenancePage?this::showMaintenance:this::showAccount);
     }
     private void showDiagnostics(Runnable returnTo){
-        LinearLayout root=page("连接与诊断");
+        LinearLayout root=page(CONNECTION_DIAGNOSTICS);
         diagnosticsPage=true;diagnosticsReturn=returnTo;
         final int version=pageVersion;
         final String[] copy={""};
@@ -2322,9 +2354,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout menus=card(root);label(menus,"设备设置");
         menu(menus,"语音播报设置",this::showVoiceSettings);
         menu(menus,"APP权限管理",this::showPermissions);
-        menu(menus,"连接与诊断",this::showDiagnostics);
-        menu(menus,"APP版本与更新",this::checkAppUpdate);
+        menu(menus,CONNECTION_DIAGNOSTICS,this::showDiagnostics);
         menu(menus,"运维配置管理",this::openOperations);
+        menu(menus,"APP版本更新",this::checkAppUpdate);
         LinearLayout actions=card(root);
         menu(actions,"账号退出登录",()->{
             String owner=runtime.currentSessionId();
@@ -2681,7 +2713,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             Toast.makeText(this,"当前核验模式已被平台关闭，请重新开始核验",Toast.LENGTH_LONG).show();
         }
         if((!runtime.hasSession()||runtime.exitingSession())&&reauthDialog!=null)reauthDialog.dismiss();
-        applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(voicePlayer.busy()&&!voiceEnabled())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
+        applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(voicePlayer.busy()&&!voiceEnabled())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){refreshDiagnosticLabel();status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
         if(loginPage){
             if(loginButton!=null)loginButton.setEnabled(loginAllowed());
             if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());
