@@ -28,7 +28,10 @@ final class TerminalPresence {
     private volatile long lastAttempt,lastSuccess;
     private volatile int consecutiveFailures;
     private volatile String failureKind="";
-    private volatile boolean checking;
+    private volatile boolean checking,identityMissing=true;
+    boolean checking(){return checking||retryQueued.get();}
+    boolean needsIdentity(){return identityMissing;}
+    boolean online(){return !identityMissing&&status.contains("：在线");}
     private volatile String deviceName="";
     String deviceName(){return deviceName;}
     JSONObject diagnostics(){
@@ -43,10 +46,11 @@ final class TerminalPresence {
     String status(){return status;}
     void configure(String origin,String fingerprint){
         final String normalized=TerminalEndpointPolicy.requestOrigin(origin);
+        identityMissing=fingerprint.isEmpty();
         worker.execute(()->{
             if(!this.origin.equals(normalized)||!this.fingerprint.equals(fingerprint)){
                 // Never carry an unacknowledged serial to another platform.
-                if(!this.origin.isEmpty())license="";
+                if(!this.origin.isEmpty()&&(!this.origin.equals(normalized)||!this.fingerprint.isEmpty()))license="";
                 lastAttempt=0;lastSuccess=0;consecutiveFailures=0;failureKind="";
                 publish(fingerprint.isEmpty()?"平台通信：等待本机标识":"平台通信：正在核对设备登记");
             }

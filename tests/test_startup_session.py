@@ -85,6 +85,7 @@ public class StartupSessionTest {
         String configOrigin="",platformReachability="",lastStatus="";
         PlatformClient client;
         boolean identityUnavailable;
+        long endpointEpoch;
         int configChecks;
         volatile String sessionRestoreBlock="loading";
         long pendingEvents;

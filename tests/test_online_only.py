@@ -40,6 +40,8 @@ public class OnlineOnlyTest {
     int stops;
     boolean hasSession,library=true;
     boolean libraryReady(){return library;}
+    String platformReachability="",sessionRestoreBlock="";int refreshes;
+    void retryConnection(){refreshes++;}
     void retry(){}
     void pauseCamera(){scanning=false;stops++;}
     String appBlockedReason(){return "";}

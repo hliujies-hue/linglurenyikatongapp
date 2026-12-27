@@ -641,14 +641,46 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         maintenanceConnection.setContentDescription("设备状态，"+label);
     }
     private String connectionLabel(){return runtime.communicationStatus().contains("：在线")?"平台在线":runtime.platformReachable()?"平台可达":"连接待确认";}
+    private Runnable pendingConnectionCheck;
+    private void cancelConnectionCheck(){
+        if(pendingConnectionCheck!=null)main.removeCallbacks(pendingConnectionCheck);
+        pendingConnectionCheck=null;
+    }
+    private void startConnectionCheck(){
+        cancelConnectionCheck();
+        if(!foreground||(!loginPage&&!diagnosticsPage))return;
+        final int owner=pageVersion;
+        pendingConnectionCheck=new Runnable(){
+            private int sent;
+            @Override public void run(){
+                if(this!=pendingConnectionCheck||destroyed||owner!=pageVersion||!foreground)return;
+                if(loginPage&&runtime.hasSession())return;
+                if(sent>0&&runtime.connectionHealthy())return;
+                if(sent>0&&(runtime.connectionChecking()||runtime.signingIn())){
+                    main.postDelayed(this,1500);
+                    return;
+                }
+                if(diagnosticsPage){
+                    license.refreshHardwareFingerprint();
+                    if(sent==0)status.setText("正在检查连接与同步…");
+                }
+                runtime.retryConnection();
+                if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());
+                // Normal background polls take over after these two short retries.
+                sent++;
+                if(sent<3)main.postDelayed(this,sent==1?3500:9000);
+            }
+        };
+        pendingConnectionCheck.run();
+    }
     private String loginConnectionLabel(){
         String registration=runtime.communicationStatus();
-        if(registration.contains("：在线"))return "已连接平台  ·  查看诊断  ›";
-        if(runtime.platformReachable()){
-            if(registration.contains("设备已删除"))return "平台可达 · 设备状态待核对  ›";
-            return "平台可达 · 登记待确认  ›";
-        }
-        return runtime.platformReachability()+"  ›";
+        if(runtime.connectionHealthy())return "已连接平台  ·  查看诊断  ›";
+        if("请检查平台连接地址".equals(runtime.platformReachability()))return "请检查平台连接地址  ›";
+        if(!runtime.platformReachable())return runtime.connectionChecking()?"正在连接平台…  ›":"等待自动重连  ·  查看诊断  ›";
+        if(registration.contains("设备已删除"))return "平台可达 · 设备状态待核对  ›";
+        if(registration.contains("尚未登记"))return "平台可达 · 登录后登记设备  ›";
+        return runtime.connectionChecking()?"平台可达 · 正在核对设备  ›":"平台可达 · 查看设备状态  ›";
     }
     // Account-bound dialogs die with their page. The independent updater
     // and public login diagnostics must survive an account handover.
@@ -677,6 +709,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private LinearLayout page(String title){return page(title,true);}
     private LinearLayout page(String title,boolean navigation){
         retirePassBanner=null;
+        cancelConnectionCheck();
         cancelPendingStart();
         dismissModeDialog();
         if(replacementDialog!=null)replacementDialog.dismiss();
@@ -1354,7 +1387,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             }
             loginSubmitted=true;login.setEnabled(false);login.setText("正在登录…");status.setText("");
             user.setEnabled(false);entry.enable(false);modify.setEnabled(false);
-            runtime.login(runtime.platformOrigin(),name,secret,error->{
+            final String origin=runtime.platformOrigin();
+            TerminalRuntime.Done finished=error->{
                 if(destroyed||version!=pageVersion)return;
                 loginSubmitted=false;
                 if(error!=null){
@@ -1365,9 +1399,29 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                     return;
                 }
                 password.setText("");if(runtime.hasSession())showAccount();else showLogin();
+            };
+            if(runtime.platformReachable()||runtime.hasSession()){
+                runtime.login(origin,name,secret,finished);
+                return;
+            }
+            // Never replay a login. Only this explicit tap may submit credentials
+            // after the public configuration check returns to the same page.
+            final long active=accessEpoch;
+            login.setText("正在连接…");
+            runtime.checkAppConfig(error->{
+                if(destroyed||version!=pageVersion)return;
+                if(!foreground||isFinishing()||active!=accessEpoch||runtime.hasSession()||!origin.equals(runtime.platformOrigin())){
+                    finished.done("连接状态已变化，请重新点击登录");return;
+                }
+                if(error!=null||!runtime.platformReachable()){
+                    finished.done("暂时连不上平台，请检查网络后再点登录");return;
+                }
+                login.setText("正在登录…");
+                runtime.login(origin,name,password.getText().toString(),finished);
             });
         });
         if(restoring.isEmpty()&&runtime.hasSession()){status.setText("原会话尚未退出，只能重新验证原账号");action(root,"返回原账号同步",this::showAccount,false);}
+        startConnectionCheck();
     }
     private final class PasswordInput {
         final EditText field=new EditText(TerminalEntryActivity.this);
@@ -2174,7 +2228,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         diagnosticsPage=true;diagnosticsReturn=returnTo;
         final int version=pageVersion;
         final String[] copy={""};
-        license.refreshHardwareFingerprint();
 
         LinearLayout connection=card(root);label(connection,"平台连接");
         TextView host=text(runtime.platformOrigin(),15,INK);
@@ -2182,9 +2235,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         connectionState=miniRow(connection,"平台服务",runtime.platformReachability());
         registrationState=miniRow(connection,"设备登记",runtime.communicationStatus().replace("平台通信：",""));
         Button check=action(connection,"立即检查连接与同步",()->{},true);
+        check.setEnabled(false);
         check.setOnClickListener(v->{
-            check.setEnabled(false);license.refreshHardwareFingerprint();runtime.retryConnection();
-            status.setText("正在检查连接与同步…");
+            check.setEnabled(false);startConnectionCheck();
         });
         if(runtime.hasSession()){
             TextView note=text(runtime.platformChangeBlock(),13,MUTED);
@@ -2246,11 +2299,15 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 boolean recovered=copy[0].isEmpty()&&"未能读取设备诊断，可以重新检查".contentEquals(status.getText());
                 copy[0]="一卡通设备诊断 · "+deviceTime(System.currentTimeMillis())+"\n"+info;copyButton.setEnabled(true);exportButton.setEnabled(true);
                 boolean checking=data.optBoolean("checking");
-                if(!checking&&(recovered||"正在检查连接与同步…".contentEquals(status.getText())))status.setText("连接状态已刷新");
+                if(!checking&&(recovered||"正在检查连接与同步…".contentEquals(status.getText())
+                        ||"正在自动重连，请检查网络".contentEquals(status.getText())))
+                    status.setText(runtime.platformReachable()?"连接状态已刷新":"正在自动重连，请检查网络");
                 check.setEnabled(!checking);
             }
             main.removeCallbacks(this);main.postDelayed(this,2000);
-        });}};if(foreground)refreshDiagnostics.run();
+        });}};
+        startConnectionCheck();
+        if(foreground)refreshDiagnostics.run();
     }
     private void showMaintenance(){
         LinearLayout root=page("设备维护");maintenancePage=true;JSONObject p=runtime.uiProfile();deviceSummary(root,true);
@@ -2627,6 +2684,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(voicePlayer.busy()&&!voiceEnabled())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
         if(loginPage){
             if(loginButton!=null)loginButton.setEnabled(loginAllowed());
+            if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());
             String restoring=runtime.sessionRestoreBlock();
             if(!restoring.isEmpty()){status.setText(restoring);loginRestoreMessage=restoring;}
             else if(!loginRestoreMessage.isEmpty()){if(loginRestoreMessage.contentEquals(status.getText()))status.setText("");loginRestoreMessage="";}
@@ -3038,6 +3096,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(refreshHomeStatistics!=null){main.removeCallbacks(refreshHomeStatistics);refreshHomeStatistics.run();}
         resumeSetup();
         if(refreshPermissions!=null)refreshPermissions.run();
+        if(pendingConnectionCheck==null)startConnectionCheck();
         if(refreshDiagnostics!=null){main.removeCallbacks(refreshDiagnostics);refreshDiagnostics.run();}
         if(accountPage&&camera!=null&&cameraAllowed()&&runtime.recognitionNetworkBlock().isEmpty()){
             if(previewGuide!=null)previewGuide.setText("相机预览");
@@ -3046,6 +3105,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();showPausedDenial();
     }
     @Override protected void onPause() {
+        cancelConnectionCheck();
         cancelPendingStart();
         accessEpoch++;
         if(operationsPrompt!=null)operationsPrompt.dismiss();
@@ -3061,6 +3121,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(camera!=null)camera.stop();runtime.pauseCamera();if(scanPage){setScanState(ScanState.PAUSED);if(resultView!=null)resultView.setText(runtime.hasReview()?"正在处理上一笔核验结果":"已暂停核验，返回后点击开始核验");}else if(startButton!=null)startButton.setText("开始核验");super.onPause();
     }
     @Override protected void onDestroy() {
+        cancelConnectionCheck();
         if(replacementDialog!=null)replacementDialog.dismiss();
         cancelPendingStart();
         dismissSessionDialog();

@@ -79,6 +79,7 @@ public class TerminalOnboardingTest {
         JSONObject bind(JSONObject candidate){calls.add("durable-session");return candidate;}
     }
     private final TerminalOnboardingTest context=this;
+    private long networkEpoch,endpointEpoch;
     private String configOrigin="https://fixture.invalid";
     private final Runner configWorker=new Runner();
     void savePlatformOrigin(String candidate){if(hasSession)throw new IllegalStateException("session changed");configOrigin=candidate;}

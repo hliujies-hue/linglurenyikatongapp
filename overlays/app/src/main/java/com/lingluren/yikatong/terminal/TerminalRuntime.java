@@ -78,7 +78,45 @@ public final class TerminalRuntime {
     }
     private String syncMode(){return appConfig.optString("syncMode","STANDARD");}
     public String deviceName(){String name=uiProfile.optString("deviceName");if(name.isEmpty())name=presence.deviceName();return name.isEmpty()?"设备名称待登记，请使用景区子账号登录":name;}
-    public void checkAppConfig(Done done){configWorker.execute(()->fetchAppConfig(done));}
+    // Cold start, entering diagnostics and a login tap can all need the same
+    // public configuration. Join an in-flight check only for the same address
+    // and network. Old results must not approve credentials on a new route.
+    private volatile long endpointEpoch;
+    private volatile ConfigCheck pendingConfig;
+    private final class ConfigCheck {
+        final long route=networkEpoch, address=endpointEpoch;
+        final String origin=configOrigin;
+        final java.util.ArrayList<Done> callbacks=new java.util.ArrayList<>();
+        boolean current(){
+            return pendingConfig==this&&route==networkEpoch&&address==endpointEpoch&&origin.equals(configOrigin);
+        }
+        void run(){
+            if(current())fetchAppConfig(this::finish);
+            else main.post(()->finish("连接已变化，请重试"));
+        }
+        void finish(String error){
+            synchronized(TerminalRuntime.this){
+                if(!current())error="连接已变化，请重试";
+                if(pendingConfig==this)pendingConfig=null;
+            }
+            Listener view=listener;
+            if(view!=null)view.communication(presence.status());
+            for(Done done:callbacks)done.done(error);
+        }
+    }
+    public synchronized void checkAppConfig(Done done){
+        if(configOrigin.isEmpty()){
+            if(done!=null)complete(done,"正在恢复平台连接，请稍后再试");
+            return;
+        }
+        ConfigCheck check=pendingConfig;
+        if(check==null||!check.current()){
+            check=new ConfigCheck();
+            pendingConfig=check;
+            if(done!=null)check.callbacks.add(done);
+            configWorker.execute(check::run);
+        }else if(done!=null)check.callbacks.add(done);
+    }
     // A candidate host gets a public request only. The UI commits the address after checking page ownership.
     void probePlatform(String origin,Stats done){
         final String candidate=TerminalEndpointPolicy.requestOrigin(origin);
@@ -100,12 +138,14 @@ public final class TerminalRuntime {
         acceptAppConfig(candidate,config,true);
     }
     private void fetchAppConfig(Done done){
+        long route=networkEpoch,address=endpointEpoch;
         String origin=configOrigin;if(origin.isEmpty()){if(done!=null)complete(done,"尚未设置平台地址");return;}
         try{
             if(configClient==null||!origin.equals(configClient.origin()))configClient=new PlatformClient(origin);
             configClient.rateProof(terminalRateProof(origin));
             JSONObject next=configClient.request("/api/terminal/app-config",null);
-            if(!next.has("revision"))throw new IllegalStateException("该地址未返回核验端配置，请核对平台 API 地址");
+            if(route!=networkEpoch||address!=endpointEpoch)throw new IllegalStateException("连接已变化，请重试");
+            if(next.optLong("revision",-1)<0)throw new IllegalStateException("该地址未返回核验端配置，请核对平台 API 地址");
             reportPlatformReachability(origin,"平台地址可访问");
             acceptAppConfig(origin,next,true);
             if(done!=null)complete(done,origin.equals(configOrigin)?null:"平台地址已变化，请重新检查");
@@ -113,7 +153,7 @@ public final class TerminalRuntime {
             String error=e instanceof PlatformClient.ApiException&&((PlatformClient.ApiException)e).status==404
                 ?"该地址没有核验端配置接口，请核对平台 API 地址"
                 :safe(e);
-            reportPlatformReachability(origin,"平台地址检查未通过："+error);
+            if(route==networkEpoch&&address==endpointEpoch)reportPlatformReachability(origin,"平台地址检查未通过："+error);
             if(done!=null)complete(done,origin.equals(configOrigin)?error:"平台地址已变化，请重新检查");
         }
     }
@@ -335,7 +375,7 @@ public final class TerminalRuntime {
             }
         });
         actor.scheduleWithFixedDelay(this::tick,1+jitter.nextInt(5),1,TimeUnit.SECONDS);
-        configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),java.util.concurrent.ThreadLocalRandom.current().nextInt(5,35),30,TimeUnit.SECONDS);
+        configWorker.scheduleWithFixedDelay(()->checkAppConfig(null),java.util.concurrent.ThreadLocalRandom.current().nextInt(5,35),30,TimeUnit.SECONDS);
     }
     private void restoreSession(){
         if(sessionRestoreBlock.isEmpty())return;
@@ -380,7 +420,9 @@ public final class TerminalRuntime {
         JSONObject current=session;
         if(current!=null)return TerminalEndpointPolicy.requestOrigin(current.optString("origin"));
         String configured=configOrigin;
-        return configured.isEmpty()?TerminalEndpointPolicy.requestOrigin(savedPlatformOrigin()):configured;
+        if(!configured.isEmpty())return configured;
+        try{return TerminalEndpointPolicy.requestOrigin(savedPlatformOrigin());}
+        catch(IllegalArgumentException invalid){return "";} // Let diagnostics repair the address, never pick a substitute host.
     }
     private String savedPlatformOrigin(){
         return context.getSharedPreferences("terminal_connection",Context.MODE_PRIVATE)
@@ -410,6 +452,7 @@ public final class TerminalRuntime {
     private synchronized void configureConnection(String normalized,Done checked){
         boolean changed=!normalized.equals(configOrigin);
         if(changed){
+            endpointEpoch++;
             configOrigin=normalized;
             platformReachability="正在检查平台地址";
             try{appConfig=new JSONObject(context.getSharedPreferences("terminal_app_config",Context.MODE_PRIVATE).getString(normalized,"{}"));}
@@ -492,13 +535,25 @@ public final class TerminalRuntime {
         return new TerminalLicensePacket.Reply(result.getString("state"),result.optString("number"),result.optString("envelope"),result.optString("checksum"));
     }
     public String communicationStatus(){return presence.status();}
+    boolean connectionChecking(){
+        return pendingConfig!=null||presence.checking();
+    }
+    boolean connectionHealthy(){
+        return platformReachable()&&presence.online();
+    }
     public void retryConnection(){
         if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}
+        if(configOrigin.isEmpty()){platformReachability="请检查平台连接地址";return;}
         checkAppConfig(null);
-        presence.retry();if(hasSession)retry();
+        if(presence.needsIdentity()){
+            try{presence.configure(configOrigin,fingerprint());}
+            catch(IllegalStateException unavailable){/* Retry on the next foreground check. */}
+        }else if(!presence.checking())presence.retry();
+        if(hasSession)retry();
     }
     public void diagnostics(Stats done){actor.execute(()->{try{
         JSONObject out=presence.diagnostics();
+        out.put("checking",connectionChecking()||retryQueued.get());
         out.put("platformReachability",platformReachability()).put("registration",presence.status());
         out.put("deviceName",deviceName()).put("appConfigRevision",appConfig.optLong("revision")).put("syncMode",syncMode()).put("appBlockedReason",appBlockedReason()).put("appVersion",TerminalProtocol.VERSION).put("authorized",authorized).put("hasSession",hasSession)
             .put("loginExpired",loginExpired).put("lastSyncError",lastSyncError).put("sdkReady",libraryReady()).put("modelFailed",libraryFailed()).put("loading",engine.loading())
@@ -543,8 +598,14 @@ public final class TerminalRuntime {
         networkEpoch++;
         networkIdentity=active;
         pauseCamera();
-        if(active==null)emit("网络已断开，核验已暂停；待确认记录保留");
-        else {emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");if(hasSession)retry();}
+        if(active==null){
+            platformReachability="网络已断开，等待自动重连";
+            emit("网络已断开，核验已暂停；待确认记录保留");
+        }else {
+            platformReachability="正在检查平台地址";
+            emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");
+            if(sessionRestoreBlock.isEmpty())retryConnection();
+        }
     }
     long startNetworkGeneration(){return networkIdentity==null?-1:networkEpoch;}
     public boolean ready(){return !restoringRecords&&libraryReady()&&canValidateRecognitionNetwork()&&networkIdentity!=null&&readyNetworkEpoch==networkEpoch&&!loginExpired&&appBlockedReason().isEmpty()&&TerminalSdkContract.canStart(ready,platformSynced,settingsOpen,pendingEvents,lastHeartbeat,SystemClock.elapsedRealtime());}
@@ -672,7 +733,7 @@ public final class TerminalRuntime {
         if(!restoring.isEmpty()){complete(done,restoring);return;}
         if(signingIn){complete(done,"正在登录，请等待当前结果");return;}
         if(session==null&&!platformReachable()){
-            complete(done,platformReachability()+"。请先在平台连接设置中保存并检查地址");
+            complete(done,"暂时连不上平台，请检查网络后再点登录");
             return;
         }
         signingIn=true;
@@ -1949,6 +2010,7 @@ public final class TerminalRuntime {
             complete(done,"请先完成原账号同步退出，再修改密码");return;
         }
         final String origin=platformOrigin();
+        if(origin.isEmpty()){complete(done,"请先检查平台连接地址");return;}
         signingIn=true;
         actor.execute(()->{
             String error;
