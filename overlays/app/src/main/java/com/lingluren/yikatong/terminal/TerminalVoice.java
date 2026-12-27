@@ -28,7 +28,7 @@ enum TerminalVoice {
     static final class Clip {
         final String file, words;
         private Clip(String name, String words) {
-            this.file = "voice/" + name + ".wav";
+            this.file = "voice/" + name + ".mp3";
             this.words = words;
         }
     }

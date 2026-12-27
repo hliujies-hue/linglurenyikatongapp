@@ -18,10 +18,17 @@ assert "runtime.voiceAllowed()" in activity and "localVoice()&&runtime.voiceAllo
 assert "if(voicePlayer.busy()&&!voiceEnabled())stopSpeech()" in activity
 assert "stopSpeech();" in activity[activity.index("protected void onPause()"):]
 assert "page==pageVersion&&voiceEnabled()&&session.equals(runtime.currentSessionId())" in activity
-for file in (assets / "voice").glob("*.wav"):
+voice = assets / "voice"
+masters = {p.stem for p in voice.glob("*.wav")}
+assert len(masters) == 20 and masters == {p.stem for p in voice.glob("*.mp3")}
+for file in voice.glob("*.wav"):
+    data = file.with_suffix(".mp3").read_bytes()
+    # MPEG-2 Layer III, 80 kbps, 24 kHz mono, unpadded 240-byte frames.
+    assert len(data) % 240 == 0 and all(data[i:i+3] == bytes.fromhex("fff394") and data[i+3] & 0xc0 == 0xc0 for i in range(0, len(data), 240)), file.name
     with wave.open(str(file), "rb") as sound:
         assert sound.getframerate() == 24000 and sound.getsampwidth() == 2 and sound.getnchannels() == 1
         assert 0.5 < sound.getnframes() / sound.getframerate() < 4.9
+        assert abs(len(data) / 10000 - sound.getnframes() / 24000) < 0.1, file.name
         pcm = array("h", sound.readframes(sound.getnframes()))
         if sys.byteorder != "little":
             pcm.byteswap()
@@ -139,7 +146,7 @@ public class VoiceTest implements TerminalPromptPlayer.Listener {
         check(keys.equals(new HashSet<>(Arrays.asList("pass","nextVisitor","repeat","interval","noMatch","liveness",
             "notOpened","notEffective","expired","quota","singlePoint","restricted","denied","network","sdk"))));
         for(String file:files)check(new File(assets,file).isFile());
-        check(files.size()==new File(assets,"voice").listFiles().length);
+        check(files.size()==new File(assets,"voice").listFiles((dir,name)->name.endsWith(".mp3")).length);
         for(String key:Arrays.asList("duplicate","review","reviewedPass","guidance","unknown","../pass"))
             check(TerminalVoice.decision(key,"正常通行",false)==null);
         MediaPlayer old=play(TerminalVoice.PASS);
@@ -170,7 +177,7 @@ public class VoiceTest implements TerminalPromptPlayer.Listener {
             old.done.accept(old);current.ready.accept(current);current.done.accept(current);idle();
         }
         check(success==5001);
-        System.out.println("PASS "+keys.size()+" categories, "+files.size()+" WAVs, mute, focus, late callbacks, timeout, missing asset, 5000 replacements");
+        System.out.println("PASS "+keys.size()+" categories, "+files.size()+" MP3s, mute, focus, late callbacks, timeout, missing asset, 5000 replacements");
     }
     public static void main(String[] args){new VoiceTest().exercise(new File(args[0]));}
 }

@@ -92,8 +92,42 @@ try {
  Add-Type -AssemblyName System.IO.Compression.FileSystem
  $zip = [System.IO.Compression.ZipFile]::OpenRead($apk)
  try {
-  $clips = @(Get-ChildItem -LiteralPath (Join-Path $root 'overlays/app/src/main/assets/voice') -Filter '*.wav' -File)
-  if(-not $clips.Count) { throw 'Missing offline voice assets' }
+  # Guard the installed SDK contract, even in a deferred build. Parse the
+  # supplied Demo's string literals so paths track the vendor model revision.
+  $required = @('license.ini','license_t509.ini','license_yijia.ini','terminal-device-20261023.webp','terminal-scenic-20261023.webp')
+  $global = [IO.File]::ReadAllText((Join-Path $work 'datalibrary/src/main/java/com/example/datalibrary/model/GlobalSet.java'))
+  $models = @{}
+  foreach($match in [regex]::Matches($global,'public\s+static\s+final\s+String\s+(\w+)\s*=\s*PATH\s*\+\s*([^;]+);')) {
+   $models[$match.Groups[1].Value] = $match.Groups[2].Value.Trim() -replace '"\s*\+\s*"','' -replace '"',''
+  }
+  $keys = @('DETECT_VIS_MODEL','ALIGN_RGB_MODEL','BLUR_MODEL','OCCLUSION_MODEL',
+   'LIVE_VIS_MODEL','LIVE_NIR_MODEL','LIVE_DEPTH_MODEL','LIVE_VIS_2DMASK_MODEL','LIVE_VIS_HAND_MODEL',
+   'LIVE_VIS_REFLECTION_MODEL','RECOGNIZE_IDPHOTO_MODEL','RECOGNIZE_VIS_MODEL','RECOGNIZE_NIR_MODEL',
+   'SAFETY_HAT','MOUTH_MASK','DARK_ENHANCE_MODEL')
+  $engine = [IO.File]::ReadAllText((Join-Path $work 'app/src/main/java/com/lingluren/yikatong/terminal/TerminalFaceEngine.java'))
+  foreach($match in [regex]::Matches($engine,'GlobalSet\.(\w+)')) { $keys += $match.Groups[1].Value }
+  foreach($key in ($keys | Sort-Object -Unique)) {
+   if(!$models[$key]) { throw "Unknown SDK model reference: $key" }
+   $required += $models[$key]
+  }
+  foreach($asset in $required) {
+   $entry = $zip.GetEntry('assets/' + $asset)
+   if(!$entry -or $entry.Length -le 0) { throw "Missing required asset: $asset" }
+  }
+  if($zip.Entries.FullName -match '^assets/merge\w+Assets/') { throw 'Duplicate merged assets in APK' }
+  $omitted = Get-Content -LiteralPath (Join-Path $root 'overlays/app/terminal-asset-exclusions.txt') -Encoding UTF8
+  foreach($asset in $omitted) {
+   if($asset -and !$asset.StartsWith('#') -and $zip.GetEntry('assets/' + $asset)) { throw "Unexpected demo or duplicate asset: $asset" }
+  }
+  if($zip.Entries.FullName -match '^assets/(voice/.*\.wav|terminal-(device|scenic)-20261023\.png)$') {
+   throw 'Original media packaged alongside compressed copies'
+  }
+  $masters = @(Get-ChildItem -LiteralPath (Join-Path $root 'overlays/app/src/main/assets/voice') -Filter '*.wav' -File)
+  foreach($master in $masters) {
+   if(!$zip.GetEntry('assets/voice/' + $master.BaseName + '.mp3')) { throw "Prompt missing: $($master.BaseName)" }
+  }
+  $clips = @(Get-ChildItem -LiteralPath (Join-Path $root 'overlays/app/src/main/assets/voice') -Filter '*.mp3' -File)
+  if($clips.Count -lt 20 -or $masters.Count -ne $clips.Count) { throw 'Missing offline voice assets' }
   foreach($clip in $clips) {
    $entry = $zip.GetEntry('assets/voice/' + $clip.Name)
    if(!$entry -or $entry.Length -ne $clip.Length -or $entry.CompressedLength -ne $entry.Length) {

@@ -1,0 +1,40 @@
+# The installed UI uses the two WebP files. Keep PNG and PCM masters out of the APK.
+terminal-scenic-20261023.png
+terminal-device-20261023.png
+terminal-landscape.png
+terminal-header-blue.png
+terminal-result-mint.png
+voice/denied.wav
+voice/expired.wav
+voice/intervalLong.wav
+voice/liveness.wav
+voice/network.wav
+voice/nextVisitor.wav
+voice/noMatch.wav
+voice/noMatchDefault.wav
+voice/notEffective.wav
+voice/notOpened.wav
+voice/pass.wav
+voice/passLong.wav
+voice/pointDefault.wav
+voice/preview.wav
+voice/quota.wav
+voice/quotaDefault.wav
+voice/repeat.wav
+voice/restricted.wav
+voice/sdk.wav
+voice/singlePoint.wav
+# Standalone Demo comparison images
+one.jpg
+two.jpg
+# Named Demo-only models. New SDK files are included unless individually reviewed.
+face-sdk-models/align/align_rgb-customized-pa-fast.model.float32-0.7.5.5
+face-sdk-models/attribute/attribute-customized-pa-mobile.model.float32-1.0.9.5
+face-sdk-models/best_image/best_image-mobilenet-pa-dcqe449_live_e51_relu_128.model.float32-1.0.3.1
+face-sdk-models/composite_graph/spoof.onnx.encrypted
+face-sdk-models/driver_monitor/driver_monitor_nir-customized-pa-DMS_anquandai_rgb_nir_detect.model.float32-1.0.2.2
+face-sdk-models/driver_monitor/driver_monitor_nir-customized-pa-DMS_rgb_nir_detect.model.float32-1.0.1.2
+face-sdk-models/eyes_close/eyes-customized-pa-DMS_eye_rgb_nir_detect.model.float32-1.0.4.2
+face-sdk-models/feature/feature_live-mnasnet-pa-RGBD_FaceID_5.model.int8-2.0.88.3
+face-sdk-models/gaze/gaze-customized-pa-mobile.model.float32-1.0.3.4
+face-sdk-models/mouth_close/mouth-customized-pa-DMS_mouth_rgb_nir_detect.model.float32-1.0.4.2

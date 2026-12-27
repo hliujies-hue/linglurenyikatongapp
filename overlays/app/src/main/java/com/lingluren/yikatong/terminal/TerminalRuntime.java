@@ -1944,6 +1944,20 @@ public final class TerminalRuntime {
     public void statistics(String from,String to,Stats done){
         readPlatform(done,(connection,id)->connection.statistics(from,to));
     }
+    public synchronized void changePassword(String user,String current,String next,Done done){
+        if(session!=null||hasSession||restoringRecords||!sessionRestoreBlock.isEmpty()||changingLicense||signingIn){
+            complete(done,"请先完成原账号同步退出，再修改密码");return;
+        }
+        final String origin=platformOrigin();
+        signingIn=true;
+        actor.execute(()->{
+            String error;
+            try{
+                error=TerminalPassword.change(origin,user,current,next);
+            }finally{signingIn=false;}
+            complete(done,error);
+        });
+    }
     private void failure(Throwable e){emit(safe(e));}
     private static String safe(Throwable e){String m=e.getMessage();return m==null||m.length()>180?"设备操作失败，请检查连接和算法状态":TerminalMessages.friendly(m);}
     private void complete(Done done,String error){main.post(()->done.done(error));}

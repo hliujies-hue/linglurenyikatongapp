@@ -141,11 +141,8 @@ public final class TerminalFaceEngine {
             image=new BDFaceImageInstance(bitmap);FaceInfo[] faces=detect(image);
             if(faces==null||faces.length==0)throw new PhotoRejectedException("照片未检测到人脸，请更换清晰正面照");
             if(faces.length!=1)throw new PhotoRejectedException("照片检测到多张人脸，请只保留本人");
-            FaceInfo face=faces[0];BaseConfig limits=SingleBaseConfig.getBaseConfig();
-            if(Math.abs(face.yaw)>limits.getGesture()||Math.abs(face.roll)>limits.getGesture()||Math.abs(face.pitch)>limits.getGesture())throw new PhotoRejectedException("人脸角度过大，请更换正面照");
-            if(face.bluriness>limits.getBlur())throw new PhotoRejectedException("人脸照片模糊，请重新拍摄");
-            if(face.illum<limits.getIllumination())throw new PhotoRejectedException("人脸光照不足，请更换明亮照片");
-            if(!quality(face))throw new PhotoRejectedException("人脸存在遮挡或质量检测未通过，请露出完整五官");
+            String rejection=TerminalPhotoQuality.rejection(faces[0],SingleBaseConfig.getBaseConfig());
+            if(rejection!=null)throw new PhotoRejectedException(rejection);
             saveTemplate(store,user,hash,feature(image,faces[0]));
         }finally{if(image!=null)image.destory();bitmap.recycle();}
     }

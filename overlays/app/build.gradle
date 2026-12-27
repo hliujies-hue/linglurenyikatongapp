@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner "com.lingluren.yikatong.terminal.TerminalScaleRunner"
         minSdkVersion 21
         targetSdkVersion 33
-        versionCode 210
-        versionName "0.7.91-voice"
+        versionCode 211
+        versionName "0.7.92-slim"
 
         ndk {
             moduleName "facesdk"
@@ -24,8 +24,15 @@ android {
         }
         multiDexEnabled false
     }
-    // AssetManager.openFd reads the bundled prompts directly from the APK.
-    aaptOptions { noCompress 'wav' }
+    // Filter at merge time. A post-merge transform in AGP 7.3 can leave
+    // its input directory nested in the output on an incremental build.
+    def skippedAssets = file('terminal-asset-exclusions.txt').readLines('UTF-8')
+            .findAll { it && !it.startsWith('#') }
+    androidResources {
+        noCompress 'mp3'
+        // AAPT matches file names, so use the exact names of the reviewed assets.
+        ignoreAssetsPatterns.addAll(skippedAssets.collect { it.tokenize('/').last() })
+    }
     packagingOptions {
         pickFirst 'lib/arm64-v8a/libc++_shared.so'
         pickFirst 'lib/armeabi-v7a/libc++_shared.so'
@@ -93,4 +100,3 @@ gradle.taskGraph.whenReady { graph ->
   throw new GradleException('Release signing.properties missing; do not use Demo sample signing.')
  }
 }
-

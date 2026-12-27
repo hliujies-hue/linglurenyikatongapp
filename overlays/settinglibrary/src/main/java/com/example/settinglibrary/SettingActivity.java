@@ -73,7 +73,7 @@ public class SettingActivity extends Activity {
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(0xfff5f6f8);
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(16),dp(20),dp(16),dp(24));scroll.addView(root);setContentView(scroll);
         TextView title=text("本机算法设置",24,INK);title.setTypeface(null,Typeface.BOLD);root.addView(title);
-        TextView explanation=text("只显示本核验端实际使用的参数。质量检测与RGB活体始终开启；红外、深度、模型切换及镜像等未接入项不提供编辑入口。参数影响本机人员照片质量检查与现场识别，保存后返回首页手动开始核验。",14,MUTED);explanation.setPadding(0,dp(12),0,dp(16));root.addView(explanation);
+        TextView explanation=text("质量检测和 RGB 活体始终开启。现场核验按本页参数执行。使用出厂质量参数时，上传的清晰正脸照可容许一项轻微偏差（歪头、光线稍暗或单处脸颊、下巴边缘遮挡）。更改角度、模糊、光照或遮挡参数后，录入也按设定值执行。保存后请返回首页手动开始核验。",14,MUTED);explanation.setPadding(0,dp(12),0,dp(16));root.addView(explanation);
         status=text("正在读取本机配置…",14,MUTED);status.setPadding(0,0,0,dp(16));root.addView(status);
         try{
             if(!ConfigUtils.isConfigExit(getApplicationContext())||!Boolean.TRUE.equals(ConfigUtils.initConfig(getApplicationContext())))throw new IllegalStateException("本机算法配置文件缺失或内容无法读取");

@@ -464,7 +464,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         GradientDrawable shape = new GradientDrawable(); shape.setColor(color); shape.setCornerRadius(dp(16));
         if(border != 0) shape.setStroke(dp(1),border); return shape;
     }
-    private android.graphics.drawable.Drawable artwork(){return artwork("terminal-scenic-20261023.png");}
+    private android.graphics.drawable.Drawable artwork(){return artwork("terminal-scenic-20261023.webp");}
     private android.graphics.drawable.Drawable artwork(String name){
         try{android.graphics.Bitmap bmp=artworkCache.get(name);if(bmp==null)try(java.io.InputStream in=getAssets().open(name)){android.graphics.BitmapFactory.Options opt=new android.graphics.BitmapFactory.Options();opt.inSampleSize=2;bmp=android.graphics.BitmapFactory.decodeStream(in,null,opt);artworkCache.put(name,bmp);}return new TerminalLandscapeDrawable(bmp,loginHeader);}catch(Exception e){return new TerminalHeaderDrawable();}
     }
@@ -507,7 +507,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         String icon=exit?"logout":title.contains("权限")||title.contains("相机")?"scan":title.contains("算法")?"sdk":
             (title.contains("管理员")||title.contains("运维"))?"lock":title.contains("同步")?"upload":title.contains("语音")?"voice":
             title.contains("版本")||title.contains("重新验证")?"retry":title.contains("备份")||title.contains("记录")?"record":
-            title.contains("统计")?"chart":title.contains("地址")?"settings":title.contains("检查设备连接")?"link":
+            title.contains("统计")?"chart":title.contains("地址")?"settings":
             title.contains("连接")?"wifi":title.contains("卸载")?"alert":"settings";
         LinearLayout link=new LinearLayout(this);link.setGravity(android.view.Gravity.CENTER_VERTICAL);link.setPadding(0,dp(16),0,dp(16));
         link.addView(new TerminalIconView(this,icon,exit?0xffb62436:BLUE),new LinearLayout.LayoutParams(dp(22),dp(22)));
@@ -525,7 +525,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         line.addView(field,new LinearLayout.LayoutParams(stack?-1:0,-2,stack?0:1));box.addView(line);
         return field;
     }
-    private void defaultDeviceImage(ImageView device){try(java.io.InputStream in=getAssets().open("terminal-device-20261023.png")){android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inSampleSize=8;device.setImageBitmap(android.graphics.BitmapFactory.decodeStream(in,null,options));}catch(Exception ignored){device.setImageDrawable(new TerminalMarkDrawable());}}
+    private void defaultDeviceImage(ImageView device){try(java.io.InputStream in=getAssets().open("terminal-device-20261023.webp")){android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inSampleSize=8;device.setImageBitmap(android.graphics.BitmapFactory.decodeStream(in,null,options));}catch(Exception ignored){device.setImageDrawable(new TerminalMarkDrawable());}}
     private LinearLayout deviceSummary(LinearLayout root,boolean details){
         LinearLayout card=card(root),line=new LinearLayout(this);line.setGravity(android.view.Gravity.TOP);ImageView device=new ImageView(this);device.setScaleType(ImageView.ScaleType.FIT_CENTER);device.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);brandDevice=device;defaultDeviceImage(device);requestBrandImage(deviceSlot,runtime.appConfig().optString("deviceImageUrl"));device.setBackground(background(0xfff0f3f8,0));line.addView(device,new LinearLayout.LayoutParams(dp(details?64:46),dp(details?80:54)));
         LinearLayout copy=new LinearLayout(this);copy.setOrientation(LinearLayout.VERTICAL);copy.setPadding(dp(14),0,0,0);
@@ -690,7 +690,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         voiceRows.clear();
         refreshPermissions=null;
         previewGuide=null;connectionState=null;registrationState=null;retryReceipt=null;loginRestoreMessage="";
-        boolean login="景区工作人员登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
+        boolean login="登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
         if(home||login||"设备维护".equals(title)||"核验记录".equals(title))operationsSession="";
         // A tap queued on a previous tab can race the release notification.
         // Keep its owner until we actually rebuild the login page.
@@ -714,7 +714,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         banner.setGravity(android.view.Gravity.CENTER_VERTICAL);
         banner.setPadding(dp(login?30:16),dp(login?16:8),dp(16),dp(branded?20:8));
         banner.setBackgroundColor(branded?Color.TRANSPARENT:Color.WHITE);
-        banner.setMinimumHeight(dp(login?174:home?88:56));
+        int headerHeight=dp(login?148:home?88:56);
+        banner.setMinimumHeight(headerHeight);
         outer.addView(banner,new LinearLayout.LayoutParams(-1,-2));
         if(login){brandIcon=new ImageView(this);brandIcon.setImageDrawable(new TerminalMarkDrawable());brandIcon.setContentDescription("核验端应用图标");brandIcon.setBackground(background(Color.WHITE,0));brandIcon.setClipToOutline(true);LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(64),dp(64));iconLp.bottomMargin=dp(12);banner.addView(brandIcon,iconLp);}
         LinearLayout top=new LinearLayout(this);top.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -723,7 +724,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if("使用前设置".equals(title))top.addView(new android.view.View(this),0,new LinearLayout.LayoutParams(dp(48),1));
         if(home)top.addView(new TerminalIconView(this,"scan",Color.WHITE),new LinearLayout.LayoutParams(dp(26),dp(26)));
         if(!home&&!login&&!"设备维护".equals(title))top.addView(new android.view.View(this),new LinearLayout.LayoutParams(dp(48),1));banner.addView(top,new LinearLayout.LayoutParams(-1,-2));
-        if(home||login){TextView subtitle=text(login?"景区工作人员登录":scenicTitle(),login?16:15,login?0xff526581:Color.WHITE);if(home)brandSubtitle=subtitle;subtitle.setPadding(0,dp(5),0,0);banner.addView(subtitle);}
+        if(home){TextView subtitle=text(scenicTitle(),15,Color.WHITE);brandSubtitle=subtitle;subtitle.setPadding(0,dp(5),0,0);banner.addView(subtitle);}
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(16),0,dp(16),dp(16));LinearLayout.LayoutParams content=new LinearLayout.LayoutParams(-1,-2);content.topMargin=dp(branded?-8:12);outer.addView(root,content);
         communication=text(runtime.communicationStatus(),12,MUTED);communication.setPadding(dp(4),0,0,dp(6));root.addView(communication);communication.setVisibility(android.view.View.GONE);
         appNotice=text("",15,0xff923800);
@@ -767,7 +768,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             brandBanner=backdrop;
             banner.setOnClickListener(v->retryBrandImages());
         }
-        frame.addView(backdrop,new FrameLayout.LayoutParams(-1,dp(login?174:home?88:56)));
+        frame.addView(backdrop,new FrameLayout.LayoutParams(-1,headerHeight));
         frame.addView(shell,new FrameLayout.LayoutParams(-1,-1));
         final int[] headerInset={0};
         banner.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
@@ -1314,20 +1315,30 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         showAccount();
         return true;
     }
-    private void showLogin(){
+    private void showLogin(){showLogin("",false);}
+    private void showLogin(String suggestedUser,boolean changed){
         setupLocked=false;
-        LinearLayout root=page("景区工作人员登录");loginPage=true;deviceSummary(root,false);int version=pageVersion;
+        LinearLayout root=page("登录");
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        loginPage=true;deviceSummary(root,false);int version=pageVersion;
         String restoring=runtime.sessionRestoreBlock();
         loginRestoreMessage=restoring;
         status.setText(!restoring.isEmpty()?restoring:runtime.signingIn()?"正在验证景区账号，请稍候":"");
         LinearLayout form=card(root);
         EditText user=new EditText(this);styleInput(user,"请输入工作人员账号");addInputLabel(form,"person","工作人员账号",user);form.addView(user);
-        EditText password=new EditText(this);styleInput(password,"请输入密码");addInputLabel(form,"lock","登录密码",password);password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setPadding(dp(14),dp(12),dp(72),dp(12));FrameLayout passwordBox=new FrameLayout(this);LinearLayout.LayoutParams passwordLp=new LinearLayout.LayoutParams(-1,-2);passwordBox.setMinimumHeight(dp(52));passwordLp.bottomMargin=dp(14);form.addView(passwordBox,passwordLp);passwordBox.addView(password,new FrameLayout.LayoutParams(-1,-2));TextView visible=text("显示",15,BLUE);visible.setGravity(android.view.Gravity.CENTER);describeAction(visible,"显示密码");visible.setBackground(interactiveBackground(Color.TRANSPARENT,0,0xffeef4fd,BLUE));passwordBox.addView(visible,new FrameLayout.LayoutParams(dp(68),-1,android.view.Gravity.RIGHT));visible.setOnClickListener(v->{boolean hidden=password.getTransformationMethod()!=null;password.setTransformationMethod(hidden?null:PasswordTransformationMethod.getInstance());visible.setText(hidden?"隐藏":"显示");visible.setContentDescription(hidden?"隐藏密码":"显示密码");password.setSelection(password.length());});
+        PasswordInput entry=new PasswordInput(form,"登录密码","请输入密码",true);
+        EditText password=entry.field;
         user.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         user.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
-        password.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        user.setText(suggestedUser);user.setSelection(user.length());
+        if(changed){status.setTextColor(SUCCESS);status.setText("密码已修改，请用新密码登录");}
         root.removeView(status);form.addView(status,new LinearLayout.LayoutParams(-1,-2));
         Button login=action(form,"登录",()->{},true);loginButton=login;login.setEnabled(loginAllowed());
+        Button modify=action(form,"修改密码",()->{
+            if(!loginAllowed()||runtime.hasSession()){status.setTextColor(ALERT);status.setText("请先完成原账号同步退出，再修改密码");return;}
+            password.setText("");
+            showChangePassword(user.getText().toString().trim());
+        },false);
         password.setOnEditorActionListener((field,id,event)->{
             if(id!=android.view.inputmethod.EditorInfo.IME_ACTION_DONE)return false;
             if(login.isEnabled())login.performClick();return true;
@@ -1342,13 +1353,13 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 status.setText(prompt);missing.requestFocus();return;
             }
             loginSubmitted=true;login.setEnabled(false);login.setText("正在登录…");status.setText("");
-            user.setEnabled(false);password.setEnabled(false);visible.setEnabled(false);
+            user.setEnabled(false);entry.enable(false);modify.setEnabled(false);
             runtime.login(runtime.platformOrigin(),name,secret,error->{
                 if(destroyed||version!=pageVersion)return;
                 loginSubmitted=false;
                 if(error!=null){
                     login.setEnabled(loginAllowed());login.setText("登录");
-                    user.setEnabled(true);password.setEnabled(true);visible.setEnabled(true);
+                    user.setEnabled(true);entry.enable(true);modify.setEnabled(true);
                     status.setTextColor(ALERT);status.setText(TerminalMessages.recoveryGuidance(error));
                     if(runtime.platformReachable())password.requestFocus();
                     return;
@@ -1356,11 +1367,86 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                 password.setText("");if(runtime.hasSession())showAccount();else showLogin();
             });
         });
-        LinearLayout options=card(root);
-        menu(options,"检查设备连接",this::showDiagnostics);
-        menu(options,"修改连接地址",this::showDiagnostics);
-        
         if(restoring.isEmpty()&&runtime.hasSession()){status.setText("原会话尚未退出，只能重新验证原账号");action(root,"返回原账号同步",this::showAccount,false);}
+    }
+    private final class PasswordInput {
+        final EditText field=new EditText(TerminalEntryActivity.this);
+        final TextView toggle=text("显示",15,BLUE);
+        PasswordInput(LinearLayout form,String label,String hint,boolean last){
+            styleInput(field,hint);
+            field.setSaveEnabled(false);
+            if(Build.VERSION.SDK_INT>=26)field.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
+            field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            field.setImeOptions(last?android.view.inputmethod.EditorInfo.IME_ACTION_DONE:android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
+            field.setPadding(dp(14),dp(12),dp(72),dp(12));
+            addInputLabel(form,"lock",label,field);
+            FrameLayout box=new FrameLayout(TerminalEntryActivity.this);
+            box.setMinimumHeight(dp(52));
+            LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(-1,-2);
+            layout.bottomMargin=dp(14);
+            form.addView(box,layout);
+            box.addView(field,new FrameLayout.LayoutParams(-1,-2));
+            toggle.setGravity(Gravity.CENTER);
+            describeAction(toggle,"显示"+label);
+            toggle.setBackground(interactiveBackground(Color.TRANSPARENT,0,0xffeef4fd,BLUE));
+            box.addView(toggle,new FrameLayout.LayoutParams(dp(68),-1,Gravity.RIGHT));
+            toggle.setOnClickListener(v->{
+                boolean hidden=field.getTransformationMethod()!=null;
+                field.setTransformationMethod(hidden?null:PasswordTransformationMethod.getInstance());
+                toggle.setText(hidden?"隐藏":"显示");
+                toggle.setContentDescription((hidden?"隐藏":"显示")+label);
+                field.setSelection(field.length());
+            });
+        }
+        void enable(boolean enabled){field.setEnabled(enabled);toggle.setEnabled(enabled);}
+    }
+    private void showChangePassword(String account){
+        LinearLayout root=page("修改密码",false);
+        final int version=pageVersion;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        LinearLayout form=card(root);
+        EditText user=new EditText(this);
+        styleInput(user,"请输入工作人员账号");
+        user.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        user.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
+        user.setText(account);user.setSelection(user.length());
+        addInputLabel(form,"person","工作人员账号",user);form.addView(user);
+        PasswordInput current=new PasswordInput(form,"原密码","请输入原密码",false);
+        PasswordInput next=new PasswordInput(form,"新密码","请输入 6 至 20 个字符",false);
+        PasswordInput repeat=new PasswordInput(form,"确认新密码","请再次输入新密码",true);
+        TextView note=text("修改后，使用此账号的设备需要用新密码重新验证。忘记原密码请联系管理员重置。",15,MUTED);
+        note.setPadding(0,0,0,dp(10));form.addView(note);
+        root.removeView(status);form.addView(status);
+        Button submit=action(form,"确认修改",()->{},true);
+        pageBack=()->{
+            if(!submit.isEnabled()){status.setText("正在修改密码，请稍候");return;}
+            showLogin(user.getText().toString().trim(),false);
+        };
+        submit.setOnClickListener(v->{
+            if(!submit.isEnabled()||version!=pageVersion)return;
+            String name=user.getText().toString().trim();
+            String old=current.field.getText().toString(),fresh=next.field.getText().toString();
+            String invalid=TerminalPassword.validate(name,old,fresh,repeat.field.getText().toString());
+            status.setTextColor(ALERT);
+            if(invalid!=null){status.setText(invalid);return;}
+            status.setText("");submit.setEnabled(false);submit.setText("正在修改…");
+            user.setEnabled(false);current.enable(false);next.enable(false);repeat.enable(false);
+            runtime.changePassword(name,old,fresh,error->{
+                if(destroyed||version!=pageVersion)return;
+                if(error!=null){
+                    submit.setEnabled(true);submit.setText("确认修改");
+                    user.setEnabled(true);current.enable(true);next.enable(true);repeat.enable(true);
+                    status.setText(error);return;
+                }
+                current.field.setText("");next.field.setText("");repeat.field.setText("");
+                showLogin(name,true);
+            });
+        });
+        repeat.field.setOnEditorActionListener((field,id,event)->{
+            if(id!=android.view.inputmethod.EditorInfo.IME_ACTION_DONE)return false;
+            if(submit.isEnabled())submit.performClick();
+            return true;
+        });
     }
     private void showAccount(){
         if(!runtime.hasSession()){showLogin();return;}
