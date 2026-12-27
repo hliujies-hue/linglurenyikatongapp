@@ -7,12 +7,17 @@ source = (Path(__file__).resolve().parents[1] / (
     "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalEntryActivity.java"
 )).read_text(encoding="utf-8")
 methods = source[source.index("    private boolean beginUpdateCheck()"):source.index("    private TerminalCamera camera;")]
-assert "foreground=false;cancelUpdateCheck();" in source
+pause = source[source.index("protected void onPause()"):source.index("protected void onDestroy()")]
+resume = source[source.index("protected void onResume()"):source.index("protected void onPause()")]
+assert pause.index("foreground=false;") < pause.index("appUpdater.pause()") < pause.index("cancelUpdateCheck();")
+assert resume.index("foreground=true;") < resume.index("appUpdater.resume()")
+assert "appUpdater.sessionChanged()" in source
 harness = r'''
 public class TerminalUpdatePromptTest {
     boolean checkingUpdate,foreground=true,destroyed;
     String promptedUpdate="";
     int pageVersion,dialogs,updateCheckRequest,updateCheckPage;
+    android.app.AlertDialog.Builder.Callback positive;
     TerminalAppUpdater appUpdater;
     final Runtime runtime=new Runtime();
     int dialogTheme(){return 0;}
@@ -30,6 +35,8 @@ public class TerminalUpdatePromptTest {
         void checkAppConfig(java.util.function.Consumer<String> callback){checks++;networkResponse=callback;}
         JSONObject appConfig(){return new JSONObject(version);}
         String requiredUpdateVersion(){return required;}
+        String session="session";
+        String currentSessionId(){return session;}
         String apkRateProof(Object url){return "";}
     }
     static class TerminalProtocol {static final String VERSION="0.7.45";}
@@ -38,10 +45,11 @@ public class TerminalUpdatePromptTest {
     static class TerminalAppUpdater {
         CacheCallback pending;
         int reads;
-        TerminalAppUpdater(Object activity,java.util.function.Supplier<JSONObject> config,java.util.function.Function<Object,String> proof){}
+        TerminalAppUpdater(Object activity,java.util.function.Supplier<JSONObject> config,java.util.function.Function<Object,String> proof,java.util.function.Supplier<String> session){}
         static String releaseKey(JSONObject c){return c.optString("latestVersion");}
         void inspectDownloaded(JSONObject config,CacheCallback callback){pending=callback;reads++;}
-        void installReady(){}
+        int installations;
+        void installReady(){installations++;}
         void start(JSONObject c){}
     }
     static class android {
@@ -59,7 +67,7 @@ public class TerminalUpdatePromptTest {
                     Builder(android.view.ContextThemeWrapper wrapper){owner=wrapper.owner;}
                     Builder setTitle(String title){return this;}
                     Builder setMessage(String body){return this;}
-                    Builder setPositiveButton(String text,Callback cb){return this;}
+                    Builder setPositiveButton(String text,Callback cb){owner.positive=cb;return this;}
                     Builder setNegativeButton(String text,Callback cb){return this;}
                     void show(){owner.dialogs++;}
                 }
@@ -132,6 +140,14 @@ public class TerminalUpdatePromptTest {
         t.runtime.networkResponse.accept(null);
         t.appUpdater.pending.done(false);
         check(t.dialogs==5&&!t.checkingUpdate,"latest retry did not show the current update dialog");
+        t.showAppUpdate();t.appUpdater.pending.done(true);
+        t.runtime.session="other";t.positive.action(null,0);
+        check(t.appUpdater.installations==0,"old account dialog could install");
+        t.showAppUpdate();t.appUpdater.pending.done(true);
+        t.pageVersion++;t.positive.action(null,0);
+        check(t.appUpdater.installations==0,"previous page dialog could install");
+        t.showAppUpdate();t.appUpdater.pending.done(true);t.positive.action(null,0);
+        check(t.appUpdater.installations==1,"current page cannot install");
         System.out.println("PASS: current update dialog survives release changes, and stale network/cache responses are fenced across navigation and resume");
     }
 }

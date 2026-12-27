@@ -18,7 +18,12 @@ public final class TerminalApplication extends Application implements Applicatio
  private static boolean allowed(){return until>SystemClock.elapsedRealtime();}
  private boolean protectedScreen(Activity a){return a.getClass().getName().startsWith("com.example.settinglibrary.");}
  private boolean terminalSettings(Activity a){return "com.example.settinglibrary.SettingActivity".equals(a.getClass().getName());}
- @Override public void onCreate(){super.onCreate();registerActivityLifecycleCallbacks(this);}
+ @Override public void onCreate(){
+  super.onCreate();
+  // A system restart of the sync service may precede the first Activity.
+  com.baidu.idl.main.facesdk.utils.PreferencesUtil.initPrefs(this);
+  registerActivityLifecycleCallbacks(this);
+ }
  public void onActivityCreated(Activity a,Bundle b){if(protectedScreen(a)){settings.add(a);if(!allowed()||!terminalSettings(a))a.finish();}}
  public void onActivityStarted(Activity a){started++;}
  public void onActivityResumed(Activity a){if(protectedScreen(a)){if(!allowed()||!terminalSettings(a)){a.finish();return;}main.postDelayed(()->{if(!allowed())for(Activity screen:new HashSet<>(settings))screen.finish();},Math.max(1,until-SystemClock.elapsedRealtime()));}}

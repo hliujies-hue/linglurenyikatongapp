@@ -170,6 +170,8 @@ public class PhotoRejectionTest {
  Gate gate=new Gate();
  Store store=new Store();PlatformClient client=new PlatformClient();Algorithms algorithms=new Algorithms();TerminalFaceEngine engine=new TerminalFaceEngine();
  JSONObject session=new JSONObject().put("origin","https://one.test");boolean ready=true,pendingPeople=true;long lastPersonnelAckMs,pausedSyncProbeAt;String lastPhotoIssue;
+ long lastPeopleConfirmedAt,deferredProbeAt;
+ boolean emptyCleanupPage;
  final JSONObject uiProfile=new JSONObject();
  final Random jitter=new Random(42);
  final ExecutorService actor=Executors.newSingleThreadExecutor(),personnel=Executors.newSingleThreadExecutor();
@@ -355,6 +357,20 @@ public class PhotoRejectionTest {
   check(r.pendingPeople&&!r.syncWorkDue(2000)&&r.syncWorkDue(15000),"paused work wakes too quickly or lost backlog");
   r.mode="STANDARD";check(r.syncWorkDue(3000),"resuming must not wait for paused deadline");
   r.mode="PAUSE_NEW";r.session.put("state","DRAINING");check(r.syncWorkDue(3000),"drain must bypass paused deadline");
+  r=new PhotoRejectionTest();r.session.put("state","ACTIVE");r.uiProfile.put("deferredSync",true);r.set();
+  long probe=SystemClock.elapsedRealtime();
+  r.syncPeopleBatch(false);
+  check(r.pendingPeople&&!r.syncWorkDue(probe+999)&&r.syncWorkDue(probe+1000),
+    "an empty page of shared hints must neither spin nor sleep until an idle heartbeat");
+  r.mode="LOW_BANDWIDTH";r.syncPeopleBatch(false);
+  check(!r.syncWorkDue(probe+1999)&&r.syncWorkDue(probe+2250),"empty hints bypassed low-bandwidth pacing");
+  r.mode="STANDARD";
+  r.uiProfile.put("deferredSync",false);r.syncPeopleBatch(false);
+  check(!r.pendingPeople&&!r.syncWorkDue(probe+20000),"caught-up shared feed kept polling");
+  r.syncPeopleBatch(true);
+  check(r.emptyCleanupPage,"empty cleanup did not signal manual-review backoff");
+  r.set(task(1,"","delete","DELETE"));r.syncPeopleBatch(true);
+  check(!r.emptyCleanupPage,"a real revocation kept the empty-page backoff");
   r=new PhotoRejectionTest();r.set(task(1,"v1","photo","UPSERT"),task(2,"","delete","DELETE").put("userId",8L));
   r.syncPeopleBatch(true);
   check(r.client.downloads==0&&r.client.lastAcks.length()==1&&r.client.lastAcks.getJSONObject(0).getLong("taskId")==2,

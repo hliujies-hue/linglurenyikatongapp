@@ -91,7 +91,7 @@ class PolicyDeliveryTest {
     boolean scanning;
     void pauseCamera(){pauses++;scanning=false;}
     void retry(){retries++;}
-    long pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt;
+    long pendingEvents,lastSyncRequestMs,lastHeartbeat,lastHeartbeatWall,networkEpoch,readyNetworkEpoch,pausedSyncProbeAt,deferredProbeAt;
     TerminalPlatformClock platformClock;
     String overview="",lastStatus="";
     boolean hasCurrentNetwork(long epoch){return true;}
@@ -151,8 +151,8 @@ class PolicyDeliveryTest {
         r.heartbeat(true);
         if(!r.requiredUpdateVersion().isEmpty()||r.appConfig.optLong("revision")!=3||r.retries!=1)
             throw new AssertionError("stale heartbeat policy replaced the current public revision");
-        r.pausedSyncProbeAt=15000;r.client.deletes=1;r.heartbeat(true);
-        if(r.pausedSyncProbeAt!=0)throw new AssertionError("new revocation did not wake paused sync");
+        r.pausedSyncProbeAt=15000;r.deferredProbeAt=2000;r.client.deletes=1;r.heartbeat(true);
+        if(r.pausedSyncProbeAt!=0||r.deferredProbeAt!=0)throw new AssertionError("new revocation did not wake paused or deferred sync");
         r.pausedSyncProbeAt=15000;r.heartbeat(true);
         if(r.pausedSyncProbeAt!=15000)throw new AssertionError("unchanged backlog woke paused sync again");
         r.client.receipts=1;r.heartbeat(true);

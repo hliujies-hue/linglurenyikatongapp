@@ -246,6 +246,8 @@ public class ReceiptRecoveryTest {
     boolean hasSession=true,scanning,ready,changingLicense,signingIn,authorized,settingsOpen,loginExpired,platformSynced,rosterReady,pendingPeople,modelFailed,restoreContinuationQueued;
     String sessionRestoreBlock="";
     long pendingEvents,eventRevision,lastHeartbeat,lastHeartbeatWall,nextTick,nextDrainReleaseProbe,pausedSyncProbeAt,uploadCursor;
+    long deferredProbeAt;
+    boolean emptyCleanupPage,mockEmptyCleanup;
     String uploadSessionId="";
     int syncFailures,prepareCalls,personnelFailures;
     boolean personnelInFlight,matchPending,newPhoto;
@@ -293,7 +295,7 @@ public class ReceiptRecoveryTest {
         session.put("resetDone",true);
         return true;
     }
-    void syncPeople(boolean cleanupOnly){if(cleanupOnly)cleanupPages++;else startedPages++;}
+    void syncPeople(boolean cleanupOnly){if(cleanupOnly){cleanupPages++;emptyCleanupPage=mockEmptyCleanup;}else startedPages++;}
     __METHODS__
     static void check(boolean good,String message){if(!good)throw new AssertionError(message);}
     static void mergingWhileOnline(boolean failedRead)throws Exception {
@@ -385,9 +387,12 @@ public class ReceiptRecoveryTest {
         restarted.tick();
         check(restarted.hasSession&&restarted.hasReview()&&client.releaseCalls==0&&restarted.lastStatus.contains("核对"),
             "draining exit released a recovered PASS without review");
-        restarted.authorized=true;restarted.settingsOpen=false;
+        restarted.authorized=true;restarted.settingsOpen=false;restarted.mockEmptyCleanup=true;
         restarted.nextTick=0;restarted.tick();
         check(restarted.cleanupPages==1&&client.releaseCalls==0,"review blocked cleanups or enabled release");
+        check(restarted.nextTick==SystemClock.elapsedRealtime()+5000,"empty cleanups spun while waiting for manual review");
+        restarted.tick();
+        check(restarted.cleanupPages==1&&client.releaseCalls==0,"review backoff ignored");
         restarted.finishReview("original-event",error->check(error==null,"review failed"));
         restarted.actor.submit(()->{}).get();
         check(!restarted.hasSession&&client.releaseCalls==1&&restarted.prepareCalls==1,"reviewed original session failed to exit without staff login/SDK");
@@ -655,6 +660,22 @@ public class ReceiptRecoveryTest {
         store.failCleanup=false;maintenance.nextTick=0;maintenance.tick();
         check(maintenance.ready&&maintenance.heartbeatCalls==2&&maintenance.lastSyncError.isEmpty(),"maintenance warning should clear after successful retention pass");
         maintenance.actor.shutdownNow();
+
+        store=new Store();store.confirmed=true;
+        ReceiptRecoveryTest sleepy=new ReceiptRecoveryTest(new PlatformClient(),store);
+        sleepy.authorized=sleepy.ready=sleepy.platformSynced=sleepy.rosterReady=sleepy.pendingPeople=true;
+        sleepy.mockHealthyHeartbeat=true;sleepy.session.put("resetDone",true);
+        sleepy.lastHeartbeat=SystemClock.now;
+        try{
+            sleepy.deferredProbeAt=SystemClock.now+600;
+            sleepy.tick();
+            check(sleepy.startedPages==0&&sleepy.nextTick==sleepy.deferredProbeAt,"lost deferred feed deadline");
+            // A cached positive ready flag survives sleep, its heartbeat does not.
+            SystemClock.now+=31000;sleepy.exitCommand=true;
+            check(sleepy.ready&&!sleepy.ready(),"fixture did not expire heartbeat");
+            sleepy.tick();
+            check(sleepy.exitingSession()&&sleepy.startedPages==0,"first wake-up pull preceded the exit heartbeat");
+        }finally{sleepy.actor.shutdownNow();SystemClock.now-=31000;}
 
         store=new Store();store.confirmed=true;
         ReceiptRecoveryTest scanner=new ReceiptRecoveryTest(new PlatformClient(),store);

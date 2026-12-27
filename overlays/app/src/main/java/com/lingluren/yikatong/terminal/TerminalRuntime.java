@@ -219,6 +219,8 @@ public final class TerminalRuntime {
     private boolean modelFailed,restoreContinuationQueued;
     private boolean pendingPeople=true;
     private long pausedSyncProbeAt;
+    private long deferredProbeAt;
+    private boolean emptyCleanupPage;
     private String uploadSessionId="";
     private long uploadCursor;
     private long nextTick;
@@ -231,6 +233,12 @@ public final class TerminalRuntime {
     private long syncStepSince=SystemClock.elapsedRealtime();
     private long lastSyncRequestMs,lastPersonnelBatchMs;
     private volatile long lastPersonnelAckMs;
+    private volatile long lastPeopleConfirmedAt;
+    private volatile boolean initialSessionRead;
+    boolean initialSessionRead(){return initialSessionRead;}
+    boolean syncConnected(){return networkIdentity!=null;}
+    long syncHeartbeatAt(){return lastHeartbeat;}
+    long syncPeopleAckAt(){return lastPeopleConfirmedAt;}
     private void syncStep(String value){if(!value.equals(syncStep)){syncStep=value;syncStepSince=SystemClock.elapsedRealtime();}}
     private volatile long lastHeartbeat,lastHeartbeatWall,pendingEvents;
     private volatile TerminalPlatformClock platformClock;
@@ -264,7 +272,13 @@ public final class TerminalRuntime {
                 @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities capabilities){main.post(TerminalRuntime.this::refreshNetwork);}
             });}catch(RuntimeException ignored){/* The broadcast and on-demand route check remain active. */}
         }
-        actor.execute(this::restoreSession);
+        actor.execute(()->{
+            try { restoreSession(); }
+            finally {
+                initialSessionRead=true;
+                main.post(TerminalSyncService::runtimeChanged);
+            }
+        });
         actor.scheduleWithFixedDelay(this::tick,1+jitter.nextInt(5),1,TimeUnit.SECONDS);
         configWorker.scheduleWithFixedDelay(()->fetchAppConfig(null),java.util.concurrent.ThreadLocalRandom.current().nextInt(5,35),30,TimeUnit.SECONDS);
     }
@@ -724,15 +738,21 @@ public final class TerminalRuntime {
         String mode=batch.optString("syncMode",requestedMode);
         boolean paused="PAUSE_NEW".equals(mode)&&"ACTIVE".equals(session.optString("state"));
         TerminalSyncSchedule.local(access,()->{
+            if(cleanupOnly)emptyCleanupPage=tasks.length()==0;
             if(tasks.length()>0){
                 if(access==null)ready=false;
-                pausedSyncProbeAt=0;
+                pausedSyncProbeAt=0;deferredProbeAt=0;
             }else if(cleanupOnly){
                 ready=false;
             }else if(paused){
                 pausedSyncProbeAt=SystemClock.elapsedRealtime()+TerminalSyncSchedule.PAUSED_EMPTY_PROBE_MILLIS;
             }else{
-                pendingPeople=false;
+                // The shared-library cursor can advance over a whole batch
+                // without producing a delivery. Pace these probes until a
+                // new heartbeat clears the marker or the server returns work.
+                pendingPeople="ACTIVE".equals(session.optString("state"))&&uiProfile.optBoolean("deferredSync");
+                deferredProbeAt=pendingPeople?SystemClock.elapsedRealtime()
+                    +Math.max(1000L,TerminalSyncSchedule.delay(true,0,jitter.nextInt(5000),mode)):0;
                 pausedSyncProbeAt=0;
             }
             return null;
@@ -821,6 +841,7 @@ public final class TerminalRuntime {
                     long taskId=receipt.getLong("taskId");
                     boolean matched=result.optLong("taskId")==taskId;
                     if(matched&&result.optBoolean("acknowledged")){
+                        lastPeopleConfirmedAt=SystemClock.elapsedRealtime();
                         if(result.optBoolean("superseded"))photoFailures.remove(taskId);
                         else if(appliedUsers.containsKey(taskId)){
                             long updated=appliedUsers.get(taskId);
@@ -987,7 +1008,8 @@ public final class TerminalRuntime {
         }
     }
     private boolean syncWorkDue(long now){
-        return pendingPeople&&(!"PAUSE_NEW".equals(syncMode())||!"ACTIVE".equals(session.optString("state"))||now>=pausedSyncProbeAt);
+        return pendingPeople&&(!"ACTIVE".equals(session.optString("state"))
+            ||now>=("PAUSE_NEW".equals(syncMode())?pausedSyncProbeAt:deferredProbeAt));
     }
     private void heartbeat(boolean allowReady) throws Exception {
         long connection=networkEpoch;
@@ -1011,7 +1033,7 @@ public final class TerminalRuntime {
         JSONObject operations=result.optJSONObject("syncOperations"),previousOperations=uiProfile.optJSONObject("syncOperations");
         long previousDeletes=previousOperations==null?0:previousOperations.optLong("delete");
         if((operations!=null&&operations.optLong("delete")>previousDeletes)||result.optLong("pendingReceipts")>uiProfile.optLong("pendingReceipts")){
-            pausedSyncProbeAt=0;
+            pausedSyncProbeAt=0;deferredProbeAt=0;
             if(operations!=null&&operations.optLong("delete")>previousDeletes)personnelRetryAt=0;
         }
         nextProfile.put("serverTime",result.optString("serverTime"))
@@ -1164,7 +1186,9 @@ public final class TerminalRuntime {
                 return;
             }
             syncStep("核对平台人员库绑定");ensureSharedLibrary();
-            if(!platformSynced||(!ready&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
+            // A previously positive heartbeat can expire during sleep.
+            // Refresh it before a blocking photo pull on the journal actor.
+            if(!platformSynced||(!ready()&&SystemClock.elapsedRealtime()-lastHeartbeat>=10000)){syncStep("验证登录与获取业务心跳");heartbeat(sdkWork&&session.optBoolean("resetDone")&&libraryReady());}
             if(exitingSession()||!sdkWork)return;
             boolean restoringLibrary=!libraryReady()||!session.optBoolean("resetDone");
             syncStep("初始化算法与加载本地特征");if(!prepare())return;presence.sdk("AUTHORIZED",engine.ready()?"READY":"ERROR");
@@ -1202,10 +1226,18 @@ public final class TerminalRuntime {
             boolean loading=session!=null&&sdkWork&&engine.loading()&&!modelFailed&&!failed;
             nextTick=now+(loading?25:TerminalSyncSchedule.delay(work,syncFailures,jitter.nextInt(5000),
                 pendingEvents>0||session==null||!"ACTIVE".equals(session.optString("state"))?"STANDARD":syncMode()));
-            // A pending drain cannot make SDK progress during activation or
-            // settings. Activation, manual retry and journal recovery still wake it.
-            if(!sdkWork&&!failed&&pendingEvents==0&&session!=null&&"DRAINING".equals(session.optString("state")))
-                nextTick=now+15000+jitter.nextInt(5000);
+            if(!failed&&!loading&&pendingEvents==0&&session!=null){
+                if("DRAINING".equals(session.optString("state"))){
+                    // Do not poll continuously while waiting for the operator.
+                    // Receipt recovery, nonempty cleanup and finishReview stay immediate.
+                    if(!sdkWork)nextTick=now+15000+jitter.nextInt(5000);
+                    else if(hasReview()&&emptyCleanupPage)nextTick=now+5000;
+                }else if(sdkWork&&!loginExpired&&pendingPeople&&deferredProbeAt>now
+                         &&"ACTIVE".equals(session.optString("state"))&&!"PAUSE_NEW".equals(syncMode())){
+                    work=true;
+                    nextTick=deferredProbeAt;
+                }
+            }
             if((loading||(work&&!failed))&&!restoreContinuationQueued){restoreContinuationQueued=true;actor.schedule(()->{restoreContinuationQueued=false;tick();},Math.max(1,nextTick-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);}
         }
     }
@@ -1214,7 +1246,7 @@ public final class TerminalRuntime {
             emit(loginExpired?"正在恢复原会话的记录和退出进度":"正在检查平台变更与待确认记录；本地人员库保留");
             actor.execute(()->{
                 long connection=networkEpoch;
-                try{nextTick=0;pausedSyncProbeAt=0;tick();}
+                try{nextTick=0;pausedSyncProbeAt=0;deferredProbeAt=0;tick();}
                 finally{
                     retryQueued.set(false);
                     // A second handover can arrive while the first heartbeat
@@ -1720,5 +1752,14 @@ public final class TerminalRuntime {
     private void failure(Throwable e){emit(safe(e));}
     private static String safe(Throwable e){String m=e.getMessage();return m==null||m.length()>180?"设备操作失败，请检查连接和算法状态":TerminalMessages.friendly(m);}
     private void complete(Done done,String error){main.post(()->done.done(error));}
-    private void emit(String text){lastStatus=text;final String message=!appBlockedReason().isEmpty()?appBlockedReason():!algorithmStallReason.isEmpty()?algorithmStallReason:text;boolean active=hasSession,can=ready();main.post(()->{Listener l=listener;if(l!=null)l.status(message,can,active);});}
+    private void emit(String text){
+        lastStatus=text;
+        final String message=!appBlockedReason().isEmpty()?appBlockedReason():!algorithmStallReason.isEmpty()?algorithmStallReason:text;
+        boolean active=hasSession,can=ready();
+        main.post(()->{
+            TerminalSyncService.runtimeChanged();
+            Listener l=listener;
+            if(l!=null)l.status(message,can,active);
+        });
+    }
 }

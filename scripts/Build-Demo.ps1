@@ -78,6 +78,18 @@ try {
  if(-not (Test-Path -LiteralPath $aapt)) { throw 'aapt missing; cannot verify final APK permissions' }
  $permissions = & $aapt dump permissions $apk
  if($LASTEXITCODE -ne 0) { throw 'Cannot inspect final APK permissions' }
+ foreach($permission in @('WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_DATA_SYNC','POST_NOTIFICATIONS')) {
+  if(($permissions | Out-String) -notmatch "android\.permission\.$permission\b") { throw "Missing sync permission: $permission" }
+ }
+ $manifest = & $aapt dump xmltree $apk AndroidManifest.xml
+ if($LASTEXITCODE -ne 0) { throw 'Cannot inspect final APK manifest' }
+ $syncServices = @(($manifest -join "`n") -split '(?m)^\s*E: ' | Where-Object { $_ -match '^service ' -and $_ -match 'com\.lingluren\.yikatong\.terminal\.TerminalSyncService"' })
+ if($syncServices.Count -ne 1 -or
+    $syncServices[0] -notmatch 'android:exported\([^)]+\)=\(type 0x12\)0x0\b' -or
+    $syncServices[0] -notmatch 'android:stopWithTask\([^)]+\)=\(type 0x12\)0xffffffff\b' -or
+    $syncServices[0] -notmatch 'android:foregroundServiceType\([^)]+\)=\(type 0x11\)0x1\b') {
+  throw 'Expected a single private dataSync service stopping with its task in the final APK'
+ }
  if(($permissions | Out-String) -match 'android\.permission\.READ_PHONE_STATE') { throw 'READ_PHONE_STATE still present in final APK; fingerprint compatibility fix was not applied' }
  $badging = (& $aapt dump badging $apk | Out-String)
  if($LASTEXITCODE -ne 0 -or $badging -notmatch "(?m)^sdkVersion:'([0-9]+)'"){

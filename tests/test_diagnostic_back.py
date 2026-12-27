@@ -40,7 +40,9 @@ with tempfile.TemporaryDirectory() as d:
 # Exercise the same account-bound dialogs and release transition as the Activity.
 owner=s[s.index('    private android.app.Dialog sessionDialog;'):s.index('    private LinearLayout page(String title)')]
 assert 'if(returnAfterRelease())return;' in s[s.index('    @Override public void status('):s.index('    private void updateScanReadiness(')]
-assert 'returnAfterRelease();if(resumeRecordQuery' in s
+resume=s[s.index('    @Override protected void onResume()'):s.index('    @Override protected void onPause()')]
+assert resume.index('returnAfterRelease();') < resume.index('if(resumeRecordQuery')
+assert resume.index('foreground=true;') < resume.index('TerminalSyncService.ensureStarted(this,runtime,true);')
 assert 'dismissSessionDialog();' in s[s.index('    private LinearLayout page(String title,boolean'):s.index('    private void addSupport(')]
 assert 'owner==pageVersion&&runtime.hasSession()' in s
 assert 'showSessionDialog(' not in s[s.index('    private boolean beginUpdateCheck()'):s.index('    private TerminalCamera camera;')]
@@ -60,7 +62,8 @@ class android {static class app {static class Dialog {
 class ReleasedPageTest {
     final ReleasedPageTest runtime=this;
     boolean session,loginPage,baiduSettingsOpen,pageOpenedWithSession,destroyed;
-    int pageVersion;
+    int pageVersion,updateCancellations;
+    void cancelUpdateCheck(){updateCancellations++;}
     String pendingDiagnostic="old";
     boolean hasSession(){return session;}
     void showLogin(){pageVersion++;dismissSessionDialog();loginPage=true;pageOpenedWithSession=false;}
@@ -80,7 +83,7 @@ class ReleasedPageTest {
         page.baiduSettingsOpen=false;
         if(!page.returnAfterRelease()||!page.loginPage||page.backupRequestPage!=-1||
             !page.pendingDiagnostic.isEmpty()||second.showing||!update.showing)throw new AssertionError("old session data remained");
-        if(page.returnAfterRelease()||page.pageVersion!=1)throw new AssertionError("repeated login replaced input");
+        if(page.returnAfterRelease()||page.pageVersion!=1||page.updateCancellations!=1)throw new AssertionError("repeated login replaced input or stale check retained");
         page.showSessionDialog(first);if(first.showing)throw new AssertionError("late details opened");
         System.out.println("PASS release from private subpage, stale callbacks, independent update dialog, manual login and settings");
     }

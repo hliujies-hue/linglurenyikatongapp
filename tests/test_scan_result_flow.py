@@ -24,6 +24,11 @@ assert 'if(allowed==VerifyMode.CHOOSE&&requested==VerifyMode.CHOOSE)' in scan
 assert 'if(renderAfterReview)renderReviewedResult(review);' in activity
 assert 'renderResult(description,"",false,type,review)' in activity
 assert 'if(!resultPage)return;' in result
+pause=activity[activity.index('    @Override protected void onPause()'):activity.index('    @Override protected void onDestroy()')]
+assert 'retirePassBanner=()->' in result and 'outcome.setVisibility(android.view.View.GONE)' in result
+assert '上一笔核验记录' in result and 'retirePassBanner.run()' in pause
+assert 'runtime.pauseCamera()' in pause and 'camera.stop()' in pause and 'stopSpeech()' in pause
+assert 'appNotice.setVisibility(android.view.View.GONE)' in scan and 'appNotice!=null&&!scanPage' in activity
 assert 'if("guidance".equals(type))' in activity and 'value.startsWith("已开始新一轮")' not in activity
 accept = runtime[runtime.index("    private void acceptMatch("):runtime.index("    private static String guidance(")]
 assert accept.index("store.eventForPresentation(") < accept.index("journaled=true")

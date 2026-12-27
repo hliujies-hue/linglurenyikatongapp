@@ -60,6 +60,26 @@ $xml = New-Object System.Xml.XmlDocument
 $xml.Load($path)
 $android = 'http://schemas.android.com/apk/res/android'
 $app = $xml.manifest.application
+# Only the signed-in terminal's existing data pipeline runs with the screen off.
+foreach($name in @('WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_DATA_SYNC','POST_NOTIFICATIONS')) {
+ $fullName = "android.permission.$name"
+ $existing = @($xml.manifest.SelectNodes('uses-permission') | Where-Object { $_.GetAttribute('name',$android) -eq $fullName })
+ if($existing.Count -eq 0) {
+  $permission = $xml.CreateElement('uses-permission')
+  [void]$permission.SetAttribute('name',$android,$fullName)
+  [void]$xml.manifest.InsertBefore($permission,$app)
+ }
+}
+$syncClass = 'com.lingluren.yikatong.terminal.TerminalSyncService'
+$syncService = $app.SelectNodes('service') | Where-Object { $_.GetAttribute('name',$android) -eq $syncClass } | Select-Object -First 1
+if($null -eq $syncService) {
+ $syncService = $xml.CreateElement('service')
+ [void]$syncService.SetAttribute('name',$android,$syncClass)
+ [void]$app.AppendChild($syncService)
+}
+[void]$syncService.SetAttribute('exported',$android,'false')
+[void]$syncService.SetAttribute('foregroundServiceType',$android,'dataSync')
+[void]$syncService.SetAttribute('stopWithTask',$android,'true')
 # Baidu Android FAQ: READ_PHONE_STATE can prevent fingerprint acquisition on some Android 10+ ROMs.
 # Remove the unused phone permission across manifest merging; do not wipe licenses or change SDK fingerprint mode.
 $toolsNs = 'http://schemas.android.com/tools'
