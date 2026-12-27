@@ -101,22 +101,16 @@ foreach($screen in @($app.SelectNodes('activity'))) {
  if($screen.GetAttribute('name',$android) -eq 'com.baidu.liantian.LiantianActivity') { $lhFound=$true }
 }
 if(-not $lhFound) { throw 'Baidu fingerprint Activity missing. Restore the complete original Demo manifest before building.' }
-# Android 11+ hides TTS services unless explicitly declared.
-$queries = $xml.manifest.SelectSingleNode('queries')
-if($null -eq $queries) {
- $queries = $xml.CreateElement('queries')
- [void]$xml.manifest.InsertBefore($queries,$app)
-}
-$hasTtsQuery = $false
-foreach($queryAction in @($queries.SelectNodes('intent/action'))) {
- if($queryAction.GetAttribute('name',$android) -eq 'android.intent.action.TTS_SERVICE') { $hasTtsQuery = $true }
-}
-if(-not $hasTtsQuery) {
- $ttsIntent = $xml.CreateElement('intent')
- $ttsAction = $xml.CreateElement('action')
- [void]$ttsAction.SetAttribute('name',$android,'android.intent.action.TTS_SERVICE')
- [void]$ttsIntent.AppendChild($ttsAction)
- [void]$queries.AppendChild($ttsIntent)
+# Remove the TTS visibility declaration from earlier builds of this reused Demo.
+foreach($queries in @($xml.manifest.SelectNodes('queries'))) {
+ foreach($queryAction in @($queries.SelectNodes('intent/action'))) {
+  if($queryAction.GetAttribute('name',$android) -eq 'android.intent.action.TTS_SERVICE') {
+   $intent = $queryAction.ParentNode
+   [void]$intent.RemoveChild($queryAction)
+   if($intent.SelectNodes('action').Count -eq 0) { [void]$queries.RemoveChild($intent) }
+  }
+ }
+ if($queries.SelectNodes('*').Count -eq 0) { [void]$xml.manifest.RemoveChild($queries) }
 }
 [void]$app.SetAttribute('name',$android,'com.lingluren.yikatong.terminal.TerminalApplication')
 [void]$app.SetAttribute('allowBackup',$android,'false')

@@ -7,13 +7,10 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
-import android.content.res.XmlResourceParser;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
-import android.speech.tts.TextToSpeech;
 import android.widget.Toast;
 
 /** User-initiated system settings. No hidden permission reads or automatic grants. */
@@ -128,36 +125,5 @@ final class TerminalPermissionSettings {
         if (launch(appDetails(name))) return true;
         Toast.makeText(app,"请打开系统设置，在应用管理中选择年票核验端",Toast.LENGTH_LONG).show();
         return false;
-    }
-
-    // The engine owns its consent flow. Only open a settings screen declared by
-    // that engine's TTS service and only inside the selected package.
-    Intent engineSettings(String engine) {
-        if (engine == null || engine.isEmpty()) return null;
-        try {
-            PackageManager pm = app.getPackageManager();
-            Intent tts = new Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE).setPackage(engine);
-            for (ResolveInfo info : pm.queryIntentServices(tts,PackageManager.GET_META_DATA)) {
-                if (info.serviceInfo == null || !engine.equals(info.serviceInfo.packageName)) continue;
-                try (XmlResourceParser xml = info.serviceInfo.loadXmlMetaData(pm,TextToSpeech.Engine.SERVICE_META_DATA)) {
-                    if (xml == null) continue;
-                    int type;
-                    do { type = xml.next(); }
-                    while (type != XmlResourceParser.START_TAG && type != XmlResourceParser.END_DOCUMENT);
-                    if (type != XmlResourceParser.START_TAG || !"tts-engine".equals(xml.getName())) continue;
-                    String key = "http://schemas.android.com/apk/res/android";
-                    int res = xml.getAttributeResourceValue(key,"settingsActivity",0);
-                    String activity = res == 0 ? xml.getAttributeValue(key,"settingsActivity")
-                            : pm.getResourcesForApplication(engine).getString(res);
-                    if (activity != null && !activity.isEmpty()) {
-                        if (activity.startsWith(".")) activity = engine + activity;
-                        return new Intent().setClassName(engine,activity);
-                    }
-                }
-            }
-        } catch (Exception unavailable) {
-            // The system text-to-speech settings remain available as fallback.
-        }
-        return null;
     }
 }

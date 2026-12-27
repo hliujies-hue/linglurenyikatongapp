@@ -28,13 +28,13 @@ panel = part(activity, "private void showPermissions()", "private boolean camera
 assert "requestCamera(false)" in panel and "showScan" not in panel and "requestCamera(true)" not in panel
 assert 'menu(menus,"APP权限管理",this::showPermissions)' in activity
 assert 'menu(menus,"运维配置管理",this::openOperations)' in activity
-assert "voiceStatusView!=null" in part(activity,"private void speakResult(", "private String selectedEngine(")
-assert 'showSpeechAccess(this::showPermissions)' in panel and 'showSpeechAccess(this::showVoiceSettings)' in activity
-assert "generation!=speechGeneration||!id.equals(speechUtterance)" in activity
-assert "main.removeCallbacks(previewTimeout)" in activity
+assert '语音' not in panel and 'showSpeechAccess' not in activity
+assert 'menu(menus,"语音播报设置",this::showVoiceSettings)' in activity
+assert 'TextToSpeech' not in settings + activity and 'TTS_SETTINGS' not in activity
+assert 'stopSpeech();' in part(activity, "private LinearLayout page(String title,boolean navigation)", "setContentView(frame)")
 assert '.setPackage("com.miui.securitycenter")' in settings and "ACTION_APP_NOTIFICATION_SETTINGS" in settings
 assert "getNotificationChannel(TerminalSyncService.CHANNEL)" in settings
-assert "engine.equals(info.serviceInfo.packageName)" in settings
+assert "engineSettings" not in settings
 assert "android.permission.RECORD_AUDIO" not in settings + activity
 assert "ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" not in settings
 
@@ -56,7 +56,6 @@ public class PermissionNavigationTest {
     }
     static class ActivityManager {boolean restricted=true;boolean isBackgroundRestricted(){return restricted;}}
     static class PowerManager {boolean exempt;boolean isIgnoringBatteryOptimizations(String pkg){return exempt;}}
-    static class TextToSpeech {static final int ERROR_NETWORK=-6,ERROR_NETWORK_TIMEOUT=-7,ERROR_NOT_INSTALLED_YET=-9,ERROR_OUTPUT=-5;}
     final String name="pkg";int camera=-1,notifications=0;
     boolean install,failed,foreground,destroyed,expired,exit,active=true;
     String operationsSession="mine",session="mine";
@@ -77,7 +76,6 @@ public class PermissionNavigationTest {
     __READ__
     __ACCESS__
     __RESUME__
-    __ERROR__
     void check(Item i,State s){if(read(i)!=s)throw new AssertionError(i+" "+s);}
     public static void main(String[] args){
         PermissionNavigationTest t=new PermissionNavigationTest();
@@ -101,9 +99,7 @@ public class PermissionNavigationTest {
         t.session="mine";t.expired=true;if(t.operationsAllowed())throw new AssertionError("expired");
         t.expired=false;t.exit=true;if(t.operationsAllowed())throw new AssertionError("exit");
         t.returnFromSettingsPage=6;t.active=false;t.resumeOperations();if(!"login".equals(t.dest))throw new AssertionError("logout");
-        if(!speechFailure(-9).contains("语音包")||!speechFailure(-6).contains("联网")||
-           !speechFailure(-5).contains("输出")||!speechFailure(-1).contains("授权"))throw new AssertionError("speech");
-        System.out.println("PASS permissions, notification channel, MIUI fallback, speech errors and authenticated page return");
+        System.out.println("PASS permissions, notification channel, MIUI fallback, no voice permission and authenticated page return");
     }
 }
 """
@@ -111,8 +107,7 @@ for key, src, start, end in [
         ("ENUM", settings, "enum Item", "private final Activity"),
         ("READ", settings, "static boolean isXiaomi()", "static Intent appDetails("),
         ("ACCESS", activity, "private boolean operationsAllowed()", "private void openOperations()"),
-        ("RESUME", activity, "private void resumeOperations()", "private TextView status,"),
-        ("ERROR", activity, "private static String speechFailure(", "private void finishSpeech(")]:
+        ("RESUME", activity, "private void resumeOperations()", "private TextView status,")]:
     source = source.replace("__" + key + "__", part(src, start, end))
 with tempfile.TemporaryDirectory() as d:
     p = Path(d) / "PermissionNavigationTest.java"

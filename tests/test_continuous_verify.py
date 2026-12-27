@@ -103,6 +103,8 @@ class ContinuousTest {
     long lastDiagnostics,readyNetworkEpoch,viewEpoch;
     String lastFrameHint="";
     String speechUtterance="";
+    ContinuousTest voicePlayer=this;
+    boolean busy(){return !speechUtterance.isEmpty();}
     boolean ackInFlight;
     int repeatCount;
     boolean waitingForLiveReceipt,matchPending,review,destroyed,rearmUnjournaledAttempt;
@@ -124,7 +126,11 @@ class ContinuousTest {
     boolean waitingForDecision(){return ackInFlight;}
     boolean localVoice(){return local;}
     boolean voiceAllowed(){return platform;}
-    void speakResult(String text){
+    void speakResult(String category,String text,boolean open){
+        if(open!=category.equals("pass"))throw new AssertionError("wrong voice category");
+        if(text.equals("人员重复扫描")&&!category.equals("repeat"))throw new AssertionError("repeat clip");
+        if(text.equals("请下一位正对镜头")&&!category.equals("nextVisitor"))throw new AssertionError("next clip");
+        if(!local||!platform||text.trim().isEmpty())return;
         if(text.equals("人员重复扫描"))repeatCount++;
         else if(text.equals("请下一位正对镜头"))nextCount++;
         else speeches++;

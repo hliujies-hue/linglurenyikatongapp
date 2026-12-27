@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner "com.lingluren.yikatong.terminal.TerminalScaleRunner"
         minSdkVersion 21
         targetSdkVersion 33
-        versionCode 209
-        versionName "0.7.90-access"
+        versionCode 210
+        versionName "0.7.91-voice"
 
         ndk {
             moduleName "facesdk"
@@ -24,6 +24,8 @@ android {
         }
         multiDexEnabled false
     }
+    // AssetManager.openFd reads the bundled prompts directly from the APK.
+    aaptOptions { noCompress 'wav' }
     packagingOptions {
         pickFirst 'lib/arm64-v8a/libc++_shared.so'
         pickFirst 'lib/armeabi-v7a/libc++_shared.so'

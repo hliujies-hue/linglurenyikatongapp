@@ -84,6 +84,24 @@ try {
  }
  $manifest = & $aapt dump xmltree $apk AndroidManifest.xml
  if($LASTEXITCODE -ne 0) { throw 'Cannot inspect final APK manifest' }
+ if(($permissions | Out-String) -match 'android\.permission\.RECORD_AUDIO' -or
+    ($manifest | Out-String) -match 'android\.intent\.action\.TTS_SERVICE') {
+  throw 'Built-in voice should not request microphone access or look for system synthesizers'
+ }
+ # An APK may build successfully even when its assets cannot be opened by openFd.
+ Add-Type -AssemblyName System.IO.Compression.FileSystem
+ $zip = [System.IO.Compression.ZipFile]::OpenRead($apk)
+ try {
+  $clips = @(Get-ChildItem -LiteralPath (Join-Path $root 'overlays/app/src/main/assets/voice') -Filter '*.wav' -File)
+  if(-not $clips.Count) { throw 'Missing offline voice assets' }
+  foreach($clip in $clips) {
+   $entry = $zip.GetEntry('assets/voice/' + $clip.Name)
+   if(!$entry -or $entry.Length -ne $clip.Length -or $entry.CompressedLength -ne $entry.Length) {
+    throw "Missing or compressed voice prompt: $($clip.Name)"
+   }
+  }
+ } finally { $zip.Dispose() }
+ Write-Host "PASS: $($clips.Count) embedded voice clips, no system speech or microphone requirement"
  $syncServices = @(($manifest -join "`n") -split '(?m)^\s*E: ' | Where-Object { $_ -match '^service ' -and $_ -match 'com\.lingluren\.yikatong\.terminal\.TerminalSyncService"' })
  if($syncServices.Count -ne 1 -or
     $syncServices[0] -notmatch 'android:exported\([^)]+\)=\(type 0x12\)0x0\b' -or
