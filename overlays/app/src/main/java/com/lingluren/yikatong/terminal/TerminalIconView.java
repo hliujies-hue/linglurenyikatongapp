@@ -3,12 +3,13 @@ import android.content.Context;import android.graphics.*;import android.view.Vie
 /** Small code-native icons, independent of device emoji/font substitution. */
 public final class TerminalIconView extends View {
  private String name;private int color;private final Paint p=new Paint(3);
+ private final Path q=new Path();
  void setSymbol(String symbol,int tint){
   if(name.equals(symbol)&&color==tint)return;
   name=symbol;color=tint;invalidate();
  }
  public TerminalIconView(Context c,String name,int color){super(c);this.name=name;this.color=color;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
- protected void onDraw(Canvas canvas){float s=Math.min(getWidth(),getHeight());canvas.save();canvas.translate((getWidth()-s)/2,(getHeight()-s)/2);canvas.scale(s/24,s/24);p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.9f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);Path q=new Path();
+ protected void onDraw(Canvas canvas){float s=Math.min(getWidth(),getHeight());canvas.save();canvas.translate((getWidth()-s)/2,(getHeight()-s)/2);canvas.scale(s/24,s/24);p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.9f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);q.rewind();
  switch(name){
  case "device":p.setStyle(Paint.Style.FILL);p.setColor(0xff273441);canvas.drawRoundRect(5,1,19,23,2,2,p);p.setColor(0xff1774ae);canvas.drawRoundRect(6.5f,4,17.5f,19.5f,1,1,p);p.setColor(0xffa4dcff);canvas.drawCircle(12,12,3,p);p.setColor(0xffcbd5df);canvas.drawCircle(12,21,0.7f,p);p.setStyle(Paint.Style.STROKE);break;
  case "lock":canvas.drawRoundRect(5,10,19,22,2,2,p);canvas.drawArc(8,2,16,16,180,180,false,p);canvas.drawLine(12,15,12,18,p);break;

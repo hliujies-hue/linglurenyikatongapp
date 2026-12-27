@@ -14,6 +14,19 @@ if(Test-Path $originalSettings) {
  Copy-Item -Path (Join-Path $originalSettings '*') -Destination $settingsTarget -Recurse -Force
 }
 $overlays = Join-Path $root 'overlays'
+# A copy-only overlay retains a class removed by 4b98734 on older build PCs.
+# Archive only the two known line-ending variants, never a local modification.
+$retired = 'app\src\main\java\com\lingluren\yikatong\terminal\TerminalResultBadge.java'
+$legacyFile = Join-Path $work $retired
+if((Test-Path -LiteralPath $legacyFile -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $overlays $retired))) {
+ $fingerprint = (Get-FileHash -Algorithm SHA256 -LiteralPath $legacyFile).Hash
+ if($fingerprint -notin @('234c30dcf045f3850cf3a81f0bb6ad736ce9f7fa5e5a85422c63a38affcb3e48','8582fab183ed8c7600d41147b2d94886e7e394f7c9dd9605edf9ed2437d3aef5')) {
+  throw 'Unrecognized local TerminalResultBadge.java in demo-work. Review it before building.'
+ }
+ $archive = Join-Path $work ('TerminalResultBadge.java.' + [Guid]::NewGuid().ToString('N') + '.bak')
+ Move-Item -LiteralPath $legacyFile -Destination $archive
+ Write-Host 'Archived the retired result badge outside the compiler source set.'
+}
 # Only replace maintained overlay files. Preserve the remainder of the complete Demo.
 Get-ChildItem -LiteralPath $overlays -File -Recurse | ForEach-Object {
  $relative = $_.FullName.Substring($overlays.Length + 1)

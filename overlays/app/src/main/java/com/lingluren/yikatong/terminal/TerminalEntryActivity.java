@@ -42,6 +42,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private TextView[] maintenanceMetrics;
     private TextView brandHeading,brandSubtitle,brandSupport,appNotice,deviceNameView;
     private TextView previewGuide,connectionState,registrationState,maintenanceDiagnostic;
+    private LinearLayout diagnosticMenuRow;
     private static final String CONNECTION_DIAGNOSTICS="连接与诊断页";
     private Button retryReceipt;
     private boolean pageOpenedWithSession;
@@ -512,15 +513,32 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             title.contains("连接")?"wifi":title.contains("卸载")?"alert":"settings";
         LinearLayout link=new LinearLayout(this);link.setGravity(android.view.Gravity.CENTER_VERTICAL);link.setPadding(0,dp(16),0,dp(16));
         link.addView(new TerminalIconView(this,icon,exit?0xffb62436:BLUE),new LinearLayout.LayoutParams(dp(22),dp(22)));
-        TextView caption=text(title,16,exit?0xffb62436:INK);caption.setPadding(dp(12),0,dp(6),0);link.addView(caption,new LinearLayout.LayoutParams(0,-2,1));
-        if(title.contains("版本"))link.addView(text(TerminalProtocol.VERSION.split("-")[0],14,MUTED));
-        if("语音播报设置".equals(title))link.addView(text(runtime.voiceAllowed()&&localVoice()?"已开启":"已关闭",14,MUTED));
+        TextView caption=text(title,16,exit?0xffb62436:INK);
+        TextView detail=null;
+        if(title.contains("版本"))detail=text(TerminalProtocol.VERSION.split("-")[0],14,MUTED);
+        if("语音播报设置".equals(title))detail=text(runtime.voiceAllowed()&&localVoice()?"已开启":"已关闭",14,MUTED);
         if(CONNECTION_DIAGNOSTICS.equals(title)){
+            diagnosticMenuRow=link;
             maintenanceDiagnostic=text("",14,MUTED);
-            link.addView(maintenanceDiagnostic);
+            detail=maintenanceDiagnostic;
         }
+        // On narrow screens or with large system fonts, give the title and
+        // its status the same full width. Keep a single accessible button.
+        LinearLayout labels=new LinearLayout(this);
+        boolean stack=detail!=null&&compact();
+        labels.setOrientation(stack?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+        labels.setGravity(Gravity.CENTER_VERTICAL);
+        labels.setPadding(dp(12),0,dp(6),0);
+        labels.addView(caption,stack?new LinearLayout.LayoutParams(-1,-2):new LinearLayout.LayoutParams(0,-2,1));
+        if(detail!=null){
+            if(stack)detail.setPadding(0,dp(4),0,0);
+            labels.addView(detail,new LinearLayout.LayoutParams(-2,-2));
+        }
+        link.addView(labels,new LinearLayout.LayoutParams(0,-2,1));
         link.addView(text("  ›",22,MUTED));
-        box.addView(link,new LinearLayout.LayoutParams(-1,-2));link.setOnClickListener(v->click.run());describeAction(link,title);
+        box.addView(link,new LinearLayout.LayoutParams(-1,-2));
+        link.setOnClickListener(v->click.run());
+        describeAction(link,detail==null?title:title+"，"+detail.getText());
         if(CONNECTION_DIAGNOSTICS.equals(title))refreshDiagnosticLabel();
         link.setBackgroundResource(android.R.drawable.list_selector_background);
         android.view.View line=new android.view.View(this);line.setBackgroundColor(0xffedf2f8);box.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
@@ -551,7 +569,11 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             maintenanceConnection.setPadding(dp(10),dp(5),dp(10),dp(5));
             LinearLayout.LayoutParams badge=new LinearLayout.LayoutParams(-2,-2);
             badge.leftMargin=dp(6);
-            line.addView(maintenanceConnection,badge);
+            if(compact()){
+            badge.leftMargin=0;
+            badge.topMargin=dp(3);
+            copy.addView(maintenanceConnection,badge);
+        }else line.addView(maintenanceConnection,badge);
             updateMaintenanceConnection(runtime.communicationStatus());
             maintenanceAccount=miniRow(card,"当前账号",profile.optString("accountName","等待同步"));
             maintenanceScenic=miniRow(card,"所属景区",profile.optString("scenicName","等待同步"));
@@ -657,7 +679,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         if(label.contentEquals(maintenanceDiagnostic.getText()))return;
         maintenanceDiagnostic.setText(label);
         maintenanceDiagnostic.setTextColor("正常".equals(label)?SUCCESS:"检查中".equals(label)?MUTED:ALERT);
-        android.view.View row=(android.view.View)maintenanceDiagnostic.getParent();
+        android.view.View row=diagnosticMenuRow;
         if(row!=null)row.setContentDescription(CONNECTION_DIAGNOSTICS+"，"+label);
     }
     private void updateMaintenanceConnection(String value){
@@ -754,7 +776,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         stopSpeech();
         voiceRows.clear();
         refreshPermissions=null;
-        previewGuide=null;connectionState=null;registrationState=null;maintenanceDiagnostic=null;retryReceipt=null;loginRestoreMessage="";
+        previewGuide=null;connectionState=null;registrationState=null;maintenanceDiagnostic=null;diagnosticMenuRow=null;retryReceipt=null;loginRestoreMessage="";
         boolean login="登录".equals(title),home="一卡通核验端".equals(title),result="核验结果".equals(title);
         if(home||login||"设备维护".equals(title)||"核验记录".equals(title))operationsSession="";
         // A tap queued on a previous tab can race the release notification.
@@ -769,7 +791,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         resetBrandImages();if(scanStartupTimeout!=null){main.removeCallbacks(scanStartupTimeout);scanStartupTimeout=null;}scanState=ScanState.PAUSED;precheckVisible=false;startButton=null;
         brandHeading=null;brandSubtitle=null;brandSupport=null;appNotice=null;deviceNameView=null;brandIcon=null;brandDevice=null;brandBanner=null;voiceStatusView=null;maintenanceConnection=null;maintenanceAuthorization=null;maintenanceAccount=null;maintenanceScenic=null;loginConnection=null;loginPage=false;loginSubmitted=false;loginButton=null;activationPage=false;manualActivation=null;licenseRecovery=null;licenseBackup=null;hardwareFingerprintView=null;accountPage=false;scanPage=false;resultPage=result;pageActions=null;syncPage=false;syncAuthorization=null;maintenancePage=false;diagnosticsPage=false;maintenanceMetrics=null;homeAccount=null;homeIcons=null;homeChips=null;resultReceipt=null;continueVerification=null;displayedOutcome=null;staffNotice=null;recoveryNotice=null;loadRing=null;loadText=null;syncDetail=null;pageVersion++;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);getWindow().setStatusBarColor(Color.TRANSPARENT);getWindow().setNavigationBarColor(Color.WHITE);if(android.os.Build.VERSION.SDK_INT>=28){WindowManager.LayoutParams windowParams=getWindow().getAttributes();windowParams.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;getWindow().setAttributes(windowParams);}
-        getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(!home?android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR:0)|(android.os.Build.VERSION.SDK_INT>=26?android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
+        getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(android.os.Build.VERSION.SDK_INT>=23&&!home?android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR:0)|(android.os.Build.VERSION.SDK_INT>=26?android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
         LinearLayout shell=new LinearLayout(this);shell.setOrientation(LinearLayout.VERTICAL);shell.setBackgroundColor(Color.TRANSPARENT);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);shell.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout outer=new LinearLayout(this);outer.setOrientation(LinearLayout.VERTICAL);scroll.addView(outer);
@@ -989,12 +1011,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private boolean grantAttempted;
 
     private String grantPermission(Step step){
-        return step==Step.CAMERA?Manifest.permission.CAMERA:Manifest.permission.POST_NOTIFICATIONS;
+        if(step==Step.CAMERA)return Manifest.permission.CAMERA;
+        if(step==Step.NOTIFICATIONS&&Build.VERSION.SDK_INT>=33)return Manifest.permission.POST_NOTIFICATIONS;
+        throw new IllegalArgumentException("此系统不支持该权限申请");
     }
     private boolean canRequestGrant(Step step){
         if(Build.VERSION.SDK_INT<23)return false;
+        if(step!=Step.CAMERA&&(step!=Step.NOTIFICATIONS||Build.VERSION.SDK_INT<33))return false;
         String permission=grantPermission(step);
-        if(step==Step.NOTIFICATIONS&&Build.VERSION.SDK_INT<33)return false;
         return TerminalSetup.canPrompt(step,Build.VERSION.SDK_INT,
                 checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED,
                 setupPreferences().getBoolean("denied_"+permission,false),
@@ -1035,7 +1059,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         int owner=grantOwner;
         grantOwner=-1;
         if(destroyed||owner!=pageVersion||setupStep!=step||!setupSession.equals(runtime.currentSessionId()))return;
-        if(grants.length>0)setupPreferences().edit().putBoolean("denied_"+grantPermission(step),
+        if(grants.length>0&&(step==Step.CAMERA||Build.VERSION.SDK_INT>=33))setupPreferences().edit().putBoolean("denied_"+grantPermission(step),
                 grants[0]!=PackageManager.PERMISSION_GRANTED).apply();
         // The OS may deliver this before onResume. Never enter the home page
         // based on a dialog result alone or immediately reopen a dismissed prompt.
@@ -2436,7 +2460,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         runtime.localRecords((data,error)->{if(destroyed||version!=pageVersion)return;
             if(error!=null){report.setText("未能读取本机记录："+TerminalMessages.friendly(error)+"；尚不能判断数据是否已上传，请勿卸载或清除数据。");return;}
             long pending=data.optLong("pending");
-            report.setText("待确认记录："+pending+" 条\n账号状态："+(runtime.hasSession()?"尚未退出":"已退出")+"\n\n"+(pending>0?"请先同步并确认全部记录。":runtime.hasSession()?"请返回设备维护，点击“同步后退出账号”。":"记录已确认，账号已退出。")+"\n\n卸载会删除本地人员特征与设置，重装后需重新登录并同步。");
+            report.setText(TerminalSyncSchedule.uninstallNotice(pending,runtime.hasSession()));
         });
         LinearLayout authCard=card(root);label(authCard,"授权码备份");
         licenseBackup=text("",15,INK);licenseBackup.setLineSpacing(dp(4),1);authCard.addView(licenseBackup);

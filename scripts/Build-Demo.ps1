@@ -2,7 +2,7 @@ param([switch]$DeferTests,[string]$QueueJob = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $work = Join-Path $root 'demo-work'
-if($QueueJob -and -not (Test-Path -LiteralPath (Join-Path $root 'signing.properties') -PathType Leaf)) { throw 'Queued builds require ORIGINAL signing.properties; key generation is forbidden' }
+if(-not (Test-Path -LiteralPath (Join-Path $root 'signing.properties') -PathType Leaf)) { throw 'Restore the original signing.properties before building an update.' }
 $verified = Join-Path $work 'app\build\outputs\apk\release\app-release.verified.json'
 if(Test-Path -LiteralPath $verified) { Remove-Item -LiteralPath $verified -Force }
 if(-not (Test-Path (Join-Path $work 'gradlew.bat'))) { throw 'Demo working copy missing' }
@@ -24,31 +24,8 @@ if(-not (Test-Path (Join-Path $env:ANDROID_HOME 'platforms\android-34\android.ja
 [IO.File]::WriteAllText((Join-Path $work 'local.properties'),'sdk.dir='+$env:ANDROID_HOME.Replace('\','/')+"`n",(New-Object Text.UTF8Encoding($false)))
 & (Join-Path $PSScriptRoot 'Apply-Demo.ps1')
 if($QueueJob) { & (Join-Path $PSScriptRoot 'Apply-QueuedBuild.ps1') -JobFile $QueueJob }
-$signing = Join-Path $root 'signing.properties'
-if(-not (Test-Path -LiteralPath $signing)) {
- if($QueueJob) { throw 'Original signing disappeared; queued build cannot generate a key' }
- $dir = Join-Path $env:USERPROFILE '.yikatong-signing'
- New-Item -ItemType Directory -Force -Path $dir | Out-Null
- $key = Join-Path $dir 'terminal-release.jks'
- if(Test-Path -LiteralPath $key) { throw 'Existing key found. Restore signing.properties; do not replace the key.' }
- $bytes = New-Object byte[] 32
- $rng = [Security.Cryptography.RandomNumberGenerator]::Create();$rng.GetBytes($bytes);$rng.Dispose()
- $password = [Convert]::ToBase64String($bytes);$env:YKT_SIGN_PASSWORD=$password
- try {
-  & (Join-Path $env:JAVA_HOME 'bin\keytool.exe') -genkeypair -keystore $key -storetype JKS -alias yikatong-terminal -keyalg RSA -keysize 3072 -validity 10000 -storepass:env YKT_SIGN_PASSWORD -keypass:env YKT_SIGN_PASSWORD -dname 'CN=Lingluren Terminal, O=Lingluren, C=CN'
-  if($LASTEXITCODE -ne 0) { throw 'Signing key generation failed' }
-  $content = 'storeFile='+$key.Replace('\','/')+"`nstorePassword=$password`nkeyAlias=yikatong-terminal`nkeyPassword=$password`n"
-  [IO.File]::WriteAllText($signing,$content,(New-Object Text.UTF8Encoding($false)))
-  $backup = Join-Path $dir 'signing.properties'
-  [IO.File]::WriteAllText($backup,$content,(New-Object Text.UTF8Encoding($false)))
-  $identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name
-  foreach($file in @($key,$signing,$backup)) {
-   & icacls.exe $file /inheritance:r /grant:r "${identity}:(F)" | Out-Null
-   if($LASTEXITCODE -ne 0) { throw 'Signing-file permissions failed' }
-  }
-  Write-Host ('Keep a secure backup of: '+$dir)
- } finally { Remove-Item Env:YKT_SIGN_PASSWORD -ErrorAction SilentlyContinue;$password=$null }
-}
+$release = & (Join-Path $PSScriptRoot 'Test-ReleaseVersion.ps1') -AppDirectory (Join-Path $work 'app')
+if(-not (Test-Path -LiteralPath (Join-Path $root 'signing.properties') -PathType Leaf)) { throw 'Original signing configuration disappeared.' }
 Push-Location $work
 try {
  $tasks = @(':app:assembleRelease')
@@ -77,6 +54,9 @@ try {
  if($LASTEXITCODE -ne 0) { throw 'APK signature verification failed' }
  $aapt = Join-Path $tools[0].DirectoryName 'aapt.exe'
  if(-not (Test-Path -LiteralPath $aapt)) { throw 'aapt missing; cannot verify final APK permissions' }
+ $metadata = & $aapt dump badging $apk
+ if($LASTEXITCODE -ne 0 -or -not $metadata -or $metadata[0] -notmatch "^package: name='com\.lingluren\.yikatong\.terminal' versionCode='(\d+)' versionName='([^']+)'") { throw 'Cannot inspect final APK version' }
+ if($Matches[1] -cne $release.Code -or $Matches[2] -cne $release.Name) { throw 'Final APK version differs from Gradle or terminal protocol' }
  $permissions = & $aapt dump permissions $apk
  if($LASTEXITCODE -ne 0) { throw 'Cannot inspect final APK permissions' }
  foreach($permission in @('WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_DATA_SYNC','POST_NOTIFICATIONS')) {

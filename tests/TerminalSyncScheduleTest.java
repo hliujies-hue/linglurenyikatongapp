@@ -21,6 +21,7 @@ public final class TerminalSyncScheduleTest {
   check(!TerminalSyncSchedule.stage(false,true,true,0,0,0).contains("可以开始核验"));
   check(TerminalSyncSchedule.uninstallNotice(3,true).contains("3条"));
   check(TerminalSyncSchedule.uninstallNotice(0,true).contains("账号尚未退出"));
+  check(TerminalSyncSchedule.uninstallNotice(0,true).contains("账号退出登录"));
   check(TerminalSyncSchedule.uninstallNotice(0,false).contains("当前未登录"));
   check(TerminalSyncSchedule.uninstallNotice(3,true).contains("不能保证卸载后恢复"));
   check(!TerminalSyncSchedule.heartbeatDue(1000,1250,true,true,false));

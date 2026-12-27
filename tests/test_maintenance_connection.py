@@ -17,6 +17,10 @@ assert 'root=page(CONNECTION_DIAGNOSTICS);' in src and 'APP版本与更新' not 
 assert 'maintenanceDiagnostic=null;' in src
 assert 'if(maintenancePage){refreshDiagnosticLabel();' in src
 assert 'void updateMaintenanceConnection(String value){\n        refreshDiagnosticLabel();' in src
+assert 'diagnosticMenuRow=link' in src and 'diagnosticMenuRow=null' in src
+assert 'row=diagnosticMenuRow' in src and 'maintenanceDiagnostic.getParent()' not in src
+assert 'detail!=null&&compact()' in src
+assert 'TerminalSyncSchedule.uninstallNotice(pending,runtime.hasSession())' in src
 method = src[src.index("private static String diagnosticLabel("):src.index("private void refreshDiagnosticLabel()")]
 program = """public class Maintenance {
 """ + method + """
