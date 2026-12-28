@@ -2,6 +2,13 @@ import com.lingluren.yikatong.terminal.TerminalAppPolicy;
 import com.lingluren.yikatong.terminal.TerminalAppPolicy.VerifyMode;
 public final class TerminalAppPolicyTest {
  public static void main(String[] args){
+  java.util.List<String> all=TerminalAppPolicy.maintenanceMenu(null);
+  if(!all.equals(java.util.Arrays.asList("sync","entries","voice","permissions","diagnostics","operations","updates")))throw new AssertionError("old platform menu");
+  if(!TerminalAppPolicy.maintenanceMenu(new String[0]).isEmpty())throw new AssertionError("intentionally hidden");
+  if(!TerminalAppPolicy.maintenanceMenu(new String[]{"updates","sync"}).equals(java.util.Arrays.asList("updates","sync")))throw new AssertionError("remote order");
+  for(String[] bad:new String[][]{{"updates","updates"},{"unknown"},{"logout"},{null}}){
+   if(!TerminalAppPolicy.maintenanceMenu(bad).equals(all))throw new AssertionError("unsafe menu");
+  }
   for(VerifyMode mode:VerifyMode.values()){
    if(mode.allows(VerifyMode.CHOOSE)||mode.allows(VerifyMode.UNAVAILABLE))throw new AssertionError("invalid camera choice");
   }

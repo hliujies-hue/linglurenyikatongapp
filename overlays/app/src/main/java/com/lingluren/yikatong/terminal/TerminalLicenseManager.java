@@ -58,7 +58,7 @@ final class TerminalLicenseManager {
     boolean replacementPending(){return change.pending()||change.interrupted();}
     boolean canReplace(){
         TerminalActivationGate.State state=gate.state();
-        return !replacing&&!change.interrupted()&&!replacementPending()&&!state.busy()
+        return pendingOnline==0&&!replacing&&!change.interrupted()&&!replacementPending()&&!state.busy()
                 &&(state.authorized()||change.hasPrior());
     }
 
@@ -102,11 +102,7 @@ final class TerminalLicenseManager {
             activationOwner=owner;
             lastAttempt=System.currentTimeMillis();
             replacementStatus="正在校验新激活码，请勿退出或重复操作";publish();
-            worker.schedule(()->{
-                if(gate.slow(id)){
-                    replacementStatus="仍在等待授权结果，请勿重复提交。如长时间无响应，请重新打开应用，不要清除数据。";publish();
-                }
-            },60,TimeUnit.SECONDS);
+            watchReplacement(runtime,id,prior,wasAuthorized,TerminalActivationGate.ONLINE_MS);
             if(auth==null)auth=new BdFaceAuth();
             TerminalLicenseChange.protectLogs();
             auth.initLicenseOnLine(candidate,code,(result,ignored)->
@@ -119,6 +115,21 @@ final class TerminalLicenseManager {
             replacementStatus=failure instanceof IllegalArgumentException?failure.getMessage():"更换未开始，请核对网络、账号和可用存储后重试";
             publish();
         }
+    }
+
+    private void watchReplacement(TerminalRuntime runtime,long id,String prior,boolean wasAuthorized,long delay){
+        main.postDelayed(()->worker.execute(()->{
+            if(!replacing||!gate.active(id))return;
+            if(activationOwner.equals(runtime.licenseOwner())&&change.stagedConfirmed()){
+                finishChange(runtime,id,prior,wasAuthorized,0);
+                return;
+            }
+            if(gate.slow(id)){
+                replacementStatus="暂未确认新码，正在自动核对本机文件和授权状态。请勿重复换码。";
+                publish();
+            }
+            watchReplacement(runtime,id,prior,wasAuthorized,15_000);
+        }),delay);
     }
 
     private void finishChange(TerminalRuntime runtime,long id,String old,boolean wasAuthorized,int error){
@@ -232,6 +243,7 @@ final class TerminalLicenseManager {
     }
 
     private void recover(long request,int originalError){
+        if(!watch(request,TerminalActivationGate.LOOKUP_TIMEOUT))return;
         TerminalRuntime runtime=TerminalRuntime.get(context);
         String owner=runtime.licenseOwner();
         if(owner.isEmpty()){complete(request,"",originalError);return;}
@@ -250,10 +262,12 @@ final class TerminalLicenseManager {
         }catch(java.security.GeneralSecurityException|IllegalArgumentException unavailable){
             recoveryMessage="本机标识或备份校验未通过，请重试或从授权台账查原码。";
         }catch(Exception|LinkageError unavailable){
-            recoveryMessage="暂时无法连接平台找回原码，请确认已登录并联网后重试。";
+            originalError=TerminalActivationGate.LOOKUP_TIMEOUT;
+            recoveryMessage="暂时无法连接平台，网络恢复后自动复查。";
         }finally{
             lookingUp=false;
         }
+        if(!gate.active(request))return;
         if(!owner.equals(runtime.licenseOwner())){
             recoveryMessage="账号已变更，请重新找回原授权。";
         }else if(!verified.isEmpty()){
@@ -396,12 +410,106 @@ final class TerminalLicenseManager {
     void attach(Listener value){listener=value;publish();}
     void detach(Listener value){if(listener==value)listener=null;}
     private void publish(){main.post(()->{Listener view=listener;if(view!=null)view.changed(gate.state());});}
+    // Use a monotonic deadline on the main loop, independent of the serial SDK
+    // executor. A suspended phone checks the same deadline as soon as it wakes.
+    private long retryDue, nextSignal, scheduledGeneration;
+    private int failures;
+    private boolean retryQueued, automaticSource;
+    // Missing replies never allow a new activation. Only an explicit
+    // transport error releases an automatic retry of the stored license.
+    private int transportErrors;
+    private boolean confirmedTransport;
+    private volatile long pendingOnline;
+    boolean waitingForOnline(){return pendingOnline!=0&&!gate.state().authorized();}
+    private boolean watch(long request,int stage){
+        long delay=gate.arm(request,stage,android.os.SystemClock.elapsedRealtime());
+        if(delay==0)return false;
+        main.postDelayed(()->resumeChecks(false),delay);
+        return true;
+    }
+    private synchronized void queueRetry(){
+        TerminalActivationGate.State s=gate.state();
+        if(!"FAILED".equals(s.phase)||!TerminalActivationGate.transientFailure(s.error)
+                ||scheduledGeneration==s.generation||replacing)return;
+        long wait=TerminalActivationGate.retryDelay(failures);
+        failures=Math.min(failures+1,6);
+        scheduledGeneration=s.generation;
+        retryDue=android.os.SystemClock.elapsedRealtime()+wait;
+        main.postDelayed(()->resumeChecks(false),wait);
+    }
+    synchronized void networkAvailable(){
+        // Called by refreshNetwork only for a newly validated route.
+        if(confirmedTransport&&pendingOnline==0)transportErrors=0;
+        resumeChecks(true);
+    }
+    private synchronized void resumeChecks(boolean signal){
+        if(replacing)return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(gate.expire(now)){
+            lookingUp=false;
+            TerminalRuntime.get(context).sdkAuthorization("ERROR");
+            publish();
+            queueRetry();
+        }
+        TerminalActivationGate.State s=gate.state();
+        if(!"FAILED".equals(s.phase)||!TerminalActivationGate.transientFailure(s.error)
+                ||s.generation!=scheduledGeneration||retryQueued)return;
+        if(now<retryDue && (!signal||now<nextSignal))return;
+        nextSignal=now+2_000;
+        retryQueued=true;
+        worker.execute(()->retryOnWorker(s.generation));
+    }
+    private synchronized void retryOnWorker(long generation){
+        retryQueued=false;
+        TerminalActivationGate.State s=gate.state();
+        if(replacing||generation!=s.generation||!"FAILED".equals(s.phase))return;
+        // An online request without a final callback has an unknown outcome.
+        // Re-read real native status or signed files only. Never submit it again.
+        // A confirmed transport error may retry the normal startup path; a
+        // manually entered credential is never retained for an automatic retry.
+        boolean verifyOnly=pendingOnline!=0 || !automaticSource || transportErrors>=4
+                || (s.error==TerminalActivationGate.ONLINE_TIMEOUT&&!confirmedTransport);
+        startWith(null,false,true,verifyOnly);
+    }
+    private synchronized boolean beginOnline(long request) {
+        if(pendingOnline!=0||!watch(request,TerminalActivationGate.ONLINE_TIMEOUT))return false;
+        pendingOnline=request;
+        confirmedTransport=false;
+        return true;
+    }
+    private void onlineReply(long request,String code,int error){
+        synchronized(this){
+            if(pendingOnline!=request)return;
+            pendingOnline=0;
+            confirmedTransport=TerminalActivationGate.transportFailure(error);
+            if(confirmedTransport)transportErrors++;
+            else transportErrors=0;
+        }
+        if(gate.active(request))complete(request,code,error);
+        else {publish();resumeChecks(true);}
+    }
+    private void sendToSdk(long request,String code,String batch){
+        if(!TerminalRuntime.get(context).syncConnected()){
+            complete(request,"",TerminalActivationGate.LOOKUP_TIMEOUT);
+            return;
+        }
+        if(!beginOnline(request))return;
+        try {
+            Callback callback=(error,message)->worker.execute(()->onlineReply(request,code,error));
+            if(!code.isEmpty())auth.initLicenseOnLine(context,code,callback);
+            else auth.initLicenseBatchLine(context,batch,callback);
+        }catch(RuntimeException|LinkageError failure){
+            onlineReply(request,code,failure instanceof LinkageError?-2001:-2002);
+        }
+    }
     void startIfIdle(){
         TerminalActivationGate.State current=gate.state();
         if("IDLE".equals(current.phase)||("FAILED".equals(current.phase)&&current.error==NO_LICENSE_FILE))tryAutomatic();
         else if(current.authorized())worker.execute(()->queueBackup(false));
     }
     void refreshConfirmedAuthorization(){
+        resumeChecks(true);
+        if(TerminalActivationGate.transientFailure(gate.state().error))return;
         if(replacing||change.interrupted()||change.switched()||change.pending()||!"FAILED".equals(gate.state().phase))return;
         worker.execute(()->{
             if(!"FAILED".equals(gate.state().phase)||!nativeAuthorizationPassed())return;
@@ -417,18 +525,25 @@ final class TerminalLicenseManager {
     boolean start(String raw){
         return startWith(TerminalActivationGate.normalizeCode(raw),false);
     }
-    private synchronized boolean startWith(String code,boolean findOnly){
+    private boolean startWith(String code,boolean findOnly){
+        return startWith(code,findOnly,false,false);
+    }
+    private synchronized boolean startWith(String code,boolean findOnly,boolean retry,boolean verifyOnly){
+        if(pendingOnline!=0&&!verifyOnly){resumeChecks(true);return false;}
         if(replacing||((change.pending()||change.interrupted())&&(code!=null||findOnly)))return false;
         replacementStatus="";
         long request=gate.start();if(request==0)return false;
+        if(!retry){failures=0;transportErrors=0;confirmedTransport=false;automaticSource=code==null;}
+        watch(request,TerminalActivationGate.LOOKUP_TIMEOUT);
         lastAttempt=System.currentTimeMillis();recoveryMessage="";recoveryOwner="";authorizationSource="";persistenceWarning="";
         activationOwner=TerminalRuntime.get(context).licenseOwner();
         TerminalRuntime.get(context).sdkAuthorization("CHECKING");publish();
         worker.execute(()->{
             try{
+                if(!gate.active(request))return;
                 PreferencesUtil.initPrefs(context);
                 if(change.interrupted()||change.pending()||(change.switched()&&code==null&&!findOnly)){
-                    if(!gate.checkStoredLicense(request))return;
+                    if(!gate.checkStoredLicense(request)||!watch(request,TerminalActivationGate.LOCAL_TIMEOUT))return;
                     String restored;
                     try{
                         restored=change.interrupted()?change.activateStaged(true):
@@ -452,13 +567,20 @@ final class TerminalLicenseManager {
                     acceptNativeAuthorization(request);
                     return;
                 }
+                if(!gate.active(request))return;
+                if(verifyOnly){
+                    if(hasLicensePair(change.active())){
+                        verifyStoredLicense(request,change.active(),"","",true);
+                    }else complete(request,"",TerminalActivationGate.ONLINE_TIMEOUT);
+                    return;
+                }
                 if(findOnly){recover(request,NO_LICENSE_FILE);return;}
                 String online=code==null?savedCode():code;
                 String batch=online.isEmpty()?PreferencesUtil.getString("activate_batch_key",""):"";
                 if(online.isEmpty()&&batch.isEmpty())batch=PreferencesUtil.getString("activate_batchline_key","");
                 File files=change.active();
                 if(code==null&&hasLicensePair(files)){
-                    verifyStoredLicense(request,files,online,batch);
+                    verifyStoredLicense(request,files,online,batch,false);
                     return;
                 }
                 if(code==null&&online.isEmpty()&&batch.isEmpty()&&!hasLocalAuthorization()){
@@ -471,16 +593,16 @@ final class TerminalLicenseManager {
         });
         return true;
     }
-    private void verifyStoredLicense(long request,File files,String online,String batch){
-        if(!gate.checkStoredLicense(request))return;
+    private void verifyStoredLicense(long request,File files,String online,String batch,boolean verifyOnly){
+        if(!gate.checkStoredLicense(request)||!watch(request,TerminalActivationGate.LOCAL_TIMEOUT))return;
         publish();
         if(auth==null)auth=new BdFaceAuth();
         AtomicBoolean replied=new AtomicBoolean();
         auth.initLicenseOffLine(context,files.getAbsolutePath(),SDK_ONLINE_KEY,(error,message)->{
-            if(replied.compareAndSet(false,true))worker.execute(()->finishStoredLicense(request,online,batch,error));
+            if(replied.compareAndSet(false,true))worker.execute(()->finishStoredLicense(request,online,batch,error,verifyOnly));
         });
     }
-    private void finishStoredLicense(long request,String online,String batch,int error){
+    private void finishStoredLicense(long request,String online,String batch,int error,boolean verifyOnly){
         if(gate.state().generation!=request||!gate.state().busy())return;
         if(error==0){
             authorizationSource="本机授权文件";
@@ -493,6 +615,8 @@ final class TerminalLicenseManager {
             complete(request,verifiedCode,0);
         }else if(nativeAuthorizationPassed()){
             acceptNativeAuthorization(request);
+        }else if(verifyOnly){
+            complete(request,"",pendingOnline!=0?TerminalActivationGate.ONLINE_TIMEOUT:error);
         }else if((!online.isEmpty()||!batch.isEmpty()||hasLocalAuthorization())&&gate.retryAfterStoredCheck(request)){
             prepare(request,online,batch);
         }else if(gate.retryAfterStoredCheck(request)){
@@ -510,24 +634,23 @@ final class TerminalLicenseManager {
             boolean fingerprintReady=device!=null&&!device.trim().isEmpty();
             int action=gate.fingerprint(request,fingerprintReady);publish();
             if(action==TerminalActivationGate.RETRY){worker.schedule(()->prepare(request,code,batch),1,TimeUnit.SECONDS);return;}
-            if(action==TerminalActivationGate.FAILED){TerminalRuntime.get(context).sdkAuthorization("ERROR");return;}
+            if(action==TerminalActivationGate.FAILED){TerminalRuntime.get(context).sdkAuthorization("ERROR");queueRetry();return;}
             if(action!=TerminalActivationGate.READY)return;
-            worker.schedule(()->{if(gate.slow(request))publish();},60,TimeUnit.SECONDS);
-            Callback callback=(error,message)->worker.execute(()->complete(request,code,error));
-            if(!code.isEmpty())auth.initLicenseOnLine(context,code,callback);
-            else if(!batch.isEmpty())auth.initLicenseBatchLine(context,batch,callback);
+            if(!code.isEmpty()||!batch.isEmpty())sendToSdk(request,code,batch);
             else restoreSdkLicense(request,device);
         }catch(LinkageError e){complete(request,code,-2001);}catch(RuntimeException e){complete(request,code,-2002);}
     }
     private void restoreSdkLicense(long request,String device){
         String candidate=sdkLicenseCandidate(device);
         if(!candidate.isEmpty()){
-            auth.initLicenseOnLine(context,candidate,(error,message)->worker.execute(()->complete(request,candidate,error)));
+            sendToSdk(request,candidate,"");
             return;
         }
+        if(!watch(request,TerminalActivationGate.LOCAL_TIMEOUT))return;
         AtomicBoolean answered=new AtomicBoolean();
         auth.initLicenseOffLine(context,(error,message)->{
             if(answered.compareAndSet(false,true))worker.execute(()->{
+                if(!gate.active(request))return;
                 if(error!=0&&!nativeAuthorizationPassed()&&gate.retryAfterStoredCheck(request))recover(request,error);
                 else complete(request,"",error);
             });
@@ -592,6 +715,7 @@ final class TerminalLicenseManager {
             acceptNativeAuthorization(request);
             return;
         }
+        if(!gate.finish(request,error))return;
         if(error==0&&!code.isEmpty()){
             try{
                 android.content.SharedPreferences.Editor editor=context.getSharedPreferences("terminal_license",Context.MODE_PRIVATE).edit().putString("successful_code",code);
@@ -604,12 +728,11 @@ final class TerminalLicenseManager {
                 PreferencesUtil.putString(SDK_ONLINE_KEY,code);
             }catch(RuntimeException unavailable){persistenceWarning=TerminalActivationGate.describe(-2003);}
         }
-        if(!gate.finish(request,error))return;
         if(error==0){
             if(authorizationSource.isEmpty())authorizationSource="算法组件校验";
             applyAuthorization(code);
         }
-        else TerminalRuntime.get(context).sdkAuthorization("ERROR");
+        else {TerminalRuntime.get(context).sdkAuthorization("ERROR");queueRetry();}
         publish();
     }
     private void applyAuthorization(String code){

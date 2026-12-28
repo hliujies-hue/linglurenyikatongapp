@@ -99,6 +99,7 @@ class ReplaceUI {
         TerminalActivationGate.State state(){return gate.state();}
         boolean eligible=true,pending,replacing;
         String message="";
+        boolean waitingForOnline(){return false;}
         boolean canReplace(){return eligible;}
         boolean canRetryBackup(){return pending && state().authorized();}
         boolean replacing(){return replacing;}

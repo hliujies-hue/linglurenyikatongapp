@@ -7,6 +7,7 @@ root = Path(__file__).resolve().parents[1]
 path = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal/TerminalRuntime.java"
 source = path.read_text(encoding="utf-8")
 methods = source[source.index("    private Object activeNetwork("):source.index("    public String overview(")]
+methods += source[source.index("    public String communicationStatus()"):source.index("    boolean connectionChecking()")]
 harness = r'''
 import com.lingluren.yikatong.terminal.TerminalSdkContract;
 public class OnlineOnlyTest {
@@ -38,6 +39,21 @@ public class OnlineOnlyTest {
     boolean ready,loginExpired,platformSynced=true,settingsOpen,scanning,restoringRecords;
     long networkEpoch,readyNetworkEpoch,pendingEvents,lastHeartbeat=999;
     int stops;
+    interface Listener { void communication(String value); }
+    String message="";
+    Listener listener=value->message=value;
+    static class Handler {void post(Runnable task){task.run();}}
+    final Handler main=new Handler();
+    boolean syncConnected(){return networkIdentity!=null;}
+    static class Presence { String status(){return "平台通信：在线";} }
+    final Presence presence=new Presence();
+    static class TerminalLicenseManager{
+        static TerminalLicenseManager get(OnlineOnlyTest self){return self.watch;}
+        void networkAvailable(){calls++;}
+        int calls;
+    }
+    final OnlineOnlyTest context=this;
+    final TerminalLicenseManager watch=new TerminalLicenseManager();
     boolean hasSession,library=true;
     boolean libraryReady(){return library;}
     String platformReachability="",sessionRestoreBlock="";int refreshes;
@@ -61,6 +77,7 @@ public class OnlineOnlyTest {
         long oldEpoch=r.networkEpoch;
         r.connectivity.active=null;r.refreshNetwork();
         check(!r.ready()&&!r.scanning&&r.stops==2,"disconnect did not stop scanning");
+        check(r.message.contains("网络断开")&&!r.message.contains("在线"),"maintenance still shows an outdated heartbeat");
         r.connectivity.active=new Network();r.refreshNetwork();
         r.readyNetworkEpoch=oldEpoch;r.ready=true;
         check(!r.ready()&&!r.scanning,"late pre-disconnect heartbeat restarted admission");

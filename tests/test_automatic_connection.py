@@ -52,6 +52,7 @@ public class TerminalRuntime {
     }
     final TerminalRuntime runtime=this;
     final Presence presence=new Presence();
+ String communicationStatus(){return presence.status();}
     final Handler main=new Handler();
     final Box status=new Box(),license=new Box(),loginConnection=new Box(),login=new Box(),user=new Box(),entry=new Box(),modify=new Box(),password=new Box();
     Listener listener;

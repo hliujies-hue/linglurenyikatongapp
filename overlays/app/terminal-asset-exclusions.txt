@@ -4,6 +4,7 @@ terminal-device-20261023.png
 terminal-landscape.png
 terminal-header-blue.png
 terminal-result-mint.png
+voice/dailyLimit.wav
 voice/denied.wav
 voice/expired.wav
 voice/intervalLong.wav

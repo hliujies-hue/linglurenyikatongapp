@@ -53,7 +53,12 @@ public class SharedPreferences {
  }
 }''',
 "android/os/Looper.java": "package android.os; public class Looper { public static Looper getMainLooper(){return new Looper();} }",
-"android/os/Handler.java": "package android.os; public class Handler { public Handler(Looper l){} public void post(Runnable r){r.run();} }",
+"android/os/SystemClock.java": """package android.os; public final class SystemClock {
+ public static volatile long now=100000;
+ public static long elapsedRealtime(){return now;}
+ public static void advance(long ms){now+=ms;Handler.fire();}
+}""",
+"android/os/Handler.java": "package android.os; public class Handler { public Handler(Looper l){} public void post(Runnable r){r.run();} static final java.util.Map<Runnable,Long> tasks=new java.util.concurrent.ConcurrentHashMap<>();public void postDelayed(Runnable r,long ms){ tasks.put(r,SystemClock.now+ms); } public static void fire(){tasks.forEach((r,t)->{if(t<=SystemClock.now&&tasks.remove(r,t))r.run();});}public static void clear(){tasks.clear();} }",
 "android/os/Environment.java": '''package android.os;
 import java.io.File;
 public class Environment {
@@ -115,6 +120,8 @@ import android.content.Context;
 public class TerminalRuntime {public static final TerminalRuntime instance=new TerminalRuntime();public volatile int authorized;public volatile String backedUp="";
 public static TerminalRuntime get(Context c){return instance;}public void sdkAuthorization(String status,String code){if(code!=null&&!code.isEmpty()){if(!status.equals("AUTHORIZED"))throw new AssertionError("unverified code uploaded");backedUp=code;}}
 public void sdkAuthorization(String status){}
+ public volatile boolean connected=true;
+ public boolean syncConnected(){return connected;}
 public void authorize(){authorized++;}
 volatile String fingerprintSummary="";
 void reportHardwareFingerprintSummary(String summary){fingerprintSummary=summary;}
@@ -225,7 +232,130 @@ public class LicensePersistenceTest {
   check(recovered.tryAutomatic(),"interrupted callback recovery");
   waitFor(()->recovered.backupStatus().contains("SQ00000002"));
   check(recovered.state().authorized()&&BdFaceAuth.calls==calls&&saved(expired).equals(next),"recovery consumed extra activation");
+  // A delayed vendor callback may be lost even though the candidate files
+  // and SDK have already converged. Neither is sufficient on its own.
+  android.os.Handler.clear();
+  Context delayed=new Context();
+  rt.owner="";AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  AndroidLicenser.actual="";
+  TerminalLicenseManager changing=fresh(delayed);
+  begin(changing,prior).onResponse(0,"");waitFor(()->changing.state().authorized()&&saved(delayed).equals(prior));
+  rt.owner="session-rotate"; AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;
+  AndroidLicenser.actual=prior;
+  BdFaceAuth.callback=null;check(changing.replace(next,"a".repeat(64)),"delayed replacement");
+  waitFor(()->BdFaceAuth.callback!=null);candidate(next);calls=BdFaceAuth.calls;
+  Callback lost=BdFaceAuth.callback;
+  android.os.SystemClock.advance(TerminalActivationGate.ONLINE_MS);
+  waitFor(()->"SLOW".equals(changing.state().phase));Thread.sleep(20);
+  check(rt.paused&&!changing.state().authorized()&&saved(delayed).equals(prior),"old native status confirmed replacement");
+  AndroidLicenser.actual=next;
+  android.os.SystemClock.advance(16_000);
+  waitFor(()->changing.backupStatus().contains("SQ00000002"));
+  lost.onResponse(290002,"");Thread.sleep(20);
+  check(!rt.paused&&changing.state().authorized()&&saved(delayed).equals(next)&&calls==BdFaceAuth.calls,"late error changed verified replacement");
   System.out.println("PASS: existing and expired serial, denied preflight, duplicate tap, vendor rejection, old active key, interrupted write, lost receipt, backup replay on restart");
+ }
+ static void recovery(String good)throws Exception{
+  android.os.Handler.clear();
+  TerminalRuntime.instance.owner="";
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  AndroidLicenser.actual="";
+  PreferencesUtil.value=good;
+  Context c=new Context();
+  check(c.getFilesDir().mkdirs(),"storage");
+  new java.io.File(c.getFilesDir(),"license.key").createNewFile();
+  new java.io.File(c.getFilesDir(),"license.ini").createNewFile();
+  TerminalLicenseManager m=fresh(c);
+  int calls=BdFaceAuth.calls;
+  Callback lost=begin(m,null);
+  android.os.SystemClock.advance(TerminalActivationGate.LOCAL_MS-1);
+  check(m.state().busy(),"early timeout");
+  android.os.SystemClock.advance(1);
+  check(!m.state().busy()&&m.state().error==TerminalActivationGate.LOCAL_TIMEOUT,"missing file callback");
+  android.os.SystemClock.advance(TerminalActivationGate.retryDelay(0));
+  waitFor(()->BdFaceAuth.callback!=lost);
+  Callback current=BdFaceAuth.callback;
+  lost.onResponse(0,"");
+  Thread.sleep(30);
+  check(!m.state().authorized()&&m.state().busy()&&calls==BdFaceAuth.calls,"old offline reply leaked across attempts");
+  current.onResponse(0,"");
+  waitFor(()->m.state().authorized());
+  android.os.Handler.clear();
+  Context clean=new Context();
+  final TerminalLicenseManager online=fresh(clean);
+  Callback late=begin(online,null);
+  check(BdFaceAuth.calls==++calls,"one online method");
+  android.os.SystemClock.now+=TerminalActivationGate.ONLINE_MS+4000;
+  online.refreshConfirmedAuthorization(); // suspended timer, wake before handler fires
+  waitFor(()->!online.state().busy()&&online.state().generation>=2);
+  for(int i=0;i<20;i++)online.networkAvailable();
+  check(!online.start(good)&&calls==BdFaceAuth.calls&&!online.state().authorized(),"no resubmission");
+  late.onResponse(0,"");
+  Thread.sleep(30);
+  check(!online.state().authorized()&&saved(clean).isEmpty(),"late success must not save or authorize");
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.SUCCESS;
+  android.os.SystemClock.now+=3000;
+  online.networkAvailable();
+  waitFor(()->online.state().authorized());
+  check(calls==BdFaceAuth.calls&&saved(clean).isEmpty(),"only genuine native recovery");
+  late.onResponse(290002,"");
+  android.os.SystemClock.advance(100000);
+  check(online.state().authorized(),"stale callback or timer replaced newer result");
+  android.os.Handler.clear();
+  AndroidLicenser.status=AndroidLicenser.ErrorCode.LICENSE_NOT_INIT_ERROR;
+  PreferencesUtil.value=good;
+  TerminalLicenseManager transientFailure=fresh(new Context());
+  Callback offline=begin(transientFailure,null);
+  offline.onResponse(1009,"");
+  waitFor(()->!transientFailure.state().busy());Thread.sleep(20);
+  transientFailure.networkAvailable();
+  waitFor(()->BdFaceAuth.callback!=offline);
+  check(BdFaceAuth.calls==calls+2,"transport retry not coalesced");
+  Callback permanent=BdFaceAuth.callback;
+  permanent.onResponse(290002,"");
+  waitFor(()->!transientFailure.state().busy());
+  transientFailure.networkAvailable();android.os.SystemClock.advance(120000);
+  check(transientFailure.state().error==290002&&BdFaceAuth.calls==calls+2,"invalid license retried");
+  android.os.Handler.clear();
+  TerminalRuntime.instance.connected=false;
+  int beforeOffline=BdFaceAuth.calls;
+  TerminalLicenseManager disconnected=fresh(new Context());
+  check(disconnected.tryAutomatic(),"offline start");
+  waitFor(()->!disconnected.state().busy());
+  check(disconnected.state().error==TerminalActivationGate.LOOKUP_TIMEOUT&&BdFaceAuth.calls==beforeOffline,"offline submitted an activation");
+  TerminalRuntime.instance.connected=true;
+  Thread.sleep(20);
+  disconnected.networkAvailable();
+  waitFor(()->BdFaceAuth.calls==beforeOffline+1);
+  Callback timeout=BdFaceAuth.callback;
+  android.os.SystemClock.advance(TerminalActivationGate.ONLINE_MS);
+  disconnected.networkAvailable();
+  waitFor(()->!disconnected.state().busy());
+  check(BdFaceAuth.calls==beforeOffline+1&&!disconnected.state().authorized(),"uncertain activation repeated");
+  timeout.onResponse(1009,"");waitFor(()->!disconnected.waitingForOnline());
+  android.os.SystemClock.now+=3000;
+  disconnected.networkAvailable();
+  waitFor(()->BdFaceAuth.calls==beforeOffline+2);
+  check(!disconnected.state().authorized(),"transport error counted as success");
+  // A weak route must not spin. Local checks continue while a new route
+  // can recover a previously confirmed transport failure.
+  for(int attempt=1;attempt<=4;attempt++){
+    int n=BdFaceAuth.calls;
+    BdFaceAuth.callback.onResponse(1011,"");
+    waitFor(()->!disconnected.state().busy());Thread.sleep(20);
+    android.os.SystemClock.advance(62000);
+    if(attempt<4)waitFor(()->BdFaceAuth.calls==n+1);
+    else {Thread.sleep(30);check(BdFaceAuth.calls==n,"transport attempts not bounded");}
+  }
+  check(!disconnected.state().authorized(),"transport failure authorized");
+  int bounded=BdFaceAuth.calls;
+  android.os.SystemClock.now+=3000;
+  disconnected.networkAvailable();
+  waitFor(()->BdFaceAuth.calls==bounded+1);
+  BdFaceAuth.callback.onResponse(0,"");
+  waitFor(()->disconnected.state().authorized());
+  check(BdFaceAuth.calls==bounded+1,"network retry duplicated");
+  System.out.println("PASS: local and online deadline, sleep/resume, route change, stale callback, native confirmation and permanent failure");
  }
  public static void main(String[] args)throws Exception{try{
   String good="ABCD-EF12-GH34-JK56",bad="WRNG-WRNG-WRNG-WRNG";
@@ -356,6 +486,7 @@ public class LicensePersistenceTest {
   }
   System.out.println("PASS: first backup, delayed receipt, same-device reinstall, original serial, real callback gate, wrong-device and tamper rejection");
   rotation(good);
+  recovery(good);
   for(int error:new int[]{1005,1007,1006,1009,1011,1010,290004,290009,290002,290003,290008,11,290006,7,8,9,14,12,13,-2001,-2002,-2003,999}){
    String text=TerminalActivationGate.describe(error);check(!text.contains("百度")&&!text.contains("SDK"),"product terms in errors");}
   System.out.println("PASS: SDK-local automatic modes, first-time input, code retention, stale callbacks, save failure and per-device-only reporting");

@@ -89,6 +89,8 @@ public class TerminalOnboardingTest {
     private final Gate gate=new Gate();
     private final Handler main=new Handler();
     private final Presence presence=new Presence();
+    boolean syncConnected(){return true;}
+    String communicationStatus(){return presence.status();}
     private final List<String> calls=new ArrayList<>();
     private JSONObject session;
     private Listener listener=status->{};
@@ -211,7 +213,7 @@ public class TerminalOnboardingTest {
         activation.fingerprint(request,true);
         check(home.authorizationStatus(activation.state()).equals("校验中"),"real verification should be described as ongoing");
         activation.slow(request);
-        check(home.authorizationStatus(activation.state()).equals("等待回调"),"slow verification was not distinguished");
+        check(home.authorizationStatus(activation.state()).equals("自动复查中"),"slow verification was not distinguished");
         activation.finish(request,1005);
         check(home.authorizationStatus(activation.state()).equals("未就绪")
             && home.libraryStatus(activation.state()).equals("待授权")

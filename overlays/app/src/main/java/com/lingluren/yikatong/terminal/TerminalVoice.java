@@ -14,6 +14,7 @@ enum TerminalVoice {
     NOT_OPEN("notOpened", "未开通", "年票未开通"),
     INACTIVE("notEffective", "待生效", "年票未生效"),
     EXPIRED("expired", "已过期", "年票已过期"),
+    DAILY("dailyLimit", "今日重复入园", "您今天已入园，请勿重复入园", "quota", "入园异常，联系年票客服"),
     QUOTA("quota", "次数限制", "入园异常，联系年票客服", "quotaDefault", "已达到入园次数限制"),
     POINT("singlePoint", "单点入园", "单点入园限制，您已在其他入口入园", "pointDefault", "单点入园限制，请使用原核验入口"),
     RESTRICTED("restricted", "入园权限", "当前年票不具备入园权限"),

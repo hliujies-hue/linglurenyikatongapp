@@ -15,7 +15,10 @@ assert [section.index(x) for x in links] == sorted(section.index(x) for x in lin
 assert 'private static final String CONNECTION_DIAGNOSTICS="连接与诊断页";' in src
 assert 'root=page(CONNECTION_DIAGNOSTICS);' in src and 'APP版本与更新' not in src
 assert 'maintenanceDiagnostic=null;' in src
-assert 'if(maintenancePage){refreshDiagnosticLabel();' in src
+assert 'if(maintenancePage){updateMaintenanceConnection(runtime.communicationStatus());' in src
+assert '!connected?"网络断开":online?"在线"' in src
+home = src[src.index("private String connectionLabel()"):src.index("private Runnable pendingConnectionCheck")]
+assert home.index('!runtime.syncConnected()') < home.index("runtime.connectionHealthy()")
 assert 'void updateMaintenanceConnection(String value){\n        refreshDiagnosticLabel();' in src
 assert 'diagnosticMenuRow=link' in src and 'diagnosticMenuRow=null' in src
 assert 'row=diagnosticMenuRow' in src and 'maintenanceDiagnostic.getParent()' not in src

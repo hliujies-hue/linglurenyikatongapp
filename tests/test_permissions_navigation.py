@@ -25,6 +25,9 @@ assert "showAccount()" not in admin_return and "runtime.endSettings()" in admin_
 assert "TerminalApplication.lock()" in admin_return and "resumeOperations()" in admin_return
 assert "resumeOperations();" in part(activity, "void onResume()", "void onPause()")
 panel = part(activity, "private void showPermissions()", "private boolean cameraAllowed()")
+assert "自启动" not in panel and "AUTOSTART" not in panel and "打开应用信息" not in panel
+assert all(("fields.put(Item."+name+",") in panel for name in ("CAMERA","NOTIFICATIONS","BATTERY","BACKGROUND","INSTALL"))
+assert "openAppPermissions()" in activity and "this::openOperations" in activity
 assert "requestCamera(false)" in panel and "showScan" not in panel and "requestCamera(true)" not in panel
 assert 'menu(menus,"APP权限管理",this::showPermissions)' in activity
 assert 'menu(menus,"运维配置管理",this::openOperations)' in activity

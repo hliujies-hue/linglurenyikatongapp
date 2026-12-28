@@ -100,7 +100,7 @@ public final class TerminalRuntime {
                 if(pendingConfig==this)pendingConfig=null;
             }
             Listener view=listener;
-            if(view!=null)view.communication(presence.status());
+            if(view!=null)view.communication(communicationStatus());
             for(Done done:callbacks)done.done(error);
         }
     }
@@ -159,11 +159,11 @@ public final class TerminalRuntime {
     }
 
     String platformReachability(){return platformReachability;}
-    boolean platformReachable(){return "平台地址可访问".equals(platformReachability);}
+    boolean platformReachable(){return syncConnected()&&"平台地址可访问".equals(platformReachability);}
     private synchronized void reportPlatformReachability(String origin,String message){
         if(!origin.equals(configOrigin)||platformReachability.equals(message))return;
         platformReachability=message;
-        main.post(()->{Listener view=listener;if(view!=null)view.communication(presence.status());});
+        main.post(()->{Listener view=listener;if(view!=null)view.communication(communicationStatus());});
     }
     private String terminalRateProof(String origin){
         JSONObject current=session;
@@ -355,7 +355,7 @@ public final class TerminalRuntime {
         connectivity=(ConnectivityManager)context.getSystemService(Context.CONNECTIVITY_SERVICE);
         networkIdentity=activeNetwork();
         store.migrationListener((table,count)->emit("正在升级本机数据加密："+("faces".equals(table)?"人脸特征":"events".equals(table)?"核验记录":"sessions".equals(table)?"账号会话":"设备配置")+"，已处理至编号 "+count+"；请保持应用运行，完成后自动恢复"));
-        presence=new TerminalPresence(context,store,text->{Listener view=listener;if(view!=null)view.communication(text);});
+        presence=new TerminalPresence(context,store,text->{Listener view=listener;if(view!=null)view.communication(communicationStatus());});
         // This application-scoped runtime and receiver both live for the process lifetime.
         context.registerReceiver(new BroadcastReceiver(){
             @Override public void onReceive(Context context,Intent intent){refreshNetwork();}
@@ -446,7 +446,7 @@ public final class TerminalRuntime {
         persistPlatformOrigin(normalized);
         configureConnection(normalized,checked);
     }
-    public void attach(Listener value){listener=value;emit(lastStatus);value.communication(presence.status());}
+    public void attach(Listener value){listener=value;emit(lastStatus);value.communication(communicationStatus());}
     public void detach(Listener value){if(listener==value)listener=null;pauseCamera();}
     private void configureConnection(String origin){configureConnection(TerminalEndpointPolicy.requestOrigin(origin),null);}
     private synchronized void configureConnection(String normalized,Done checked){
@@ -534,12 +534,17 @@ public final class TerminalRuntime {
         if(connection!=client||!owner.equals(licenseOwner()))throw new IllegalStateException("账号已切换，请重试");
         return new TerminalLicensePacket.Reply(result.getString("state"),result.optString("number"),result.optString("envelope"),result.optString("checksum"));
     }
-    public String communicationStatus(){return presence.status();}
+    public String communicationStatus(){
+        String status=presence.status();
+        if(!syncConnected()&&!status.contains("已停用")&&!status.contains("设备已删除"))
+            return "平台通信：网络断开，等待自动重连";
+        return status;
+    }
     boolean connectionChecking(){
         return pendingConfig!=null||presence.checking();
     }
     boolean connectionHealthy(){
-        return platformReachable()&&presence.online();
+        return platformReachable()&&presence.online()&&!presence.status().contains("已停用");
     }
     public void retryConnection(){
         if(!sessionRestoreBlock.isEmpty()){actor.execute(this::restoreSession);return;}
@@ -597,12 +602,16 @@ public final class TerminalRuntime {
         ready=false;
         networkEpoch++;
         networkIdentity=active;
+        // Presence is a heartbeat, not a live route. Refresh pages immediately
+        // even when the last successful heartbeat is still in its valid window.
+        main.post(()->{Listener view=listener;if(view!=null)view.communication(communicationStatus());});
         pauseCamera();
         if(active==null){
             platformReachability="网络已断开，等待自动重连";
             emit("网络已断开，核验已暂停；待确认记录保留");
         }else {
             platformReachability="正在检查平台地址";
+            if(hasSession)TerminalLicenseManager.get(context).networkAvailable();
             emit((previous==null?"网络已恢复":"网络已切换")+"，正在重新确认平台核验条件；就绪后请手动开始核验");
             if(sessionRestoreBlock.isEmpty())retryConnection();
         }

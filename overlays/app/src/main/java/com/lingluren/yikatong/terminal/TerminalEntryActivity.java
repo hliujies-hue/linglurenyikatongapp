@@ -587,6 +587,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     private static final String[] ADMISSION_KEYS={"total","passedPeople","denied","notEffective"};
     private TextView[] admissionMetrics(LinearLayout box){
         return metricCells(box,new String[]{"核验人次","通过人数","拒绝人次","待生效"},
+            new String[]{"全部记录","人数去重","按次计","人数去重"},
             new String[]{"chart","person","close","clock"},new int[]{BLUE,0xff00a870,0xffed454f,0xffe88700});
     }
     private TextView summaryHeader(LinearLayout box,String heading,String detail){
@@ -605,6 +606,9 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         return caption;
     }
     private TextView[] metricCells(LinearLayout box,String[] labels,String[] icons,int[] colors){
+        return metricCells(box,labels,null,icons,colors);
+    }
+    private TextView[] metricCells(LinearLayout box,String[] labels,String[] hints,String[] icons,int[] colors){
         TextView[] values=new TextView[labels.length];
         int columns=compact()||getResources().getConfiguration().screenWidthDp<388?2:4;
         LinearLayout strip=null;
@@ -618,6 +622,10 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             cell.addView(value,new LinearLayout.LayoutParams(-1,-2));values[i]=value;
             TextView caption=text(labels[i],14,MUTED);caption.setGravity(Gravity.CENTER);
             cell.addView(caption,new LinearLayout.LayoutParams(-1,-2));
+            if(hints!=null){
+                TextView hint=text(hints[i],12,MUTED);hint.setGravity(Gravity.CENTER);
+                cell.addView(hint,new LinearLayout.LayoutParams(-1,-2));
+            }
             strip.addView(cell,new LinearLayout.LayoutParams(0,-2,1));
         }
         return values;
@@ -686,15 +694,24 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         refreshDiagnosticLabel();
         if(maintenanceConnection==null)return;
         boolean disabled=value.contains("已停用");
-        boolean online=runtime.syncConnected()&&!disabled&&value.startsWith("平台通信：在线");
-        boolean waiting=value.contains("等待")||value.contains("正在");
-        String label=disabled?"已停用":online?"在线":waiting?"连接中":"未连接";
+        boolean connected=runtime.syncConnected();
+        boolean online=connected&&!disabled&&runtime.platformReachable()&&value.startsWith("平台通信：在线");
+        boolean waiting=connected&&(value.contains("等待")||value.contains("正在")||runtime.connectionChecking());
+        String label=disabled?"已停用":!connected?"网络断开":online?"在线":waiting?"连接中":"未连接";
         maintenanceConnection.setText(label);
         maintenanceConnection.setTextColor(online?SUCCESS:waiting?MUTED:ALERT);
         maintenanceConnection.setBackground(background(online?0xffe6f8f1:waiting?0xffeff3f9:0xfffff0ed,0));
         maintenanceConnection.setContentDescription("设备状态，"+label);
     }
-    private String connectionLabel(){return runtime.communicationStatus().contains("：在线")?"平台在线":runtime.platformReachable()?"平台可达":"连接待确认";}
+    private String connectionLabel(){
+        String registration=runtime.communicationStatus();
+        if(registration.contains("已停用"))return "已停用";
+        if(registration.contains("设备已删除"))return "已删除";
+        if(!runtime.syncConnected())return "网络断开";
+        if(runtime.connectionHealthy())return "平台在线";
+        if(runtime.platformReachable())return "平台可达";
+        return runtime.connectionChecking()?"连接中":"等待重连";
+    }
     private Runnable pendingConnectionCheck;
     private void cancelConnectionCheck(){
         if(pendingConnectionCheck!=null)main.removeCallbacks(pendingConnectionCheck);
@@ -729,6 +746,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private String loginConnectionLabel(){
         String registration=runtime.communicationStatus();
+        if(!runtime.syncConnected())return "网络断开  ·  等待自动重连  ›";
         if(runtime.connectionHealthy())return "已连接平台  ·  查看诊断  ›";
         if("请检查平台连接地址".equals(runtime.platformReachability()))return "请检查平台连接地址  ›";
         if(!runtime.platformReachable())return runtime.connectionChecking()?"正在连接平台…  ›":"等待自动重连  ·  查看诊断  ›";
@@ -930,8 +948,6 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         divider(background);
         fields.put(Item.BATTERY,permissionRow(background,mi?"省电策略":"电池优化",
                 mi?"选择「无限制」，减少息屏中断":"允许本应用在后台运行",()->settings.open(Item.BATTERY)));
-        divider(background);
-        fields.put(Item.AUTOSTART,permissionRow(background,"自启动","在系统设置中允许年票核验端自启动",()->settings.open(Item.AUTOSTART)));
         if(Build.VERSION.SDK_INT>=28){
             divider(background);
             fields.put(Item.BACKGROUND,permissionRow(background,"后台运行","检查系统对应用的后台限制",()->settings.open(Item.BACKGROUND)));
@@ -939,9 +955,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         LinearLayout other=card(root);
         label(other,"更新与系统");
         fields.put(Item.INSTALL,permissionRow(other,"安装更新","仅在手动安装新版本时需要",()->settings.open(Item.INSTALL)));
-        divider(other);
-        menu(other,"打开应用信息",this::openAppPermissions);
-        root.addView(text("省电策略和自启动仅供维护时查看，请以系统设置为准。",14,MUTED));
+        root.addView(text("省电策略以系统设置为准。",14,MUTED));
         refreshPermissions=()->{
             for(java.util.Map.Entry<Item,TextView> entry:fields.entrySet()){
                 TerminalPermissionSettings.State value=settings.read(entry.getKey());
@@ -1334,7 +1348,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         updateLicenseBackup();
         boolean replacing=license.replacing(),pending=license.replacementPending();
-        boolean canReplace=license.canReplace(),processing=state.busy()||replacing;
+        boolean canReplace=license.canReplace(),processing=state.busy()||replacing||license.waitingForOnline();
         boolean retry=(state.authorized()||pending)&&license.canRetryBackup();
         boolean initial=!state.authorized()&&!pending&&!replacing;
         licenseRecovery.setText(state.authorized()||pending?"重试备份":"找回原授权");
@@ -1347,14 +1361,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         activate.setEnabled(!processing);
         activate.setVisibility(!state.authorized()&&!replacing?android.view.View.VISIBLE:android.view.View.GONE);
         manualActivation.setEnabled(!processing);
-        manualActivation.setVisibility(initial&&!canReplace?android.view.View.VISIBLE:android.view.View.GONE);
+        manualActivation.setVisibility(initial&&!canReplace&&!license.waitingForOnline()?android.view.View.VISIBLE:android.view.View.GONE);
         replaceActivation.setVisibility(canReplace&&!pending&&!replacing?android.view.View.VISIBLE:android.view.View.GONE);
         replaceActivation.setEnabled(!processing&&runtime.hasSession());
         String message;
         switch(state.phase){
             case "PREPARING":message=license.lookingUp()?"正在核对本机授权…":"正在初始化算法设备指纹（尝试 "+state.attempts+" / "+TerminalActivationGate.MAX_FINGERPRINT_ATTEMPTS+"），请稍候";break;
             case "VERIFYING":message="正在校验算法授权…";break;
-            case "SLOW":message="算法授权超过60秒尚未回调，后台仍在等待；为避免重复激活，暂不再次提交。可导出诊断；仍无响应时在系统应用信息中强行停止再重开，不要清除数据。";break;
+            case "SLOW":message="正在复查本机授权，请保持联网，无需重复操作。";break;
             case "FAILED":message=state.error==1005&&!license.recoveryMessage().isEmpty()?"请核对本机授权":TerminalActivationGate.describe(state.error);break;
             case "AUTHORIZED":message=("找回原授权".equals(license.authorizationSource())?"原授权已找回，算法校验通过":"算法授权已通过")+(license.persistenceWarning().isEmpty()?"":"\n"+license.persistenceWarning());break;
             default:message="算法授权未就绪";
@@ -1367,7 +1381,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
     }
     private String authorizationStatus(TerminalActivationGate.State state){
         if(state.authorized())return "已授权";
-        if("SLOW".equals(state.phase))return "等待回调";
+        if("SLOW".equals(state.phase)||TerminalActivationGate.transientFailure(state.error))return "自动复查中";
         return state.busy()?"校验中":"未就绪";
     }
     private String libraryStatus(TerminalActivationGate.State state){
@@ -2372,15 +2386,35 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             new String[]{"person","upload","clock","record"},new int[]{BLUE,0xff00a870,0xffe88700,0xff8a51db});
         final int version=pageVersion;
         showMaintenanceCounts(p);
-        menu(sync,"查看人员同步与核验回执",this::showSyncPage);
-        LinearLayout business=card(root);label(business,"入园数据");
-        menu(business,"景区入园统计",this::showStatistics);
-        LinearLayout menus=card(root);label(menus,"设备设置");
-        menu(menus,"语音播报设置",this::showVoiceSettings);
-        menu(menus,"APP权限管理",this::showPermissions);
-        menu(menus,CONNECTION_DIAGNOSTICS,this::showDiagnostics);
-        menu(menus,"运维配置管理",this::openOperations);
-        menu(menus,"APP版本更新",this::checkAppUpdate);
+        JSONArray configured=runtime.appConfig().optJSONArray("maintenanceMenu");
+        String[] ids=null;
+        if(configured!=null && configured.length()<=7){
+            ids=new String[configured.length()];
+            for(int i=0;i<ids.length;i++)ids[i]=configured.optString(i,"");
+        }
+        java.util.List<String> order=TerminalAppPolicy.maintenanceMenu(ids);
+        LinearLayout menus=null;
+        for(String key:order){
+            if("sync".equals(key)&&menus==null&&"sync".equals(order.get(0))){
+                menu(sync,"查看人员同步与核验回执",this::showSyncPage);
+                continue;
+            }
+            if("entries".equals(key)&&menus==null){
+                LinearLayout business=card(root);label(business,"入园数据");
+                menu(business,"景区入园统计",this::showStatistics);
+                continue;
+            }
+            if(menus==null){menus=card(root);label(menus,"设备设置");}
+            switch(key){
+                case "sync": menu(menus,"查看人员同步与核验回执",this::showSyncPage);break;
+                case "entries": menu(menus,"景区入园统计",this::showStatistics);break;
+                case "voice": menu(menus,"语音播报设置",this::showVoiceSettings);break;
+                case "permissions": menu(menus,"APP权限管理",this::showPermissions);break;
+                case "diagnostics": menu(menus,CONNECTION_DIAGNOSTICS,this::showDiagnostics);break;
+                case "operations": menu(menus,"运维配置管理",this::openOperations);break;
+                case "updates": menu(menus,"APP版本更新",this::checkAppUpdate);break;
+            }
+        }
         LinearLayout actions=card(root);
         menu(actions,"账号退出登录",()->{
             String owner=runtime.currentSessionId();
@@ -2679,14 +2713,14 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         filters.addView(range);
         LinearLayout quick=new LinearLayout(this);filters.addView(quick);
-        Button query=action(root,"查询入园人数",()->{},true);
+        Button query=action(root,"查询入园统计",()->{},true);
         LinearLayout results=new LinearLayout(this);results.setOrientation(LinearLayout.VERTICAL);root.addView(results);
         android.view.View.OnClickListener date=v->{
             Button button=(Button)v;String[] parts=button.getText().toString().split("-");
             DatePickerDialog dialog=new DatePickerDialog(this,dialogTheme(),(picker,y,m,d)->{
                 if(version!=pageVersion||!runtime.hasSession())return;
                 button.setText(String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d));
-                results.removeAllViews();status.setText("日期已更改，请点击查询入园人数");
+                results.removeAllViews();status.setText("日期已更改，请点击查询入园统计");
             },Integer.parseInt(parts[0]),Integer.parseInt(parts[1])-1,Integer.parseInt(parts[2]));
             dialog.getDatePicker().setMaxDate(platformCalendar().getTimeInMillis());showSessionDialog(dialog);
         };
@@ -2702,9 +2736,21 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         }
         query.setOnClickListener(v->{String start=from.getText().toString(),end=to.getText().toString();if(start.compareTo(end)>0){status.setText("开始日期不能晚于结束日期，请重新选择");results.removeAllViews();return;}
             query.setEnabled(false);from.setEnabled(false);to.setEnabled(false);for(int i=0;i<quick.getChildCount();i++)quick.getChildAt(i).setEnabled(false);query.setText("正在查询…");results.removeAllViews();status.setText("正在读取平台统计…");
-            runtime.statistics(start,end,(data,error)->{if(destroyed||version!=pageVersion)return;query.setEnabled(true);query.setText("查询入园人数");from.setEnabled(true);to.setEnabled(true);for(int i=0;i<quick.getChildCount();i++)quick.getChildAt(i).setEnabled(true);
+            runtime.statistics(start,end,(data,error)->{if(destroyed||version!=pageVersion)return;query.setEnabled(true);query.setText("查询入园统计");from.setEnabled(true);to.setEnabled(true);for(int i=0;i<quick.getChildCount();i++)quick.getChildAt(i).setEnabled(true);
                 if(error!=null){status.setText(TerminalMessages.friendly(error));return;}
-                status.setText(start+" 至 "+end+" · 本账号核验及归属补录");LinearLayout total=card(results);label(total,"每日去重人数合计");TextView number=text(data.optLong("totalDailyPeople")+" 人",28,BLUE);number.setTypeface(null,android.graphics.Typeface.BOLD);total.addView(number);TextView explanation=text(data.optString("countingDescription"),13,MUTED);explanation.setPadding(0,dp(12),0,0);total.addView(explanation);
+                status.setText(start+" 至 "+end+" · 本账号核验及归属补录");
+                LinearLayout total=card(results);
+                boolean points=data.has("visits")&&data.has("people");
+                label(total,points?"入园人次（同人同点同日去重）":"每日去重人数合计");
+                TextView number=text(points?data.optLong("visits")+" 人次":data.optLong("totalDailyPeople")+" 人次",28,BLUE);
+                number.setTypeface(null,android.graphics.Typeface.BOLD);total.addView(number);
+                if(points){
+                    row(total,"期间去重人数",data.optLong("people")+" 人");
+                    row(total,"其中本级直录",data.optLong("direct")+" 人次");
+                    row(total,"未标检票点",data.optLong("unassigned")+" 人次");
+                }
+                TextView explanation=text(data.optString("countingDescription"),13,MUTED);
+                explanation.setPadding(0,dp(8),0,0);total.addView(explanation);
                 JSONArray items=data.optJSONArray("items");if(items==null||items.length()==0){LinearLayout empty=card(results);empty.addView(text("所选日期暂无入园记录，可调整日期后查询。",14,MUTED));}
             if(items!=null&&items.length()>0){
                 LinearLayout list=card(results);label(list,"按日明细");
@@ -2716,7 +2762,8 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
                         while(at<stop){
                             JSONObject item=items.optJSONObject(at++);if(item==null)continue;
                             list.addView(text(item.optString("date"),14,MUTED));
-                            row(list,item.optString("scenicName"),item.optLong("people")+" 人");divider(list);
+                            String counts=(points&&item.has("visits")?item.optLong("visits")+" 人次 · ":"")+"去重 "+item.optLong("people")+" 人";
+                            row(list,item.optString("scenicName"),counts);divider(list);
                         }
                         more.setVisibility(at<items.length()?android.view.View.VISIBLE:android.view.View.GONE);
                     }
@@ -2737,7 +2784,7 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
             Toast.makeText(this,"当前核验模式已被平台关闭，请重新开始核验",Toast.LENGTH_LONG).show();
         }
         if((!runtime.hasSession()||runtime.exitingSession())&&reauthDialog!=null)reauthDialog.dismiss();
-        applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(voicePlayer.busy()&&!voiceEnabled())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){refreshDiagnosticLabel();status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
+        applyAppConfig();updateStaffNotice();promptRequiredUpdate();promptExpiredAccount();if(voicePlayer.busy()&&!voiceEnabled())stopSpeech();updateVoiceStatus();lastState=value;if(maintenancePage){updateMaintenanceConnection(runtime.communicationStatus());status.setText(ready?"":TerminalMessages.friendly(value));showMaintenanceCounts(runtime.uiProfile());}if(syncPage){status.setText(TerminalMessages.friendly(value));updateSync();}
         if(loginPage){
             if(loginButton!=null)loginButton.setEnabled(loginAllowed());
             if(loginConnection!=null)loginConnection.setText(loginConnectionLabel());
@@ -3184,5 +3231,3 @@ public final class TerminalEntryActivity extends Activity implements TerminalRun
         destroyed=true;if(reauthDialog!=null)reauthDialog.dismiss();if(appUpdater!=null)appUpdater.close();if(scanStartupTimeout!=null)main.removeCallbacks(scanStartupTimeout);resetBrandImages();if(brandImages!=null)brandImages.close();stopSpeech();if(refreshDiagnostics!=null)main.removeCallbacks(refreshDiagnostics);if(refreshHomeStatistics!=null)main.removeCallbacks(refreshHomeStatistics);adminWorker.shutdownNow();pageVersion++;if(license!=null)license.detach(this);runtime.detach(this);if(camera!=null)camera.stop();super.onDestroy();
     }
 }
-
-

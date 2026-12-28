@@ -4,7 +4,33 @@ package com.lingluren.yikatong.terminal;
 public final class TerminalActivationGate {
     public static final int MAX_FINGERPRINT_ATTEMPTS=8;
     public static final int RETRY=0,READY=1,FAILED=2,STALE=3;
-    private long generation;
+    // These deadlines fence callbacks. Elapsed time or a previous success alone
+    // must never authorize a face check.
+    static final int LOCAL_TIMEOUT=-2004, ONLINE_TIMEOUT=-2005, LOOKUP_TIMEOUT=-2006;
+    static final long LOCAL_MS=12_000, ONLINE_MS=35_000, LOOKUP_MS=25_000;
+    private long generation, deadline;
+    private int timeoutError;
+    static long retryDelay(int failures) {
+        return failures<=0 ? 3_000 : failures==1 ? 8_000 : failures==2 ? 20_000 : 60_000;
+    }
+    static boolean transportFailure(int code) { return code==1009 || code==1010 || code==1011; }
+    static boolean transientFailure(int code) {
+        return code==LOCAL_TIMEOUT || code==ONLINE_TIMEOUT || code==LOOKUP_TIMEOUT
+            || code==1007 || transportFailure(code);
+    }
+    synchronized boolean active(long request) {
+        return generation==request && state().busy();
+    }
+    synchronized long arm(long request,int stage,long now) {
+        if(!active(request))return 0;
+        timeoutError=stage;
+        long wait=stage==ONLINE_TIMEOUT ? ONLINE_MS : stage==LOOKUP_TIMEOUT ? LOOKUP_MS : LOCAL_MS;
+        deadline=now+wait;
+        return wait;
+    }
+    synchronized boolean expire(long now) {
+        return deadline!=0 && now>=deadline && finish(generation,timeoutError);
+    }
     private String phase="IDLE";
     private int attempts,error;
     public static final class State {
@@ -14,11 +40,11 @@ public final class TerminalActivationGate {
         public boolean authorized(){return phase.equals("AUTHORIZED");}
     }
     public synchronized State state(){return new State(generation,phase,attempts,error);}
-    public synchronized long start(){if(state().busy()||state().authorized())return 0;generation++;phase="PREPARING";attempts=0;error=0;return generation;}
+    public synchronized long start(){if(state().busy()||state().authorized())return 0;generation++;deadline=0;phase="PREPARING";attempts=0;error=0;return generation;}
     // Only a deliberate replacement can reopen a successful activation.
     synchronized long startReplacement(){
         if(state().busy())return 0;
-        generation++;phase="VERIFYING";attempts=0;error=0;return generation;
+        generation++;deadline=0;phase="VERIFYING";attempts=0;error=0;return generation;
     }
     public synchronized int fingerprint(long request,boolean available){
         if(request!=generation||!phase.equals("PREPARING"))return STALE;
@@ -75,10 +101,13 @@ public final class TerminalActivationGate {
     }
     public static String describe(int code){
         switch(code){
+            case LOCAL_TIMEOUT:return "本机授权校验超时，正在自动复查。请勿卸载或清除数据。";
+            case ONLINE_TIMEOUT:return "授权服务暂未返回结果，正在自动复查。请保持联网，无需再次激活。";
+            case LOOKUP_TIMEOUT:return "暂时无法连接授权服务，联网后自动复查。";
             case 1005:return "本机没有可读取的算法授权文件（1005）。若为首次启用，请在算法授权页输入授权码；已授权设备可先核对原授权。";
             case 1007:return "算法组件未取得本机设备指纹（1007），尚未校验授权码。请保持联网后重试；仍失败请导出激活诊断。无需清除数据。";
             case 1006:return "授权组件初始化上下文异常（1006），请重启应用后重试";
-            case 1009:case 1011:return "算法授权服务连接失败（"+code+"），平台在线不代表算法授权服务可达，请切换Wi-Fi或热点重试";
+            case 1009:case 1011:return "算法授权服务连接失败（"+code+"），平台在线不代表算法授权服务可达，请检查网络，连接恢复后会自动复查";
             case 1010:return "算法授权服务返回数据异常（1010），请稍后重试";
             case 290004:case 290009:return "此授权码已绑定其他设备（"+code+"），请为本机使用未绑定授权码或联系授权服务方核查设备绑定";
             case 290002:return "算法授权码无效（290002），请核对授权产品及序列号";

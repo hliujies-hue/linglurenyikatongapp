@@ -72,6 +72,19 @@ final class TerminalLicenseChange {
         catch(IllegalArgumentException unavailable){return false;}
     }
 
+    // A lost replacement callback can be recovered without consuming
+    // another activation. Do not reload a key while the SDK may be writing.
+    boolean stagedConfirmed(){
+        String slot=store.getString(STAGED,""),expected=store.getString(JOURNAL,"");
+        if(slot.isEmpty()||expected.isEmpty())return false;
+        try{
+            SituationData pair=read(folder(slot));
+            if(pair==null)return false;
+            String code=TerminalActivationGate.normalizeCode(pair.getKey());
+            return expected.equals(TerminalLicensePacket.checksum(code))&&matches(code);
+        }catch(Exception|LinkageError unavailable){return false;}
+    }
+
     // A generic SUCCESS may still refer to an earlier activation. Require the
     // requested serial in both the new files and the current SDK authorization.
     // Recovery is offline only. Never order another activation during a retry.

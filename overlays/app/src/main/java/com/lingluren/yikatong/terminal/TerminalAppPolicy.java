@@ -3,6 +3,19 @@ package com.lingluren.yikatong.terminal;
 /** Same numeric version semantics as the platform. No lexicographic comparison. */
 public final class TerminalAppPolicy {
     private TerminalAppPolicy(){}
+    // The platform may select existing destinations, never classes, intents or URLs.
+    // The session exit and mandatory permission paths are independent of this list.
+    private static final String[] MENU={"sync","entries","voice","permissions","diagnostics","operations","updates"};
+    public static java.util.List<String> maintenanceMenu(String[] configured) {
+        java.util.List<String> defaults=java.util.Arrays.asList(MENU.clone());
+        if(configured==null||configured.length>MENU.length)return defaults;
+        java.util.List<String> valid=new java.util.ArrayList<>();
+        for(String key:configured){
+            if(!defaults.contains(key)||valid.contains(key))return defaults;
+            valid.add(key);
+        }
+        return valid;
+    }
     public enum VerifyMode {
         SINGLE, CONTINUOUS, CHOOSE, UNAVAILABLE;
 

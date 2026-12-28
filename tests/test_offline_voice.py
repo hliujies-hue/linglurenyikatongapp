@@ -20,7 +20,7 @@ assert "stopSpeech();" in activity[activity.index("protected void onPause()"):]
 assert "page==pageVersion&&voiceEnabled()&&session.equals(runtime.currentSessionId())" in activity
 voice = assets / "voice"
 masters = {p.stem for p in voice.glob("*.wav")}
-assert len(masters) == 20 and masters == {p.stem for p in voice.glob("*.mp3")}
+assert len(masters) == 21 and masters == {p.stem for p in voice.glob("*.mp3")}
 for file in voice.glob("*.wav"):
     data = file.with_suffix(".mp3").read_bytes()
     # MPEG-2 Layer III, 80 kbps, 24 kHz mono, unpadded 240-byte frames.
@@ -142,9 +142,12 @@ public class VoiceTest implements TerminalPromptPlayer.Listener {
             files.add(v.primary.file);
             if(v.alternate!=null){files.add(v.alternate.file);check(v.select(v.alternate.words)==v.alternate);}
         }
-        check(TerminalVoice.POINT.select("其他单点规则")==TerminalVoice.POINT.alternate);
+        check(TerminalVoice.decision("dailyLimit","已达到入园次数限制",false)==TerminalVoice.DAILY.primary);
+  check(TerminalVoice.DAILY.primary.words.equals("您今天已入园，请勿重复入园"));
+  check(TerminalVoice.decision("quota","已达到入园次数限制",false)==TerminalVoice.QUOTA.alternate);
+  check(TerminalVoice.POINT.select("其他单点规则")==TerminalVoice.POINT.alternate);
         check(keys.equals(new HashSet<>(Arrays.asList("pass","nextVisitor","repeat","interval","noMatch","liveness",
-            "notOpened","notEffective","expired","quota","singlePoint","restricted","denied","network","sdk"))));
+            "notOpened","notEffective","expired","quota","dailyLimit","singlePoint","restricted","denied","network","sdk"))));
         for(String file:files)check(new File(assets,file).isFile());
         check(files.size()==new File(assets,"voice").listFiles((dir,name)->name.endsWith(".mp3")).length);
         for(String key:Arrays.asList("duplicate","review","reviewedPass","guidance","unknown","../pass"))
