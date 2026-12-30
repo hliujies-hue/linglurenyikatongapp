@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner "com.lingluren.yikatong.terminal.TerminalScaleRunner"
         minSdkVersion 21
         targetSdkVersion 33
-        versionCode 216
-        versionName "0.7.96"
+        versionCode 217
+        versionName "0.7.97"
 
         ndk {
             moduleName "facesdk"
@@ -23,6 +23,13 @@ android {
             abiFilters "armeabi-v7a", "arm64-v8a" // "armeabi", "x86", "arm64-v8a"
         }
         multiDexEnabled false
+    }
+    // The trial entry and its USB listener are never included by a normal build.
+    if (project.findProperty('localFaceTrial') == 'true') {
+        sourceSets.release {
+            java.srcDir rootProject.file('../photo-trial/java')
+            manifest.srcFile rootProject.file('../photo-trial/AndroidManifest.xml')
+        }
     }
     // Filter at merge time. A post-merge transform in AGP 7.3 can leave
     // its input directory nested in the output on an incremental build.

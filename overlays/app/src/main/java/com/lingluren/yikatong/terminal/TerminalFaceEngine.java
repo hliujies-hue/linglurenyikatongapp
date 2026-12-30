@@ -41,12 +41,10 @@ public final class TerminalFaceEngine {
     public void init(Context context,TerminalStore store,Progress progress) throws Exception {
         if(ready||loading())return;
         if(search==null){
-            detect=new FaceDetect();live=new FaceLive();feature=new FaceFeature();search=new FaceSearch();
-            applySettings();
-            await(cb->detect.initModel(context,GlobalSet.DETECT_VIS_MODEL,GlobalSet.ALIGN_RGB_MODEL,BDFaceSDKCommon.DetectType.DETECT_VIS,BDFaceSDKCommon.AlignType.BDFACE_ALIGN_TYPE_RGB_ACCURATE,cb),"人脸检测模型加载");
-            await(cb->detect.initQuality(context,GlobalSet.BLUR_MODEL,GlobalSet.OCCLUSION_MODEL,cb),"质量检测模型加载");
+            initPortraitModels(context);
+            live=new FaceLive();
             await(cb->live.initModel(context,GlobalSet.LIVE_VIS_MODEL,"","","",GlobalSet.LIVE_NIR_MODEL,GlobalSet.LIVE_DEPTH_MODEL,cb),"活体模型加载");
-            await(cb->feature.initModel(context,GlobalSet.RECOGNIZE_IDPHOTO_MODEL,GlobalSet.RECOGNIZE_VIS_MODEL,GlobalSet.RECOGNIZE_NIR_MODEL,"",cb),"特征模型加载");
+            search=new FaceSearch();
         }
         search.setNeedJoinDB(false);search.setMaxUpdateSize(0);
         check(search.featureClear(),"检索库清空");indexLedger.clear();
@@ -80,6 +78,14 @@ public final class TerminalFaceEngine {
             };
         },(id,bytes)->indexLedger.restore(nativeIndex,id,bytes),android.os.SystemClock::elapsedRealtime,128,40);
     }
+    // A trial process has its own engine, with no native index or member database.
+    void initPortraitModels(Context context) throws Exception {
+        detect=new FaceDetect();feature=new FaceFeature();
+        applySettings();
+        await(cb->detect.initModel(context,GlobalSet.DETECT_VIS_MODEL,GlobalSet.ALIGN_RGB_MODEL,BDFaceSDKCommon.DetectType.DETECT_VIS,BDFaceSDKCommon.AlignType.BDFACE_ALIGN_TYPE_RGB_ACCURATE,cb),"人脸检测模型加载");
+        await(cb->detect.initQuality(context,GlobalSet.BLUR_MODEL,GlobalSet.OCCLUSION_MODEL,cb),"质量检测模型加载");
+        await(cb->feature.initModel(context,GlobalSet.RECOGNIZE_IDPHOTO_MODEL,GlobalSet.RECOGNIZE_VIS_MODEL,GlobalSet.RECOGNIZE_NIR_MODEL,"",cb),"特征模型加载");
+    }
     public void applySettings(){
         BaseConfig c=SingleBaseConfig.getBaseConfig();
         BDFaceSDKConfig config=new BDFaceSDKConfig();config.maxDetectNum=2;config.minFaceSize=c.getMinimumFace();config.notRGBFaceThreshold=c.getFaceThreshold();
@@ -100,8 +106,14 @@ public final class TerminalFaceEngine {
         return o!=null && o.leftEye<=c.getLeftEye()&&o.rightEye<=c.getRightEye()&&o.nose<=c.getNose()&&o.mouth<=c.getMouth()&&o.leftCheek<=c.getLeftCheek()&&o.rightCheek<=c.getRightCheek()&&o.chin<=c.getChinContour();
     }
     private byte[] feature(BDFaceImageInstance image,FaceInfo face){
-        byte[] bytes=new byte[TerminalSdkContract.FEATURE_BYTES];float size=feature.feature(BDFaceSDKCommon.FeatureType.BDFACE_FEATURE_TYPE_LIVE_PHOTO,image,face.landmarks,bytes);
-        if(!TerminalSdkContract.featureSucceeded(size))throw new IllegalStateException("算法特征提取失败（返回值："+size+"），请检查算法状态");return bytes;
+        byte[] bytes=new byte[TerminalSdkContract.FEATURE_BYTES];
+        try {
+            float size=feature.feature(BDFaceSDKCommon.FeatureType.BDFACE_FEATURE_TYPE_LIVE_PHOTO,image,face.landmarks,bytes);
+            if(!TerminalSdkContract.featureSucceeded(size))throw new IllegalStateException("算法特征提取失败（返回值："+size+"），请检查算法状态");
+            return bytes;
+        } catch (RuntimeException|LinkageError failure) {
+            java.util.Arrays.fill(bytes,(byte)0);throw failure;
+        }
     }
     public static final class PhotoRejectedException extends Exception {
         PhotoRejectedException(String message){super(message);}
@@ -131,7 +143,15 @@ public final class TerminalFaceEngine {
         }
     }
     public void upsert(TerminalStore store,long user,String hash,byte[] photo) throws Exception {
-        require();BitmapFactory.Options dimensions=new BitmapFactory.Options();dimensions.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(photo,0,photo.length,dimensions);
+        require();
+        saveTemplate(store,user,hash,portraitFeature(photo));
+    }
+    void checkPortrait(byte[] photo) throws Exception {
+        byte[] probe=portraitFeature(photo);
+        java.util.Arrays.fill(probe,(byte)0);
+    }
+    private byte[] portraitFeature(byte[] photo) throws Exception {
+        BitmapFactory.Options dimensions=new BitmapFactory.Options();dimensions.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(photo,0,photo.length,dimensions);
         if(dimensions.outWidth<80||dimensions.outHeight<80||(long)dimensions.outWidth*dimensions.outHeight>16000000)throw new PhotoRejectedException("照片尺寸无效，请重新上传清晰正面照");
         BitmapFactory.Options options=new BitmapFactory.Options();options.inSampleSize=1;
         while(Math.max(dimensions.outWidth,dimensions.outHeight)/options.inSampleSize>1600)options.inSampleSize*=2;
@@ -143,7 +163,7 @@ public final class TerminalFaceEngine {
             if(faces.length!=1)throw new PhotoRejectedException("照片检测到多张人脸，请只保留本人");
             String rejection=TerminalPhotoQuality.rejection(faces[0],SingleBaseConfig.getBaseConfig());
             if(rejection!=null)throw new PhotoRejectedException(rejection);
-            saveTemplate(store,user,hash,feature(image,faces[0]));
+            return feature(image,faces[0]);
         }finally{if(image!=null)image.destory();bitmap.recycle();}
     }
     public void delete(TerminalStore store,long user){

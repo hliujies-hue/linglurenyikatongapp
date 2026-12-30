@@ -8,7 +8,11 @@ src = root / "overlays/app/src/main/java/com/lingluren/yikatong/terminal"
 engine = (src / "TerminalFaceEngine.java").read_text(encoding="utf8")
 upsert = engine[engine.index("    public void upsert("):engine.index("    public void delete(")]
 assert engine.count("TerminalPhotoQuality.") == 1
-assert upsert.index("faces.length!=1") < upsert.index("TerminalPhotoQuality.rejection(") < upsert.index("saveTemplate(")
+assert "saveTemplate(store,user,hash,portraitFeature(photo))" in upsert
+assert upsert.index("faces.length!=1") < upsert.index("TerminalPhotoQuality.rejection(") < upsert.index("return feature(image,faces[0])")
+trial = upsert[upsert.index("    void checkPortrait("):]
+assert "saveTemplate(" not in trial and "store." not in trial and "Arrays.fill(probe" in trial
+assert "byte[] probe=portraitFeature(photo)" in trial
 assert "if(rejection!=null)throw new PhotoRejectedException(rejection)" in upsert
 assert "if(!quality(f))" in engine and "live.silentLive(" in engine and "getLiveThreshold()" in engine
 
