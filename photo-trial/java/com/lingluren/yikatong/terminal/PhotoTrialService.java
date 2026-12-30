@@ -18,7 +18,6 @@ import android.system.OsConstants;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.security.SecureRandom;
 
 /** Only present in builds explicitly produced for the operator's USB test handset. */
 public final class PhotoTrialService extends Service implements PhotoTrialWire.Events {
@@ -28,7 +27,6 @@ public final class PhotoTrialService extends Service implements PhotoTrialWire.E
     static volatile PhotoTrialService instance;
     static volatile String message="请用数据线连接试用电脑，然后开启预检。";
     static volatile String recent="";
-    static volatile int code;
     static volatile boolean online;
     private volatile boolean active;
     private volatile LocalServerSocket server;
@@ -45,7 +43,7 @@ public final class PhotoTrialService extends Service implements PhotoTrialWire.E
         if(active)return START_NOT_STICKY;
         instance=this;
         active=true;
-        recent=""; online=false; code=0;
+        recent=""; online=false;
         message="正在核对本机授权和照片设置…";
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
         if(Build.VERSION.SDK_INT>=26)manager.createNotificationChannel(
@@ -74,7 +72,6 @@ public final class PhotoTrialService extends Service implements PhotoTrialWire.E
             try(LocalServerSocket socket=new LocalServerSocket(SOCKET)){
                 server=socket;
                 if(!active)return;
-                code=new SecureRandom().nextInt(90000000)+10000000;
                 while(active) {
                     message="算法已就绪，等待电脑连接 USB 通道…";
                     try(LocalSocket client=socket.accept()){
@@ -84,7 +81,7 @@ public final class PhotoTrialService extends Service implements PhotoTrialWire.E
                         if(client.getPeerCredentials().getUid()!=2000)continue;
                         client.setSoTimeout(16000);
                         PhotoTrialWire.serve(new DataInputStream(client.getInputStream()),
-                                new DataOutputStream(client.getOutputStream()),code,
+                                new DataOutputStream(client.getOutputStream()),
                                 bytes->{synchronized(engineLock){return checker.check(bytes);}},this);
                     }catch(IOException lost) {
                         if(!active)break;
@@ -126,9 +123,8 @@ public final class PhotoTrialService extends Service implements PhotoTrialWire.E
         active=false;
         if(instance==this) {
             instance=null;
-            if(code!=0 && !message.startsWith("算法暂不可用"))message="预检已停止，再次开启会生成新试用码。";
+            if(server!=null && !message.startsWith("算法暂不可用"))message="预检已停止，网页不能再提交人脸照片。";
             online=false;
-            code=0;
         }
         LocalSocket client=connection;
         LocalServerSocket socket=server;

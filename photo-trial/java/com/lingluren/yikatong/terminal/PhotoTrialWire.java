@@ -7,16 +7,16 @@ import java.util.Arrays;
 
 /** One USB stream, one in-flight portrait. The reply can only hold a result code. */
 final class PhotoTrialWire {
-    static final int MAGIC=0x594b5431;
+    // Version 2 has a four-byte stream identifier and no user challenge.
+    static final int MAGIC=0x594b5432;
     static final int LIMIT=300*1024;
     static final int PASS=0, NO_FACE=1, MANY=2, POSE=3, BLUR=4, LIGHT=5, OCCLUDED=6, FILE=7, ENGINE=8;
     interface Checker { int check(byte[] jpeg) throws Exception; }
     interface Events { void connected(); void checked(int status, int millis); }
     private PhotoTrialWire(){}
 
-    static void serve(DataInputStream in, DataOutputStream out, int pin, Checker checker, Events events) throws IOException {
-        if(pin<10000000 || pin>99999999) throw new IOException("Invalid trial code");
-        out.writeInt(MAGIC); out.writeInt(pin); out.flush();
+    static void serve(DataInputStream in, DataOutputStream out, Checker checker, Events events) throws IOException {
+        out.writeInt(MAGIC); out.flush();
         boolean ready=false;
         while(!Thread.currentThread().isInterrupted()){
             int seq=in.readInt(), size=in.readInt();

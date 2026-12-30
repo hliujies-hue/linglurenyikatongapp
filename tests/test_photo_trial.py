@@ -9,6 +9,9 @@ for forbidden in ["initLicenseOnLine(", "TerminalRuntime.get(", "saveTemplate(",
     assert forbidden not in engine
 assert "auth.initLicenseOffLine(" in engine and "engine.checkPortrait(" in engine
 assert "getPeerCredentials().getUid()!=2000" in (src/"PhotoTrialService.java").read_text(encoding="utf8")
+for name in ("PhotoTrialService.java","PhotoTrialActivity.java","PhotoTrialWire.java"):
+    text=(src/name).read_text(encoding="utf8")
+    assert not any(part in text for part in ("试用码", "SecureRandom", "int pin", "PhotoTrialService.code"))
 harness=r"""
 package com.lingluren.yikatong.terminal;
 import java.io.*;
@@ -25,11 +28,11 @@ public final class TestUSB implements PhotoTrialWire.Events {
   ByteArrayOutputStream dst=new ByteArrayOutputStream();
   try{
    PhotoTrialWire.serve(new DataInputStream(new ByteArrayInputStream(src.toByteArray())),
-     new DataOutputStream(dst), 23456789, b->{photo=b;if(result<0)throw new IllegalStateException();return result;},this);
+     new DataOutputStream(dst), b->{photo=b;if(result<0)throw new IllegalStateException();return result;},this);
    throw new AssertionError();
   }catch(IOException stop){}
   DataInputStream out=new DataInputStream(new ByteArrayInputStream(dst.toByteArray()));
-  if(out.readInt()!=0x594b5431||out.readInt()!=23456789)throw new AssertionError();
+  if(out.readInt()!=0x594b5432)throw new AssertionError();
   if(ping && (out.readLong()!=0 || out.readInt()!=0 || connected!=1))throw new AssertionError();
   if(!ping||length!=4){
    if(checked!=0||out.available()!=0)throw new AssertionError();
