@@ -2011,8 +2011,8 @@ public final class TerminalRuntime {
     public void recentRecords(Stats done){
         readPlatform(done,(connection,id)->recentCache.load(connection,id,true));
     }
-    public void statistics(String from,String to,Stats done){
-        readPlatform(done,(connection,id)->connection.statistics(from,to));
+    public void statistics(String from,String to,int page,String summaryKey,Stats done){
+        readPlatform(done,(connection,id)->connection.statistics(from,to,page,summaryKey));
     }
     public synchronized void changePassword(String user,String current,String next,Done done){
         if(session!=null||hasSession||restoringRecords||!sessionRestoreBlock.isEmpty()||changingLicense||signingIn){

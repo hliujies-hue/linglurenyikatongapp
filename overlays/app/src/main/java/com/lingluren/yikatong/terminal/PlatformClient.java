@@ -48,9 +48,11 @@ public final class PlatformClient {
     public JSONObject request(String path,JSONObject body) throws Exception {
         TerminalEndpointPolicy.requirePath(path);return json(path,body);
     }
-    public JSONObject statistics(String from,String to) throws Exception {
+    public JSONObject statistics(String from,String to,int page,String summaryKey) throws Exception {
         if(!from.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")||!to.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"))throw new IllegalArgumentException("请选择有效日期");
-        return json("/api/terminal/statistics?startDate="+from+"&endDate="+to,null);
+        if(page<1||page>100000)throw new IllegalArgumentException("请选择有效页码");
+        String extra=summaryKey.matches("[a-f0-9]{64}")?"&summaryKey="+summaryKey:"";
+        return json("/api/terminal/statistics?startDate="+from+"&endDate="+to+"&page="+page+extra,null);
     }
     public JSONObject records(String from,String to,String result,String receipt,String search,long scenic,int page) throws Exception {
         return records(from,to,result,receipt,search,scenic,page,"");

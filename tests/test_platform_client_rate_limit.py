@@ -63,8 +63,8 @@ public final class PlatformClientRateLimitTest {
         expectStatus(()->client.request(CLEANUP,null),503);
         expectStatus(()->client.request(CLEANUP,null),503);
         expectStatus(()->client.request(EVENTS,null),429);
-        expectStatus(()->client.statistics("2026-12-01","2026-12-01"),429);
-        expectStatus(()->client.statistics("2026-12-02","2026-12-02"),429);
+        expectStatus(()->client.statistics("2026-12-01","2026-12-01",1,""),429);
+        expectStatus(()->client.statistics("2026-12-02","2026-12-02",2,""),429);
         if(requests.size()!=3||requests.values().stream().anyMatch(count->count!=1)){
             throw new AssertionError("source rate budget or transport attempts changed: "+requests);
         }
